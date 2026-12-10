@@ -1,0 +1,734 @@
+use crate::bundled::BundledRuntime;
+use crate::config::{DownloadConfig, DownloadMode, VideoContainer};
+use anyhow::{Context, Result, bail};
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use url::Url;
+
+#[cfg(windows)]
+fn hidden_command(program: &Path) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(not(windows))]
+fn hidden_command(program: &Path) -> Command {
+    Command::new(program)
+}
+
+/// Passive platform badge inferred purely from the URL host.
+/// The user is NEVER asked to select a site — yt-dlp resolves the URL directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedPlatform {
+    YouTube,
+    Twitter,
+    Instagram,
+    Other,
+    Invalid,
+}
+
+impl DetectedPlatform {
+    pub fn detect(raw_url: &str) -> Self {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return Self::Invalid;
+        }
+
+        let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.to_string()
+        } else {
+            format!("https://{trimmed}")
+        };
+
+        let Ok(parsed) = Url::parse(&normalized) else {
+            return Self::Invalid;
+        };
+
+        let Some(host) = parsed.host_str() else {
+            return Self::Invalid;
+        };
+        let host = host.to_ascii_lowercase();
+
+        if host == "youtu.be"
+            || host == "youtube.com"
+            || host.ends_with(".youtube.com")
+            || host == "youtube-nocookie.com"
+            || host.ends_with(".youtube-nocookie.com")
+        {
+            Self::YouTube
+        } else if host == "x.com"
+            || host.ends_with(".x.com")
+            || host == "twitter.com"
+            || host.ends_with(".twitter.com")
+            || host == "fxtwitter.com"
+            || host == "vxtwitter.com"
+        {
+            Self::Twitter
+        } else if host == "instagram.com"
+            || host.ends_with(".instagram.com")
+            || host == "instagr.am"
+        {
+            Self::Instagram
+        } else if host.contains('.') {
+            Self::Other
+        } else {
+            Self::Invalid
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::YouTube => "YouTube",
+            Self::Twitter => "Twitter",
+            Self::Instagram => "Instagram",
+            Self::Other => "Enlace válido",
+            Self::Invalid => "Enlace inválido",
+        }
+    }
+}
+
+/// Normalizes user-pasted URLs without asking for platform selection.
+pub fn normalize_url(raw_url: &str) -> Result<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        bail!("Pegá un enlace de YouTube, Twitter o Instagram para descargar.");
+    }
+
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+
+    let mut parsed = Url::parse(&with_scheme)
+        .with_context(|| format!("La URL no es válida: {trimmed}"))?;
+
+    // Normalize common Twitter embed proxies so yt-dlp resolves them reliably
+    if let Some(host) = parsed.host_str() {
+        let lower = host.to_ascii_lowercase();
+        if lower == "fxtwitter.com" || lower == "vxtwitter.com" {
+            let _ = parsed.set_host(Some("x.com"));
+        }
+    }
+
+    Ok(parsed.to_string())
+}
+
+/// Builds the exact yt-dlp CLI arguments using the bundled ffmpeg location.
+pub fn build_ytdlp_args(
+    url: &str,
+    config: &DownloadConfig,
+    ffmpeg_dir: &Path,
+) -> Vec<String> {
+    let mut args = vec![
+        "--newline".to_string(),
+        "--progress".to_string(),
+        "--progress-template".to_string(),
+        "download:PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress._total_bytes_estimate_str)s".to_string(),
+        "--ffmpeg-location".to_string(),
+        ffmpeg_dir.to_string_lossy().to_string(),
+    ];
+
+    // Output path & template (always defaults to the user's Downloads directory)
+    let out_dir = if config.output_dir.trim().is_empty() {
+        DownloadConfig::default_download_dir()
+            .to_string_lossy()
+            .to_string()
+    } else {
+        config.output_dir.trim().to_string()
+    };
+    args.push("-P".to_string());
+    args.push(out_dir);
+    let template = config.output_template.trim();
+    if !template.is_empty() {
+        args.push("-o".to_string());
+        args.push(template.to_string());
+    }
+
+    // Format selection based on mode + quality + container
+    match config.mode {
+        DownloadMode::VideoAndAudio => {
+            let format_expr = match (config.quality.max_height(), config.video_container) {
+                (Some(h), VideoContainer::Mp4) => format!(
+                    "bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+                ),
+                (Some(h), _) => {
+                    format!("bestvideo[height<={h}]+bestaudio/best[height<={h}]/best")
+                }
+                (None, VideoContainer::Mp4) => {
+                    "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string()
+                }
+                (None, _) => "bestvideo+bestaudio/best".to_string(),
+            };
+            args.push("-f".to_string());
+            args.push(format_expr);
+
+            if let Some(ext) = config.video_container.ext() {
+                args.push("--merge-output-format".to_string());
+                args.push(ext.to_string());
+            }
+        }
+        DownloadMode::AudioOnly => {
+            args.push("-f".to_string());
+            args.push("bestaudio/best".to_string());
+            args.push("-x".to_string());
+            args.push("--audio-format".to_string());
+            args.push(config.audio_format.ytdlp_value().to_string());
+            args.push("--audio-quality".to_string());
+            args.push("0".to_string());
+        }
+        DownloadMode::VideoOnly => {
+            let format_expr = match config.quality.max_height() {
+                Some(h) => format!("bestvideo[height<={h}]/bestvideo"),
+                None => "bestvideo".to_string(),
+            };
+            args.push("-f".to_string());
+            args.push(format_expr);
+            if let Some(ext) = config.video_container.ext() {
+                args.push("--remux-video".to_string());
+                args.push(ext.to_string());
+            }
+        }
+    }
+
+    // Download only 1 video by default (prevents Twitter quote-tweets / multi-video posts
+    // and Instagram carousels from downloading extra items). Full playlists are only
+    // enabled when the user explicitly toggles YouTube playlist downloads.
+    let allow_youtube_playlist =
+        !config.no_playlist && DetectedPlatform::detect(url) == DetectedPlatform::YouTube;
+    if !allow_youtube_playlist {
+        args.push("--no-playlist".to_string());
+        args.push("--playlist-items".to_string());
+        args.push("1".to_string());
+    }
+
+    if config.download_subtitles {
+        args.push("--write-subs".to_string());
+        args.push("--write-auto-subs".to_string());
+        let langs = config.subtitle_langs.trim();
+        if !langs.is_empty() {
+            args.push("--sub-langs".to_string());
+            args.push(langs.to_string());
+        }
+    }
+
+    if config.embed_subtitles && config.mode != DownloadMode::AudioOnly {
+        args.push("--embed-subs".to_string());
+    }
+
+    if config.embed_thumbnail {
+        args.push("--embed-thumbnail".to_string());
+    }
+
+    if config.embed_metadata {
+        args.push("--embed-metadata".to_string());
+    }
+
+    if config.sponsorblock_remove {
+        args.push("--sponsorblock-remove".to_string());
+        args.push("sponsor".to_string());
+    }
+
+    if let Some(browser) = config.cookies_browser.ytdlp_value() {
+        args.push("--cookies-from-browser".to_string());
+        args.push(browser.to_string());
+    }
+
+    let rate = config.rate_limit.trim();
+    if !rate.is_empty() {
+        args.push("--limit-rate".to_string());
+        args.push(rate.to_string());
+    }
+
+    for extra in split_shell_args(&config.extra_args) {
+        args.push(extra);
+    }
+
+    args.push(url.to_string());
+    args
+}
+
+/// Simple quote-aware splitter for extra yt-dlp flags.
+pub fn split_shell_args(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+
+    for ch in input.chars() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub enum DownloadEvent {
+    Started {
+        command_preview: String,
+    },
+    Progress {
+        percent: f32,
+        speed: String,
+        eta: String,
+        total: String,
+    },
+    Log(String),
+    Finished {
+        success: bool,
+        message: String,
+    },
+}
+
+/// Parses a `PROG|percent|speed|eta|total` line emitted by our `--progress-template`.
+pub fn parse_progress_line(line: &str) -> Option<(f32, String, String, String)> {
+    let rest = line.trim().strip_prefix("PROG|")?;
+    let mut parts = rest.split('|');
+    let pct_raw = parts.next()?.trim().trim_end_matches('%').trim();
+    let percent = pct_raw.parse::<f32>().ok()?.clamp(0.0, 100.0);
+    let speed = parts.next().unwrap_or("").trim().to_string();
+    let eta = parts.next().unwrap_or("").trim().to_string();
+    let total = parts.next().unwrap_or("").trim().to_string();
+    Some((percent, speed, eta, total))
+}
+
+#[derive(Clone)]
+pub struct CancelHandle {
+    child: Arc<Mutex<Option<Child>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancelHandle {
+    pub fn new() -> Self {
+        Self {
+            child: Arc::new(Mutex::new(None)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(child) = guard.as_mut()
+        {
+            #[cfg(windows)]
+            {
+                let pid = child.id().to_string();
+                let _ = hidden_command(Path::new("taskkill"))
+                    .args(["/PID", &pid, "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = child.kill();
+        }
+    }
+}
+
+/// Spawns yt-dlp in a background thread and streams progress + log events to `tx`.
+pub fn start_download(
+    runtime: BundledRuntime,
+    raw_url: String,
+    config: DownloadConfig,
+    tx: Sender<DownloadEvent>,
+) -> CancelHandle {
+    let cancel_handle = CancelHandle::new();
+    let child_slot = cancel_handle.child.clone();
+    let cancelled = cancel_handle.cancelled.clone();
+
+    std::thread::spawn(move || {
+        let url = match normalize_url(&raw_url) {
+            Ok(u) => u,
+            Err(err) => {
+                let _ = tx.send(DownloadEvent::Finished {
+                    success: false,
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+
+        let target_dir = if config.output_dir.trim().is_empty() {
+            DownloadConfig::default_download_dir()
+        } else {
+            std::path::PathBuf::from(config.output_dir.trim())
+        };
+        if let Err(err) = std::fs::create_dir_all(&target_dir) {
+            let _ = tx.send(DownloadEvent::Finished {
+                success: false,
+                message: format!(
+                    "No se pudo crear la carpeta de descargas ({}): {err}",
+                    target_dir.display()
+                ),
+            });
+            return;
+        }
+
+        let args = build_ytdlp_args(&url, &config, &runtime.ffmpeg_dir);
+        let preview = format!("yt-dlp {}", args.join(" "));
+        let _ = tx.send(DownloadEvent::Started {
+            command_preview: preview,
+        });
+
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = tx.send(DownloadEvent::Finished {
+                success: false,
+                message: "Descarga cancelada.".to_string(),
+            });
+            return;
+        }
+
+        let mut cmd = hidden_command(&runtime.ytdlp_path);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = tx.send(DownloadEvent::Finished {
+                    success: false,
+                    message: format!("No se pudo ejecutar yt-dlp empaquetado: {err}"),
+                });
+                return;
+            }
+        };
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        {
+            if let Ok(mut guard) = child_slot.lock() {
+                if cancelled.load(Ordering::SeqCst) {
+                    #[cfg(windows)]
+                    {
+                        let pid = child.id().to_string();
+                        let _ = hidden_command(Path::new("taskkill"))
+                            .args(["/PID", &pid, "/T", "/F"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = tx.send(DownloadEvent::Finished {
+                        success: false,
+                        message: "Descarga cancelada.".to_string(),
+                    });
+                    return;
+                }
+                *guard = Some(child);
+            }
+        }
+
+        // Read stderr in a helper thread so pipes never deadlock
+        let tx_err = tx.clone();
+        let err_thread = std::thread::spawn(move || {
+            if let Some(stderr) = stderr {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let _ = tx_err.send(DownloadEvent::Log(trimmed.to_string()));
+                    }
+                }
+            }
+        });
+
+        if let Some(stdout) = stdout {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some((percent, speed, eta, total)) = parse_progress_line(&line) {
+                    let _ = tx.send(DownloadEvent::Progress {
+                        percent,
+                        speed,
+                        eta,
+                        total,
+                    });
+                } else {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let _ = tx.send(DownloadEvent::Log(trimmed.to_string()));
+                    }
+                }
+            }
+        }
+
+        let _ = err_thread.join();
+
+        let exit_status = child_slot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+            .and_then(|mut c| c.wait().ok());
+
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = tx.send(DownloadEvent::Finished {
+                success: false,
+                message: "Descarga cancelada.".to_string(),
+            });
+            return;
+        }
+
+        match exit_status {
+            Some(status) if status.success() => {
+                let _ = tx.send(DownloadEvent::Finished {
+                    success: true,
+                    message: "¡Descarga completada!".to_string(),
+                });
+            }
+            Some(status) => {
+                let msg = if status.code().is_some() {
+                    "No se pudo completar la descarga. Abrí el registro para ver el detalle."
+                        .to_string()
+                } else {
+                    "Descarga cancelada.".to_string()
+                };
+                let _ = tx.send(DownloadEvent::Finished {
+                    success: false,
+                    message: msg,
+                });
+            }
+            None => {
+                let _ = tx.send(DownloadEvent::Finished {
+                    success: false,
+                    message: "Descarga cancelada.".to_string(),
+                });
+            }
+        }
+    });
+
+    cancel_handle
+}
+
+/// Queries the bundled yt-dlp version string (runs completely locally).
+pub fn query_bundled_version(runtime: &BundledRuntime) -> String {
+    hidden_command(&runtime.ytdlp_path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "desconocida".to_string())
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateEvent {
+    Started,
+    Log(String),
+    Finished {
+        success: bool,
+        message: String,
+    },
+}
+
+/// Runs `yt-dlp -U` in a background thread and streams progress logs and final status to `tx`.
+pub fn start_update(runtime: BundledRuntime, tx: Sender<UpdateEvent>) {
+    std::thread::spawn(move || {
+        runtime.cleanup_stale_old_binary();
+        let _ = tx.send(UpdateEvent::Started);
+
+        let mut cmd = hidden_command(&runtime.ytdlp_path);
+        cmd.arg("-U")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = tx.send(UpdateEvent::Log(format!("Error al ejecutar yt-dlp -U: {err}")));
+                let _ = tx.send(UpdateEvent::Finished {
+                    success: false,
+                    message: format!("No se pudo ejecutar yt-dlp para actualizar: {err}"),
+                });
+                return;
+            }
+        };
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let tx_err = tx.clone();
+        let err_thread = std::thread::spawn(move || -> Vec<String> {
+            let mut lines = Vec::new();
+            if let Some(stderr) = stderr {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let s = trimmed.to_string();
+                        let _ = tx_err.send(UpdateEvent::Log(s.clone()));
+                        lines.push(s);
+                    }
+                }
+            }
+            lines
+        });
+
+        let mut collected = Vec::new();
+        if let Some(stdout) = stdout {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let s = trimmed.to_string();
+                    let _ = tx.send(UpdateEvent::Log(s.clone()));
+                    collected.push(s);
+                }
+            }
+        }
+
+        if let Ok(err_lines) = err_thread.join() {
+            collected.extend(err_lines);
+        }
+
+        let exit_status = child.wait().ok();
+        let combined_lower = collected.join("\n").to_ascii_lowercase();
+
+        if let Some(status) = exit_status
+            && status.success()
+        {
+            runtime.cleanup_stale_old_binary();
+            runtime.mark_ytdlp_self_updated();
+            let ver = query_bundled_version(&runtime);
+            let message = if combined_lower.contains("is up to date") {
+                "Ya tenés la última versión disponible.".to_string()
+            } else if ver != "desconocida" {
+                format!("Actualización completada ({ver}).")
+            } else {
+                "Actualización completada.".to_string()
+            };
+            let _ = tx.send(UpdateEvent::Finished {
+                success: true,
+                message,
+            });
+        } else {
+            let message = if combined_lower.contains("permission denied")
+                || combined_lower.contains("access is denied")
+                || combined_lower.contains("acceso denegado")
+                || combined_lower.contains("errno 13")
+                || combined_lower.contains("winerror 5")
+            {
+                "No se pudo actualizar por falta de permisos en la carpeta del ejecutable. \
+                 Verificá los permisos de escritura o ejecutá la app desde una carpeta de usuario."
+                    .to_string()
+            } else {
+                "No se pudo actualizar. Abrí el registro para ver el detalle.".to_string()
+            };
+            let _ = tx.send(UpdateEvent::Finished {
+                success: false,
+                message,
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn detects_supported_platforms_automatically() {
+        assert_eq!(
+            DetectedPlatform::detect("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            DetectedPlatform::YouTube
+        );
+        assert_eq!(
+            DetectedPlatform::detect("https://youtu.be/dQw4w9WgXcQ"),
+            DetectedPlatform::YouTube
+        );
+        assert_eq!(
+            DetectedPlatform::detect("https://x.com/user/status/1234567890"),
+            DetectedPlatform::Twitter
+        );
+        assert_eq!(
+            DetectedPlatform::detect("https://twitter.com/user/status/1234567890"),
+            DetectedPlatform::Twitter
+        );
+        assert_eq!(DetectedPlatform::Twitter.label(), "Twitter");
+        assert_eq!(
+            DetectedPlatform::detect("https://www.instagram.com/reel/Cxyz12345/"),
+            DetectedPlatform::Instagram
+        );
+        assert_eq!(
+            DetectedPlatform::detect("https://vimeo.com/123456"),
+            DetectedPlatform::Other
+        );
+        assert_eq!(DetectedPlatform::detect(""), DetectedPlatform::Invalid);
+    }
+
+    #[test]
+    fn builds_args_with_bundled_ffmpeg_location() {
+        let cfg = DownloadConfig::default();
+        let ffmpeg_dir = PathBuf::from("/tmp/bundled-runtime");
+        let args = build_ytdlp_args("https://youtu.be/abc", &cfg, &ffmpeg_dir);
+        assert!(args.contains(&"--ffmpeg-location".to_string()));
+        assert!(args.contains(&"/tmp/bundled-runtime".to_string()));
+        assert!(args.contains(&"--no-playlist".to_string()));
+        assert!(args.contains(&"--playlist-items".to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("https://youtu.be/abc"));
+    }
+
+    #[test]
+    fn youtube_playlist_toggle_allows_playlist_only_for_youtube() {
+        let mut cfg = DownloadConfig::default();
+        cfg.no_playlist = false;
+        let ffmpeg_dir = PathBuf::from("/tmp/bundled-runtime");
+
+        let yt_args = build_ytdlp_args(
+            "https://www.youtube.com/watch?v=abc&list=PL123",
+            &cfg,
+            &ffmpeg_dir,
+        );
+        assert!(!yt_args.contains(&"--no-playlist".to_string()));
+        assert!(!yt_args.contains(&"--playlist-items".to_string()));
+
+        let tw_args = build_ytdlp_args(
+            "https://twitter.com/user/status/1234567890",
+            &cfg,
+            &ffmpeg_dir,
+        );
+        assert!(tw_args.contains(&"--no-playlist".to_string()));
+        assert!(tw_args.contains(&"--playlist-items".to_string()));
+    }
+
+    #[test]
+    fn parses_progress_template_lines() {
+        let parsed = parse_progress_line("PROG| 42.5%| 3.20MiB/s|00:12| 50.00MiB").unwrap();
+        assert!((parsed.0 - 42.5).abs() < 0.01);
+        assert_eq!(parsed.1, "3.20MiB/s");
+        assert_eq!(parsed.2, "00:12");
+        assert_eq!(parsed.3, "50.00MiB");
+    }
+
+    #[test]
+    fn splits_quoted_extra_args() {
+        let args = split_shell_args(r#"--retries 5 --user-agent "Mozilla/5.0 Test""#);
+        assert_eq!(args, vec!["--retries", "5", "--user-agent", "Mozilla/5.0 Test"]);
+    }
+}

@@ -1,0 +1,6 @@
+/target
+/dist
+/vendor/bin
+/vendor/tmp
+/vendor/shaders
+*.log
