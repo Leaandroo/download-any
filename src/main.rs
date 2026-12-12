@@ -28,6 +28,11 @@ fn main() {
                 println!("OK: runtime={:?} hash={}", rt.source, rt.bundle_hash);
                 println!("yt-dlp: {} (v{})", rt.ytdlp_path.display(), ver);
                 println!("ffmpeg: {}", rt.ffmpeg_path.display());
+                println!("ffprobe: {}", rt.ffprobe_path.display());
+                match &rt.qjs_path {
+                    Some(qjs) => println!("qjs: {}", qjs.display()),
+                    None => println!("qjs: (no empaquetado)"),
+                }
                 std::process::exit(0);
             }
             Err(err) => {

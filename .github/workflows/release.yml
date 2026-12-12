@@ -1,0 +1,168 @@
+name: Build & Release (Linux + Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: Linux x86_64 (Portable - glibc 2.35)
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GPUI Linux build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            curl \
+            git \
+            pkg-config \
+            xz-utils \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libxcb1-dev \
+            libxcb-xkb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch bundled yt-dlp, QuickJS and shared FFmpeg/FFprobe
+        run: ./scripts/fetch-binaries.sh --target linux-x86_64
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Verify self-contained runtime & GLIBC version
+        run: |
+          mkdir -p dist
+          cp target/release/download-any dist/download-any-linux-x86_64
+          chmod +x dist/download-any-linux-x86_64
+          ls -lh dist/download-any-linux-x86_64
+          echo "Max GLIBC symbol:"
+          objdump -T dist/download-any-linux-x86_64 | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1
+          PATH="" XDG_DATA_HOME="/tmp/da-ci-test" ./dist/download-any-linux-x86_64 --check-runtime
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: download-any-linux-x86_64
+          path: dist/download-any-linux-x86_64
+          retention-days: 14
+
+  build-windows:
+    name: Windows x86_64 (Portable)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Locate Windows SDK fxc.exe for GPUI D3D11 shaders
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "fxc.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '[\\/]x64[\\/]fxc\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if ($fxc) {
+            echo "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Found fxc.exe: $($fxc.FullName)"
+          } else {
+            Write-Host "fxc.exe not found in default Windows Kits path; relying on find-msvc-tools."
+          }
+
+      - name: Fetch bundled yt-dlp.exe, qjs.exe and shared FFmpeg/FFprobe
+        shell: pwsh
+        run: ./scripts/fetch-binaries.ps1
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Verify self-contained runtime
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\download-any.exe dist\download-any-windows-x86_64.exe -Force
+          Get-Item dist\download-any-windows-x86_64.exe | Format-Table Name, Length -AutoSize
+          .\dist\download-any-windows-x86_64.exe --check-runtime
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: download-any-windows-x86_64
+          path: dist/download-any-windows-x86_64.exe
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          chmod +x download-any-linux-x86_64
+          sha256sum download-any-linux-x86_64 download-any-windows-x86_64.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              release-assets/download-any-linux-x86_64 \
+              release-assets/download-any-windows-x86_64.exe \
+              release-assets/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              release-assets/download-any-linux-x86_64 \
+              release-assets/download-any-windows-x86_64.exe \
+              release-assets/SHA256SUMS.txt \
+              --title "Download Any ${TAG}" \
+              --generate-notes
+          fi

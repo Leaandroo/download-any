@@ -1,22 +1,24 @@
-# Downloads standalone yt-dlp.exe and static ffmpeg.exe into vendor\bin\windows-x86_64\
-# so that Cargo's build.rs can compress and embed them directly into the Rust executable.
+# Downloads standalone yt-dlp.exe, QuickJS (qjs.exe), and shared ffmpeg.exe + ffprobe.exe + DLLs
+# into vendor\bin\windows-x86_64\ so Cargo's build.rs can compress and embed them.
 
 $ErrorActionPreference = "Stop"
 
-# Ensure TLS 1.2 is enabled on Windows PowerShell 5.1
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {
-    # Ignore on newer PowerShell / .NET runtimes where TLS 1.2+ is already managed by the OS
+    # Managed by OS on newer PowerShell/.NET runtimes
 }
 
 $RootDir = Split-Path -Parent $PSScriptRoot
 $Target = "windows-x86_64"
 $OutDir = Join-Path $RootDir "vendor\bin\$Target"
+$BundleDir = Join-Path $OutDir "ffmpeg-bundle"
+$BundleBinDir = Join-Path $BundleDir "bin"
 $TmpDir = Join-Path $RootDir "vendor\tmp\$Target"
 
 $YtDlpUrl = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-$FfmpegUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+$QjsUrl = "https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-windows-x86_64.exe"
+$FfmpegUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip"
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
@@ -34,41 +36,50 @@ try {
         Write-Host "==> yt-dlp.exe already present at $YtDlpOut"
     }
 
-    $FfmpegOut = Join-Path $OutDir "ffmpeg.exe"
-    $FfprobeOut = Join-Path $OutDir "ffprobe.exe"
-    if (-not (Test-Path $FfmpegOut)) {
+    $QjsOut = Join-Path $OutDir "qjs.exe"
+    if (-not (Test-Path $QjsOut)) {
+        Write-Host "==> Downloading QuickJS (qjs.exe) from $QjsUrl..."
+        Invoke-WebRequest -Uri $QjsUrl -OutFile $QjsOut
+    } else {
+        Write-Host "==> qjs.exe already present at $QjsOut"
+    }
+
+    $FfmpegOut = Join-Path $BundleBinDir "ffmpeg.exe"
+    $FfprobeOut = Join-Path $BundleBinDir "ffprobe.exe"
+    if (-not (Test-Path $FfmpegOut) -or -not (Test-Path $FfprobeOut)) {
         if (Test-Path $TmpDir) {
             Remove-Item -Recurse -Force $TmpDir
         }
+        if (Test-Path $BundleDir) {
+            Remove-Item -Recurse -Force $BundleDir
+        }
         New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
+        New-Item -ItemType Directory -Force -Path $BundleBinDir | Out-Null
 
         $Archive = Join-Path $TmpDir "ffmpeg.zip"
-        Write-Host "==> Downloading static ffmpeg from $FfmpegUrl..."
+        Write-Host "==> Downloading shared ffmpeg+ffprobe from $FfmpegUrl..."
         Invoke-WebRequest -Uri $FfmpegUrl -OutFile $Archive
 
-        Write-Host "==> Extracting ffmpeg.exe..."
+        Write-Host "==> Extracting ffmpeg.exe, ffprobe.exe and DLLs..."
         Expand-Archive -Path $Archive -DestinationPath $TmpDir -Force
 
         $FfmpegBin = Get-ChildItem -Path $TmpDir -Recurse -File -Filter "ffmpeg.exe" |
             Where-Object { $_.FullName -match '[\\/]bin[\\/]ffmpeg\.exe$' } |
             Select-Object -First 1
-
         if (-not $FfmpegBin) {
             throw "Failed to locate ffmpeg.exe in downloaded archive."
         }
 
-        Copy-Item -Path $FfmpegBin.FullName -Destination $FfmpegOut -Force
-
-        $FfprobeBin = Get-ChildItem -Path $TmpDir -Recurse -File -Filter "ffprobe.exe" |
-            Where-Object { $_.FullName -match '[\\/]bin[\\/]ffprobe\.exe$' } |
-            Select-Object -First 1
-        if ($FfprobeBin) {
-            Copy-Item -Path $FfprobeBin.FullName -Destination $FfprobeOut -Force
+        $SrcBinDir = $FfmpegBin.DirectoryName
+        Copy-Item -Path (Join-Path $SrcBinDir "ffmpeg.exe") -Destination $FfmpegOut -Force
+        Copy-Item -Path (Join-Path $SrcBinDir "ffprobe.exe") -Destination $FfprobeOut -Force
+        Get-ChildItem -Path $SrcBinDir -File -Filter "*.dll" | ForEach-Object {
+            Copy-Item -Path $_.FullName -Destination (Join-Path $BundleBinDir $_.Name) -Force
         }
 
         Remove-Item -Recurse -Force $TmpDir
     } else {
-        Write-Host "==> ffmpeg.exe already present at $FfmpegOut"
+        Write-Host "==> ffmpeg-bundle already present at $BundleDir"
     }
 } finally {
     $ProgressPreference = $PreviousProgress
@@ -76,3 +87,4 @@ try {
 
 Write-Host "==> Bundled binaries ready:"
 Get-ChildItem -Path $OutDir | Format-Table Name, Length, LastWriteTime -AutoSize
+Get-ChildItem -Path $BundleBinDir | Format-Table Name, Length, LastWriteTime -AutoSize

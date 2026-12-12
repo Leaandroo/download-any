@@ -4,6 +4,7 @@ use crate::config::{
 };
 use crate::ytdlp::{
     CancelHandle, DetectedPlatform, DownloadEvent, UpdateEvent, start_download, start_update,
+    supports_thumbnail_embedding,
 };
 use gpui::prelude::*;
 use gpui::*;
@@ -60,6 +61,7 @@ pub struct DownloadAnyApp {
     cancel_handle: Option<CancelHandle>,
     show_advanced: bool,
     show_logs: bool,
+    logs_copied: bool,
     download_youtube_playlist: bool,
 }
 
@@ -156,6 +158,7 @@ impl DownloadAnyApp {
             cancel_handle: None,
             show_advanced: false,
             show_logs: false,
+            logs_copied: false,
             download_youtube_playlist: false,
         }
     }
@@ -214,6 +217,7 @@ impl DownloadAnyApp {
         self.progress_total.clear();
         self.logs.clear();
         self.show_logs = false;
+        self.logs_copied = false;
 
         let mut run_config = self.config.clone();
         let is_youtube = DetectedPlatform::detect(&raw_url) == DetectedPlatform::YouTube;
@@ -297,6 +301,7 @@ impl DownloadAnyApp {
         self.update_status = UpdateStatus::Updating;
         self.logs.clear();
         self.show_logs = false;
+        self.logs_copied = false;
         cx.notify();
 
         let (tx, rx) = mpsc::channel::<UpdateEvent>();
@@ -371,10 +376,31 @@ impl DownloadAnyApp {
 
     fn push_log(&mut self, line: String) {
         self.logs.push(line);
-        if self.logs.len() > 150 {
-            let drain_count = self.logs.len() - 150;
+        self.logs_copied = false;
+        if self.logs.len() > 400 {
+            let drain_count = self.logs.len() - 400;
             self.logs.drain(0..drain_count);
         }
+    }
+
+    fn copy_logs_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.logs.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(self.logs.join("\n")));
+        self.logs_copied = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(2))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.logs_copied = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn set_preset_dir(&mut self, path: Option<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
@@ -988,13 +1014,34 @@ impl Render for DownloadAnyApp {
                                     .flex()
                                     .flex_wrap()
                                     .gap_2()
-                                    .child(self.render_toggle_row(
-                                        "opt-thumb",
-                                        "Incluir portada",
-                                        self.config.embed_thumbnail,
-                                        |this, _| this.config.embed_thumbnail = !this.config.embed_thumbnail,
-                                        cx,
-                                    ))
+                                    .child(if supports_thumbnail_embedding(&self.config) {
+                                        self.render_toggle_row(
+                                            "opt-thumb",
+                                            "Incluir portada",
+                                            self.config.embed_thumbnail,
+                                            |this, _| {
+                                                this.config.embed_thumbnail =
+                                                    !this.config.embed_thumbnail
+                                            },
+                                            cx,
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_md()
+                                            .bg(rgb(0x13161e))
+                                            .border_1()
+                                            .border_color(rgb(0x222633))
+                                            .text_sm()
+                                            .text_color(rgb(0x6e788c))
+                                            .child("Portada no compatible con este formato")
+                                            .into_any_element()
+                                    })
                                     .child(self.render_toggle_row(
                                         "opt-meta",
                                         "Incluir información del video",
@@ -1106,11 +1153,12 @@ impl Render for DownloadAnyApp {
                     // 5. Collapsible Output / Logs Card (closed by default)
                     .when(!self.logs.is_empty(), |this| {
                         let log_count = self.logs.len();
+                        let logs_copied = self.logs_copied;
                         let recent_logs: Vec<String> = self
                             .logs
                             .iter()
                             .rev()
-                            .take(40)
+                            .take(60)
                             .rev()
                             .cloned()
                             .collect();
@@ -1121,6 +1169,7 @@ impl Render for DownloadAnyApp {
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .gap_2()
                                         .child(
                                             Button::new("toggle-logs")
                                                 .label(if self.show_logs {
@@ -1133,17 +1182,37 @@ impl Render for DownloadAnyApp {
                                                     cx.notify();
                                                 })),
                                         )
-                                        .when(self.show_logs, |row| {
-                                            row.child(
-                                                Button::new("clear-logs")
-                                                    .label("Limpiar")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.logs.clear();
-                                                        this.show_logs = false;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                        }),
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    Button::new("copy-logs")
+                                                        .label(if logs_copied {
+                                                            "Copiado ✓"
+                                                        } else {
+                                                            "Copiar registro"
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.copy_logs_to_clipboard(cx);
+                                                        })),
+                                                )
+                                                .when(self.show_logs, |row| {
+                                                    row.child(
+                                                        Button::new("clear-logs")
+                                                            .label("Limpiar")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.logs.clear();
+                                                                    this.show_logs = false;
+                                                                    this.logs_copied = false;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        ),
                                 )
                                 .when(self.show_logs, |card| {
                                     #[cfg(windows)]

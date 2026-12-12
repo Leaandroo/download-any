@@ -69,13 +69,15 @@ try {
         Write-Host "[2/5] Usando GPUI_FXC_PATH: $($env:GPUI_FXC_PATH)" -ForegroundColor Green
     }
 
-    # 3. Verificar o descargar yt-dlp.exe y ffmpeg.exe empaquetados
+    # 3. Verificar o descargar yt-dlp.exe, qjs.exe y ffmpeg-bundle empaquetados
     $VendorWin = Join-Path $RootDir "vendor\bin\windows-x86_64"
     $YtDlpExe = Join-Path $VendorWin "yt-dlp.exe"
-    $FfmpegExe = Join-Path $VendorWin "ffmpeg.exe"
+    $QjsExe = Join-Path $VendorWin "qjs.exe"
+    $FfmpegExe = Join-Path $VendorWin "ffmpeg-bundle\bin\ffmpeg.exe"
+    $FfprobeExe = Join-Path $VendorWin "ffmpeg-bundle\bin\ffprobe.exe"
 
-    if (-not (Test-Path $YtDlpExe) -or -not (Test-Path $FfmpegExe)) {
-        Write-Host "[3/5] Descargando yt-dlp.exe y ffmpeg.exe..." -ForegroundColor Cyan
+    if (-not (Test-Path $YtDlpExe) -or -not (Test-Path $QjsExe) -or -not (Test-Path $FfmpegExe) -or -not (Test-Path $FfprobeExe)) {
+        Write-Host "[3/5] Descargando yt-dlp.exe, qjs.exe y ffmpeg/ffprobe..." -ForegroundColor Cyan
         & (Join-Path $RootDir "scripts\fetch-binaries.ps1")
         if ($LASTEXITCODE -ne 0) {
             throw "Fallo la descarga de binarios con codigo $LASTEXITCODE"

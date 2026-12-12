@@ -6,6 +6,11 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+const BUNDLE_MAGIC: &[u8; 8] = b"DABN0001";
+const KIND_FILE: u8 = 0;
+const KIND_EXEC: u8 = 1;
+const KIND_SYMLINK: u8 = 2;
+
 fn target_subdir() -> (&'static str, &'static str) {
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| "linux".to_string());
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "x86_64".to_string());
@@ -32,7 +37,123 @@ fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn compress_if_needed(src: &Path, dst: &Path, hash_file: &Path, src_hash: &str) -> io::Result<()> {
+struct BundleEntry {
+    rel_path: String,
+    abs_path: PathBuf,
+    kind: u8,
+    symlink_target: Option<String>,
+}
+
+fn collect_bundle_entries(root: &Path, dir: &Path, out: &mut Vec<BundleEntry>) -> io::Result<()> {
+    let mut children: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .collect();
+    children.sort();
+
+    for path in children {
+        let meta = fs::symlink_metadata(&path)?;
+        let rel = path
+            .strip_prefix(root)
+            .expect("entry inside root")
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&path)?.to_string_lossy().to_string();
+            out.push(BundleEntry {
+                rel_path: rel,
+                abs_path: path,
+                kind: KIND_SYMLINK,
+                symlink_target: Some(target),
+            });
+        } else if meta.is_dir() {
+            collect_bundle_entries(root, &path, out)?;
+        } else if meta.is_file() {
+            let is_exec = is_executable_meta(&meta, &rel);
+            out.push(BundleEntry {
+                rel_path: rel,
+                abs_path: path,
+                kind: if is_exec { KIND_EXEC } else { KIND_FILE },
+                symlink_target: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_executable_meta(meta: &fs::Metadata, rel_path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    (meta.permissions().mode() & 0o111) != 0 || rel_path.starts_with("bin/")
+}
+
+#[cfg(not(unix))]
+fn is_executable_meta(_meta: &fs::Metadata, rel_path: &str) -> bool {
+    rel_path.starts_with("bin/")
+}
+
+fn hash_bundle_entries(entries: &[BundleEntry]) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    for entry in entries {
+        hasher.update(entry.rel_path.as_bytes());
+        hasher.update([entry.kind]);
+        if let Some(ref target) = entry.symlink_target {
+            hasher.update(target.as_bytes());
+        } else {
+            let file_hash = sha256_file(&entry.abs_path)?;
+            hasher.update(file_hash.as_bytes());
+        }
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn pack_bundle_if_needed(
+    entries: &[BundleEntry],
+    dst: &Path,
+    hash_file: &Path,
+    bundle_hash: &str,
+) -> io::Result<()> {
+    if dst.exists()
+        && let Ok(existing_hash) = fs::read_to_string(hash_file)
+        && existing_hash.trim() == bundle_hash
+    {
+        return Ok(());
+    }
+
+    let output = File::create(dst)?;
+    let mut enc = GzEncoder::new(output, Compression::fast());
+    enc.write_all(BUNDLE_MAGIC)?;
+    enc.write_all(&(entries.len() as u32).to_le_bytes())?;
+
+    for entry in entries {
+        let rel_bytes = entry.rel_path.as_bytes();
+        enc.write_all(&(rel_bytes.len() as u32).to_le_bytes())?;
+        enc.write_all(rel_bytes)?;
+        enc.write_all(&[entry.kind])?;
+
+        if let Some(ref target) = entry.symlink_target {
+            let tbytes = target.as_bytes();
+            enc.write_all(&(tbytes.len() as u64).to_le_bytes())?;
+            enc.write_all(tbytes)?;
+        } else {
+            let len = fs::metadata(&entry.abs_path)?.len();
+            enc.write_all(&len.to_le_bytes())?;
+            let mut input = File::open(&entry.abs_path)?;
+            io::copy(&mut input, &mut enc)?;
+        }
+    }
+
+    enc.finish()?;
+    fs::write(hash_file, bundle_hash)?;
+    Ok(())
+}
+
+fn compress_single_if_needed(
+    src: &Path,
+    dst: &Path,
+    hash_file: &Path,
+    src_hash: &str,
+) -> io::Result<()> {
     if dst.exists()
         && let Ok(existing_hash) = fs::read_to_string(hash_file)
         && existing_hash.trim() == src_hash
@@ -56,68 +177,101 @@ fn main() {
 
     let vendor_dir = manifest_dir.join("vendor").join("bin").join(subdir);
     let ytdlp_src = vendor_dir.join(format!("yt-dlp{ext}"));
-    let ffmpeg_src = vendor_dir.join(format!("ffmpeg{ext}"));
+    let qjs_src = vendor_dir.join(format!("qjs{ext}"));
+    let ffmpeg_bundle_dir = vendor_dir.join("ffmpeg-bundle");
+    let ffmpeg_bin = ffmpeg_bundle_dir.join("bin").join(format!("ffmpeg{ext}"));
+    let ffprobe_bin = ffmpeg_bundle_dir.join("bin").join(format!("ffprobe{ext}"));
 
     println!("cargo:rerun-if-changed={}", ytdlp_src.display());
-    println!("cargo:rerun-if-changed={}", ffmpeg_src.display());
+    println!("cargo:rerun-if-changed={}", qjs_src.display());
+    println!("cargo:rerun-if-changed={}", ffmpeg_bundle_dir.display());
     println!("cargo:rerun-if-changed=build.rs");
 
     let generated_path = out_dir.join("bundled_assets.rs");
 
-    if ytdlp_src.exists() && ffmpeg_src.exists() {
-        let ytdlp_hash = sha256_file(&ytdlp_src).expect("failed to hash yt-dlp");
-        let ffmpeg_hash = sha256_file(&ffmpeg_src).expect("failed to hash ffmpeg");
-        let ytdlp_short_hash = &ytdlp_hash[..16];
-        let ffmpeg_short_hash = &ffmpeg_hash[..16];
+    if ytdlp_src.exists() && ffmpeg_bin.exists() && ffprobe_bin.exists() {
+        let mut entries = Vec::new();
+        collect_bundle_entries(&ffmpeg_bundle_dir, &ffmpeg_bundle_dir, &mut entries)
+            .expect("failed to scan ffmpeg-bundle");
+        for entry in &entries {
+            println!("cargo:rerun-if-changed={}", entry.abs_path.display());
+        }
+
+        let ytdlp_hash_full = sha256_file(&ytdlp_src).expect("failed to hash yt-dlp");
+        let ffmpeg_hash_full =
+            hash_bundle_entries(&entries).expect("failed to hash ffmpeg-bundle");
+
+        let ytdlp_short_hash = &ytdlp_hash_full[..16];
+        let ffmpeg_short_hash = &ffmpeg_hash_full[..16];
+
+        let ffmpeg_bundle_gz_path = out_dir.join("ffmpeg-bundle.bin.gz");
+        let ffmpeg_hash_marker = out_dir.join("ffmpeg-bundle.sha256");
+        pack_bundle_if_needed(
+            &entries,
+            &ffmpeg_bundle_gz_path,
+            &ffmpeg_hash_marker,
+            &ffmpeg_hash_full,
+        )
+        .expect("failed to pack ffmpeg-bundle");
+
+        let (has_qjs, qjs_short_hash, qjs_include_expr) = if qjs_src.exists() {
+            let qjs_hash_full = sha256_file(&qjs_src).expect("failed to hash qjs");
+            let qjs_gz_path = out_dir.join("qjs.gz");
+            let qjs_hash_marker = out_dir.join("qjs.gz.sha256");
+            compress_single_if_needed(&qjs_src, &qjs_gz_path, &qjs_hash_marker, &qjs_hash_full)
+                .expect("failed to compress qjs");
+            (
+                true,
+                qjs_hash_full[..16].to_string(),
+                format!("include_bytes!({:?})", qjs_gz_path.to_string_lossy()),
+            )
+        } else {
+            (false, "none".to_string(), "&[]".to_string())
+        };
 
         let mut combined_hasher = Sha256::new();
-        combined_hasher.update(ytdlp_hash.as_bytes());
-        combined_hasher.update(ffmpeg_hash.as_bytes());
+        combined_hasher.update(ytdlp_hash_full.as_bytes());
+        combined_hasher.update(ffmpeg_hash_full.as_bytes());
+        combined_hasher.update(qjs_short_hash.as_bytes());
         let bundle_hash = format!("{:x}", combined_hasher.finalize());
         let short_hash = &bundle_hash[..16];
 
-        let ffmpeg_gz_path = out_dir.join("ffmpeg.gz");
-        let ffmpeg_hash_marker = out_dir.join("ffmpeg.gz.sha256");
-        compress_if_needed(&ffmpeg_src, &ffmpeg_gz_path, &ffmpeg_hash_marker, &ffmpeg_hash)
-            .expect("failed to compress ffmpeg binary");
-
         let ytdlp_lit = format!("{:?}", ytdlp_src.to_string_lossy());
-        let ffmpeg_gz_lit = format!("{:?}", ffmpeg_gz_path.to_string_lossy());
+        let ffmpeg_gz_lit = format!("{:?}", ffmpeg_bundle_gz_path.to_string_lossy());
 
         let code = format!(
             r#"pub const HAS_BUNDLED_DEPS: bool = true;
+pub const HAS_BUNDLED_QJS: bool = {has_qjs};
 pub const BUNDLE_HASH: &str = "{short_hash}";
 pub const YTDLP_HASH: &str = "{ytdlp_short_hash}";
 pub const FFMPEG_HASH: &str = "{ffmpeg_short_hash}";
+pub const QJS_HASH: &str = "{qjs_short_hash}";
 pub const BIN_EXT: &str = "{ext}";
 pub static YTDLP_BYTES: &[u8] = include_bytes!({ytdlp_lit});
-pub static FFMPEG_GZ_BYTES: &[u8] = include_bytes!({ffmpeg_gz_lit});
+pub static FFMPEG_BUNDLE_GZ_BYTES: &[u8] = include_bytes!({ffmpeg_gz_lit});
+pub static QJS_GZ_BYTES: &[u8] = {qjs_include_expr};
 "#,
-            short_hash = short_hash,
-            ytdlp_short_hash = ytdlp_short_hash,
-            ffmpeg_short_hash = ffmpeg_short_hash,
-            ext = ext,
-            ytdlp_lit = ytdlp_lit,
-            ffmpeg_gz_lit = ffmpeg_gz_lit,
         );
 
         let mut f = File::create(&generated_path).expect("failed to write bundled_assets.rs");
         f.write_all(code.as_bytes()).unwrap();
     } else {
         println!(
-            "cargo:warning=Bundled binaries not found in {}. Run ./scripts/fetch-binaries.sh (Linux/macOS) or scripts/fetch-binaries.ps1 (Windows) to embed yt-dlp and ffmpeg into the executable.",
+            "cargo:warning=Bundled binaries not found in {}. Run ./scripts/fetch-binaries.sh (Linux/macOS) or scripts/fetch-binaries.ps1 (Windows) to embed yt-dlp, ffmpeg, ffprobe and qjs.",
             vendor_dir.display()
         );
         let code = format!(
             r#"pub const HAS_BUNDLED_DEPS: bool = false;
+pub const HAS_BUNDLED_QJS: bool = false;
 pub const BUNDLE_HASH: &str = "none";
 pub const YTDLP_HASH: &str = "none";
 pub const FFMPEG_HASH: &str = "none";
+pub const QJS_HASH: &str = "none";
 pub const BIN_EXT: &str = "{ext}";
 pub static YTDLP_BYTES: &[u8] = &[];
-pub static FFMPEG_GZ_BYTES: &[u8] = &[];
+pub static FFMPEG_BUNDLE_GZ_BYTES: &[u8] = &[];
+pub static QJS_GZ_BYTES: &[u8] = &[];
 "#,
-            ext = ext,
         );
         let mut f = File::create(&generated_path).expect("failed to write bundled_assets.rs");
         f.write_all(code.as_bytes()).unwrap();

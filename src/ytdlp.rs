@@ -1,5 +1,5 @@
 use crate::bundled::BundledRuntime;
-use crate::config::{DownloadConfig, DownloadMode, VideoContainer};
+use crate::config::{AudioFormat, DownloadConfig, DownloadMode, VideoContainer};
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -121,11 +121,22 @@ pub fn normalize_url(raw_url: &str) -> Result<String> {
     Ok(parsed.to_string())
 }
 
-/// Builds the exact yt-dlp CLI arguments using the bundled ffmpeg location.
+/// Returns true if yt-dlp can embed a cover thumbnail into the selected output format.
+pub fn supports_thumbnail_embedding(config: &DownloadConfig) -> bool {
+    match config.mode {
+        DownloadMode::AudioOnly => config.audio_format != AudioFormat::Wav,
+        DownloadMode::VideoAndAudio | DownloadMode::VideoOnly => {
+            config.video_container != VideoContainer::Webm
+        }
+    }
+}
+
+/// Builds the exact yt-dlp CLI arguments using the bundled ffmpeg/ffprobe and QuickJS locations.
 pub fn build_ytdlp_args(
     url: &str,
     config: &DownloadConfig,
     ffmpeg_dir: &Path,
+    qjs_path: Option<&Path>,
 ) -> Vec<String> {
     let mut args = vec![
         "--newline".to_string(),
@@ -135,6 +146,12 @@ pub fn build_ytdlp_args(
         "--ffmpeg-location".to_string(),
         ffmpeg_dir.to_string_lossy().to_string(),
     ];
+
+    if let Some(qjs) = qjs_path {
+        args.push("--no-js-runtimes".to_string());
+        args.push("--js-runtimes".to_string());
+        args.push(format!("quickjs:{}", qjs.to_string_lossy()));
+    }
 
     // Output path & template (always defaults to the user's Downloads directory)
     let out_dir = if config.output_dir.trim().is_empty() {
@@ -223,7 +240,7 @@ pub fn build_ytdlp_args(
         args.push("--embed-subs".to_string());
     }
 
-    if config.embed_thumbnail {
+    if config.embed_thumbnail && supports_thumbnail_embedding(config) {
         args.push("--embed-thumbnail".to_string());
     }
 
@@ -383,7 +400,12 @@ pub fn start_download(
             return;
         }
 
-        let args = build_ytdlp_args(&url, &config, &runtime.ffmpeg_dir);
+        let args = build_ytdlp_args(
+            &url,
+            &config,
+            &runtime.ffmpeg_dir,
+            runtime.qjs_path.as_deref(),
+        );
         let preview = format!("yt-dlp {}", args.join(" "));
         let _ = tx.send(DownloadEvent::Started {
             command_preview: preview,
@@ -685,13 +707,42 @@ mod tests {
     #[test]
     fn builds_args_with_bundled_ffmpeg_location() {
         let cfg = DownloadConfig::default();
-        let ffmpeg_dir = PathBuf::from("/tmp/bundled-runtime");
-        let args = build_ytdlp_args("https://youtu.be/abc", &cfg, &ffmpeg_dir);
+        let ffmpeg_dir = PathBuf::from("/tmp/bundled-runtime/bin");
+        let qjs = PathBuf::from("/tmp/bundled-runtime/qjs");
+        let args = build_ytdlp_args("https://youtu.be/abc", &cfg, &ffmpeg_dir, Some(&qjs));
         assert!(args.contains(&"--ffmpeg-location".to_string()));
-        assert!(args.contains(&"/tmp/bundled-runtime".to_string()));
+        assert!(args.contains(&"/tmp/bundled-runtime/bin".to_string()));
+        assert!(args.contains(&"--no-js-runtimes".to_string()));
+        assert!(args.contains(&"--js-runtimes".to_string()));
+        assert!(args.contains(&"quickjs:/tmp/bundled-runtime/qjs".to_string()));
         assert!(args.contains(&"--no-playlist".to_string()));
         assert!(args.contains(&"--playlist-items".to_string()));
+        assert!(args.contains(&"--embed-thumbnail".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("https://youtu.be/abc"));
+    }
+
+    #[test]
+    fn skips_embed_thumbnail_for_webm_and_wav() {
+        let ffmpeg_dir = PathBuf::from("/tmp/bundled-runtime/bin");
+
+        let mut webm_cfg = DownloadConfig::default();
+        webm_cfg.embed_thumbnail = true;
+        webm_cfg.video_container = VideoContainer::Webm;
+        let webm_args = build_ytdlp_args("https://youtu.be/abc", &webm_cfg, &ffmpeg_dir, None);
+        assert!(!webm_args.contains(&"--embed-thumbnail".to_string()));
+
+        let mut mkv_cfg = DownloadConfig::default();
+        mkv_cfg.embed_thumbnail = true;
+        mkv_cfg.video_container = VideoContainer::Mkv;
+        let mkv_args = build_ytdlp_args("https://youtu.be/abc", &mkv_cfg, &ffmpeg_dir, None);
+        assert!(mkv_args.contains(&"--embed-thumbnail".to_string()));
+
+        let mut wav_cfg = DownloadConfig::default();
+        wav_cfg.embed_thumbnail = true;
+        wav_cfg.mode = DownloadMode::AudioOnly;
+        wav_cfg.audio_format = AudioFormat::Wav;
+        let wav_args = build_ytdlp_args("https://youtu.be/abc", &wav_cfg, &ffmpeg_dir, None);
+        assert!(!wav_args.contains(&"--embed-thumbnail".to_string()));
     }
 
     #[test]
@@ -704,6 +755,7 @@ mod tests {
             "https://www.youtube.com/watch?v=abc&list=PL123",
             &cfg,
             &ffmpeg_dir,
+            None,
         );
         assert!(!yt_args.contains(&"--no-playlist".to_string()));
         assert!(!yt_args.contains(&"--playlist-items".to_string()));
@@ -712,6 +764,7 @@ mod tests {
             "https://twitter.com/user/status/1234567890",
             &cfg,
             &ffmpeg_dir,
+            None,
         );
         assert!(tw_args.contains(&"--no-playlist".to_string()));
         assert!(tw_args.contains(&"--playlist-items".to_string()));
