@@ -8,12 +8,28 @@ use crate::ytdlp::{
 };
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::Disableable;
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Input, InputState};
+use gpui_component::Icon;
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::progress::Progress;
-use std::sync::mpsc;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
+
+// Crisp inline SVG icons (Lucide-compatible strokes) so zero external asset setup is required.
+const ICON_CHEVRONS_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 17 5-5-5-5"/><path d="m13 17 5-5-5-5"/></svg>"#;
+const ICON_DOWNLOAD_TRAY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>"#;
+const ICON_FOLDER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>"#;
+const ICON_SETTINGS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>"#;
+const ICON_UPDATES: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/></svg>"#;
+const ICON_INFO: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>"#;
+const ICON_LINK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>"#;
+const ICON_SPARKLES: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/></svg>"#;
+const ICON_MUSIC: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>"#;
+const ICON_VOLUME_X: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/></svg>"#;
+const ICON_CLIPBOARD: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>"#;
+const ICON_PLUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>"#;
+const ICON_X: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#;
 
 #[derive(Debug, Clone)]
 enum RuntimeStatus {
@@ -38,9 +54,42 @@ enum UpdateStatus {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveView {
+    Save,
+    Settings,
+    Updates,
+    About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Format,
+    Destination,
+    Network,
+}
+
+impl SettingsTab {
+    const ALL: &'static [Self] = &[Self::Format, Self::Destination, Self::Network];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Format => "Formato y contenido",
+            Self::Destination => "Carpeta y nombre",
+            Self::Network => "Sesión y red",
+        }
+    }
+}
+
 pub struct DownloadAnyApp {
     runtime: RuntimeStatus,
     config: DownloadConfig,
+    app_icon: Arc<gpui::Image>,
+
+    // Navigation & overlays
+    active_view: ActiveView,
+    settings_tab: SettingsTab,
+    show_services: bool,
 
     // Inputs managed by gpui-component
     url_input: Entity<InputState>,
@@ -50,7 +99,7 @@ pub struct DownloadAnyApp {
     rate_limit_input: Entity<InputState>,
     extra_args_input: Entity<InputState>,
 
-    // Active download state
+    // Active download & updater state
     status: DownloadStatus,
     update_status: UpdateStatus,
     progress_percent: f32,
@@ -59,10 +108,11 @@ pub struct DownloadAnyApp {
     progress_total: String,
     logs: Vec<String>,
     cancel_handle: Option<CancelHandle>,
-    show_advanced: bool,
     show_logs: bool,
     logs_copied: bool,
     download_youtube_playlist: bool,
+
+    _subscriptions: Vec<Subscription>,
 }
 
 impl DownloadAnyApp {
@@ -70,18 +120,30 @@ impl DownloadAnyApp {
         let config = DownloadConfig::load();
 
         let url_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Pegá el enlace acá...")
+            InputState::new(window, cx).placeholder("Pegá el enlace acá")
         });
 
-        let default_dir = config.output_dir.clone();
+        let url_sub = cx.subscribe(&url_input, |this: &mut Self, _, event: &InputEvent, cx| {
+            match event {
+                InputEvent::PressEnter { .. } => {
+                    this.trigger_download(cx);
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
+            }
+        });
+
         #[cfg(windows)]
-        let output_dir_placeholder = r"C:\Users\usuario\Downloads";
+        let dir_placeholder = r"C:\Users\usuario\Downloads";
         #[cfg(not(windows))]
-        let output_dir_placeholder = "/home/usuario/Downloads";
+        let dir_placeholder = "/home/usuario/Downloads";
+
+        let default_dir = config.output_dir.clone();
         let output_dir_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(output_dir_placeholder)
+                .placeholder(dir_placeholder)
                 .default_value(default_dir)
         });
 
@@ -113,7 +175,7 @@ impl DownloadAnyApp {
                 .default_value(default_extra)
         });
 
-        // Prepare bundled yt-dlp + ffmpeg asynchronously so the window opens immediately.
+        // Prepare bundled runtime asynchronously so the window opens immediately.
         let (tx, rx) = mpsc::channel::<Result<BundledRuntime, String>>();
         std::thread::spawn(move || {
             let res = BundledRuntime::prepare().map_err(|e| format!("{e:#}"));
@@ -139,9 +201,18 @@ impl DownloadAnyApp {
         })
         .detach();
 
+        let app_icon = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            crate::APP_ICON_UI_PNG.to_vec(),
+        ));
+
         Self {
             runtime: RuntimeStatus::Preparing,
             config,
+            app_icon,
+            active_view: ActiveView::Save,
+            settings_tab: SettingsTab::Format,
+            show_services: false,
             url_input,
             output_dir_input,
             output_template_input,
@@ -156,10 +227,10 @@ impl DownloadAnyApp {
             progress_total: String::new(),
             logs: Vec::new(),
             cancel_handle: None,
-            show_advanced: false,
             show_logs: false,
             logs_copied: false,
             download_youtube_playlist: false,
+            _subscriptions: vec![url_sub],
         }
     }
 
@@ -172,10 +243,61 @@ impl DownloadAnyApp {
         self.config.save();
     }
 
+    fn switch_view(&mut self, view: ActiveView, cx: &mut Context<Self>) {
+        if self.active_view == ActiveView::Settings && view != ActiveView::Settings {
+            self.sync_inputs_to_config(cx);
+        }
+        self.show_services = false;
+        self.active_view = view;
+        cx.notify();
+    }
+
+    fn open_downloads_folder(&mut self, cx: &mut Context<Self>) {
+        self.sync_inputs_to_config(cx);
+        let dir = if self.config.output_dir.trim().is_empty() {
+            DownloadConfig::default_download_dir()
+        } else {
+            std::path::PathBuf::from(self.config.output_dir.trim())
+        };
+        let _ = std::fs::create_dir_all(&dir);
+
+        #[cfg(target_os = "linux")]
+        {
+            let _ = Command::new("xdg-open")
+                .arg(&dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("open")
+                .arg(&dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = Command::new("explorer")
+                .arg(&dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    }
+
     fn trigger_download(&mut self, cx: &mut Context<Self>) {
         if self.status == DownloadStatus::Running {
             return;
         }
+
         if self.update_status == UpdateStatus::Updating {
             self.status = DownloadStatus::Error(
                 "Esperá a que termine la actualización antes de descargar.".to_string(),
@@ -210,6 +332,7 @@ impl DownloadAnyApp {
             return;
         }
 
+        self.show_services = false;
         self.status = DownloadStatus::Running;
         self.progress_percent = 0.0;
         self.progress_speed.clear();
@@ -232,8 +355,15 @@ impl DownloadAnyApp {
             let mut finished = false;
             while !finished {
                 let mut batch = Vec::new();
-                while let Ok(ev) = rx.try_recv() {
-                    batch.push(ev);
+                loop {
+                    match rx.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            finished = true;
+                            break;
+                        }
+                    }
                 }
 
                 if !batch.is_empty() {
@@ -287,9 +417,7 @@ impl DownloadAnyApp {
     }
 
     fn trigger_update(&mut self, cx: &mut Context<Self>) {
-        if self.status == DownloadStatus::Running
-            || self.update_status == UpdateStatus::Updating
-        {
+        if self.status == DownloadStatus::Running || self.update_status == UpdateStatus::Updating {
             return;
         }
 
@@ -302,10 +430,10 @@ impl DownloadAnyApp {
         self.logs.clear();
         self.show_logs = false;
         self.logs_copied = false;
-        cx.notify();
 
         let (tx, rx) = mpsc::channel::<UpdateEvent>();
         start_update(runtime, tx);
+        cx.notify();
 
         cx.spawn(async move |this, cx| {
             let mut finished = false;
@@ -334,19 +462,21 @@ impl DownloadAnyApp {
                                     app.push_log(line);
                                 }
                                 UpdateEvent::Finished { success, message } => {
-                                    if success {
-                                        app.update_status = UpdateStatus::Success(message);
+                                    app.update_status = if success {
+                                        UpdateStatus::Success(message)
                                     } else {
-                                        app.update_status = UpdateStatus::Error(message);
-                                    }
+                                        UpdateStatus::Error(message)
+                                    };
                                     finished = true;
                                 }
                             }
                         }
                         if disconnected && !finished {
-                            app.update_status = UpdateStatus::Error(
-                                "La actualización se interrumpió inesperadamente.".to_string(),
-                            );
+                            if app.update_status == UpdateStatus::Updating {
+                                app.update_status = UpdateStatus::Error(
+                                    "La actualización se interrumpió inesperadamente.".to_string(),
+                                );
+                            }
                             finished = true;
                         }
                         cx.notify();
@@ -403,7 +533,12 @@ impl DownloadAnyApp {
         .detach();
     }
 
-    fn set_preset_dir(&mut self, path: Option<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_preset_dir(
+        &mut self,
+        path: Option<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(p) = path {
             let s = p.to_string_lossy().to_string();
             self.config.output_dir = s.clone();
@@ -427,39 +562,150 @@ impl DownloadAnyApp {
         }
     }
 
-    fn render_runtime_badge(&self) -> impl IntoElement {
-        match &self.runtime {
-            RuntimeStatus::Preparing => div()
-                .px_3()
-                .py_1()
-                .rounded_full()
-                .bg(rgb(0x2a2414))
-                .border_1()
-                .border_color(rgb(0x6b5314))
-                .text_xs()
-                .text_color(rgb(0xf5c451))
-                .child("Iniciando..."),
-            RuntimeStatus::Ready(_) => div()
-                .px_3()
-                .py_1()
-                .rounded_full()
-                .bg(rgb(0x122b20))
-                .border_1()
-                .border_color(rgb(0x1f6b47))
-                .text_xs()
-                .text_color(rgb(0x52e09b))
-                .child("● Listo"),
-            RuntimeStatus::Failed(_) => div()
-                .px_3()
-                .py_1()
-                .rounded_full()
-                .bg(rgb(0x331619))
-                .border_1()
-                .border_color(rgb(0x8c2832))
-                .text_xs()
-                .text_color(rgb(0xff7b88))
-                .child("● Error al iniciar"),
-        }
+    fn active_settings_summary(&self, cx: &App) -> String {
+        let format_part = match self.config.mode {
+            DownloadMode::AudioOnly => self.config.audio_format.label().to_string(),
+            DownloadMode::VideoAndAudio | DownloadMode::VideoOnly => format!(
+                "{} · {}",
+                self.config.quality.label(),
+                self.config.video_container.label()
+            ),
+        };
+
+        let dir_raw = self.output_dir_input.read(cx).value().to_string();
+        let dir_short = Path::new(dir_raw.trim())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Descargas");
+
+        format!("{format_part} · {dir_short}")
+    }
+
+    fn render_sidebar_item(
+        &self,
+        id: &'static str,
+        icon_bytes: &'static [u8],
+        label: &'static str,
+        active: bool,
+        target: ActiveView,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .w(px(72.0))
+            .py_2p5()
+            .rounded_xl()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .cursor_pointer()
+            .bg(if active { rgb(0xf2f2f2) } else { rgba(0x00000000) })
+            .hover(|s| {
+                if active {
+                    s.bg(rgb(0xffffff))
+                } else {
+                    s.bg(rgb(0x202020))
+                }
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.switch_view(target, cx);
+            }))
+            .child(svg_icon(
+                icon_bytes,
+                19.0,
+                if active { rgb(0x0a0a0a) } else { rgb(0xb0b0b0) },
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active { rgb(0x0a0a0a) } else { rgb(0x8e8e8e) })
+                    .child(label),
+            )
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(86.0))
+            .h_full()
+            .flex_shrink_0()
+            .bg(rgb(0x141414))
+            .border_r_1()
+            .border_color(rgb(0x1e1e1e))
+            .py_3()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_between()
+            .child(
+                // Top brand mark + primary action
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .id("brand-home")
+                            .w(px(64.0))
+                            .h(px(40.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.switch_view(ActiveView::Save, cx);
+                            }))
+                            .child(img(self.app_icon.clone()).size(px(34.0))),
+                    )
+                    .child(self.render_sidebar_item(
+                        "nav-save",
+                        ICON_DOWNLOAD_TRAY,
+                        "Descargar",
+                        self.active_view == ActiveView::Save,
+                        ActiveView::Save,
+                        cx,
+                    )),
+            )
+            .child(
+                // Bottom utility items
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .child(self.render_sidebar_item(
+                        "nav-settings",
+                        ICON_SETTINGS,
+                        "Ajustes",
+                        self.active_view == ActiveView::Settings,
+                        ActiveView::Settings,
+                        cx,
+                    ))
+                    .child(self.render_sidebar_item(
+                        "nav-updates",
+                        ICON_UPDATES,
+                        "Actualizar",
+                        self.active_view == ActiveView::Updates,
+                        ActiveView::Updates,
+                        cx,
+                    ))
+                    .child(self.render_sidebar_item(
+                        "nav-about",
+                        ICON_INFO,
+                        "Acerca de",
+                        self.active_view == ActiveView::About,
+                        ActiveView::About,
+                        cx,
+                    )),
+            )
     }
 
     fn render_platform_badge(&self, raw_url: &str) -> Option<Div> {
@@ -469,25 +715,28 @@ impl DownloadAnyApp {
         }
 
         let platform = DetectedPlatform::detect(trimmed);
-        let (bg, border, fg) = match platform {
-            DetectedPlatform::YouTube => (0x361519, 0x8f2430, 0xff6b7a),
-            DetectedPlatform::Twitter => (0x132638, 0x226699, 0x5cc3ff),
-            DetectedPlatform::Instagram => (0x36172d, 0x992b78, 0xff7ad9),
-            DetectedPlatform::Other => (0x1e2238, 0x455099, 0x99a8ff),
-            DetectedPlatform::Invalid => (0x2e2315, 0x7d5822, 0xf2b95c),
+        let (dot_color, text_color) = match platform {
+            DetectedPlatform::YouTube => (0xff5c6c, 0xd8d8d8),
+            DetectedPlatform::Twitter => (0x4cb8ff, 0xd8d8d8),
+            DetectedPlatform::Instagram => (0xf472b6, 0xd8d8d8),
+            DetectedPlatform::Other => (0x9ca3af, 0xb8b8b8),
+            DetectedPlatform::Invalid => (0xf59e0b, 0xf5b942),
         };
 
         Some(
             div()
+                .flex()
+                .items_center()
+                .gap_1p5()
                 .px_2p5()
                 .py_1()
-                .rounded_md()
-                .bg(rgb(bg))
+                .rounded_full()
+                .bg(rgb(0x141414))
                 .border_1()
-                .border_color(rgb(border))
+                .border_color(rgb(0x262626))
                 .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(fg))
+                .text_color(rgb(text_color))
+                .child(div().w_1p5().h_1p5().rounded_full().bg(rgb(dot_color)))
                 .child(platform.label()),
         )
     }
@@ -507,11 +756,12 @@ impl DownloadAnyApp {
             .gap_2p5()
             .px_3()
             .py_2()
-            .rounded_md()
+            .rounded_lg()
             .cursor_pointer()
-            .bg(if checked { rgb(0x1a2636) } else { rgb(0x161922) })
+            .bg(if checked { rgb(0x1e1e1e) } else { rgb(0x121212) })
             .border_1()
-            .border_color(if checked { rgb(0x2e5b8f) } else { rgb(0x262b38) })
+            .border_color(if checked { rgb(0x4a4a4a) } else { rgb(0x242424) })
+            .hover(|s| s.bg(rgb(0x222222)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 on_toggle(this, cx);
                 this.config.save();
@@ -525,420 +775,780 @@ impl DownloadAnyApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(if checked { rgb(0x3b82f6) } else { rgb(0x232836) })
+                    .bg(if checked { rgb(0xf2f2f2) } else { rgb(0x1b1b1b) })
                     .border_1()
-                    .border_color(if checked { rgb(0x60a5fa) } else { rgb(0x3d465c) })
+                    .border_color(if checked { rgb(0xf2f2f2) } else { rgb(0x3a3a3a) })
                     .text_xs()
-                    .text_color(rgb(0xffffff))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0x0a0a0a))
                     .child(if checked { "✓" } else { "" }),
             )
-            .child(div().text_sm().text_color(rgb(0xdbe3f0)).child(label))
+            .child(div().text_sm().text_color(rgb(0xe0e0e0)).child(label))
     }
-}
 
-fn section_card() -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .rounded_xl()
-        .bg(rgb(0x13161f))
-        .border_1()
-        .border_color(rgb(0x232838))
-}
+    fn render_logs_drawer(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.logs.is_empty() {
+            return None;
+        }
 
-fn section_label(text: &'static str) -> impl IntoElement {
-    div()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0x8c97ad))
-        .child(text)
-}
+        #[cfg(windows)]
+        let log_font = "Consolas";
+        #[cfg(not(windows))]
+        let log_font = "monospace";
 
-impl Render for DownloadAnyApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let log_count = self.logs.len();
+        let logs_copied = self.logs_copied;
+        let recent_logs: Vec<String> = self.logs.iter().rev().take(60).rev().cloned().collect();
+
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_xl()
+                .bg(rgb(0x111111))
+                .border_1()
+                .border_color(rgb(0x242424))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            pill_action_btn(
+                                "toggle-logs",
+                                if self.show_logs {
+                                    format!("Ocultar registro ({log_count}) ▲")
+                                } else {
+                                    format!("Ver registro ({log_count}) ▼")
+                                },
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_logs = !this.show_logs;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    pill_action_btn(
+                                        "copy-logs",
+                                        if logs_copied {
+                                            "Copiado ✓".to_string()
+                                        } else {
+                                            "Copiar registro".to_string()
+                                        },
+                                        logs_copied,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.copy_logs_to_clipboard(cx);
+                                    })),
+                                )
+                                .when(self.show_logs, |row| {
+                                    row.child(
+                                        pill_action_btn(
+                                            "clear-logs",
+                                            "Limpiar".to_string(),
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.logs.clear();
+                                            this.show_logs = false;
+                                            this.logs_copied = false;
+                                            cx.notify();
+                                        })),
+                                    )
+                                }),
+                        ),
+                )
+                .when(self.show_logs, |card| {
+                    card.child(
+                        div()
+                            .max_h(px(180.0))
+                            .id("logs-scroll")
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .p_2p5()
+                            .rounded_lg()
+                            .bg(rgb(0x070707))
+                            .border_1()
+                            .border_color(rgb(0x1f1f1f))
+                            .font_family(log_font)
+                            .text_xs()
+                            .text_color(rgb(0x9a9a9a))
+                            .children(recent_logs.into_iter().map(|line| div().child(line))),
+                    )
+                }),
+        )
+    }
+
+    fn render_save_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current_url = self.url_input.read(cx).value().to_string();
+        let has_url = !current_url.trim().is_empty();
         let is_running = self.status == DownloadStatus::Running;
         let is_updating = self.update_status == UpdateStatus::Updating;
-        let is_ready = matches!(self.runtime, RuntimeStatus::Ready(_));
-        let is_audio_only = self.config.mode == DownloadMode::AudioOnly;
+        let is_youtube = DetectedPlatform::detect(&current_url) == DetectedPlatform::YouTube;
+        let summary = self.active_settings_summary(cx);
 
-        // Mode chips
-        let mode_row = div().flex().flex_wrap().gap_2().children(
-            DownloadMode::ALL.iter().copied().map(|mode| {
+        #[cfg(windows)]
+        let mono_font = "Consolas";
+        #[cfg(not(windows))]
+        let mono_font = "monospace";
+
+        // Top row: centered `+ servicios compatibles` pill + top-right circular downloads folder button
+        let top_bar = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_5()
+            .pt_4()
+            .pb_2()
+            .child(div().w(px(34.0)))
+            .child(
+                div()
+                    .id("supported-services-btn")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x161616)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_services = !this.show_services;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded_full()
+                            .bg(rgb(0x222222))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(svg_icon(
+                                if self.show_services { ICON_X } else { ICON_PLUS },
+                                11.0,
+                                rgb(0xcfcfcf),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font)
+                            .text_xs()
+                            .text_color(rgb(0xcfcfcf))
+                            .child("Servicios compatibles"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("open-downloads-dir-btn")
+                    .w(px(34.0))
+                    .h(px(34.0))
+                    .rounded_full()
+                    .bg(rgb(0x181818))
+                    .border_1()
+                    .border_color(if is_running {
+                        rgb(0x525252)
+                    } else {
+                        rgb(0x242424)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x242424)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_downloads_folder(cx);
+                    }))
+                    .child(svg_icon(ICON_FOLDER, 16.0, rgb(0xd0d0d0))),
+            );
+
+        let services_panel = self.show_services.then(|| {
+            div()
+                .w_full()
+                .max_w(px(440.0))
+                .mx_auto()
+                .px_4()
+                .py_3()
+                .rounded_xl()
+                .bg(rgb(0x121212))
+                .border_1()
+                .border_color(rgb(0x262626))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(service_chip("YouTube", 0xff5c6c))
+                        .child(service_chip("Twitter", 0x4cb8ff))
+                        .child(service_chip("Instagram", 0xf472b6)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_center()
+                        .text_color(rgb(0x7a7a7a))
+                        .child("Pegá el enlace directo y se detecta automáticamente."),
+                )
+        });
+
+        // Segmented mode selector matching the reference: auto | audio | sin audio
+        let mode_switcher = div()
+            .flex()
+            .items_center()
+            .rounded_xl()
+            .bg(rgb(0x191919))
+            .border_1()
+            .border_color(rgb(0x262626))
+            .overflow_hidden()
+            .children(DownloadMode::ALL.iter().copied().map(|mode| {
+                let (icon, accent) = match mode {
+                    DownloadMode::VideoAndAudio => (ICON_SPARKLES, 0xf5b942),
+                    DownloadMode::AudioOnly => (ICON_MUSIC, 0xb084f5),
+                    DownloadMode::VideoOnly => (ICON_VOLUME_X, 0xe06c75),
+                };
+                let label = mode.label();
                 let selected = self.config.mode == mode;
-                let mut btn = Button::new(SharedString::from(format!("mode-{mode:?}")))
-                    .label(mode.label())
+                div()
+                    .id(SharedString::from(format!("mode-{mode:?}")))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_3p5()
+                    .py_2()
+                    .rounded_xl()
+                    .cursor_pointer()
+                    .bg(if selected {
+                        rgb(0xf2f2f2)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(|s| {
+                        if selected {
+                            s.bg(rgb(0xffffff))
+                        } else {
+                            s.bg(rgb(0x242424))
+                        }
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.config.mode = mode;
                         this.config.save();
                         cx.notify();
-                    }));
-                if selected {
-                    btn = btn.primary();
-                }
-                btn
-            }),
-        );
-
-        // Quality chips
-        let quality_row = div().flex().flex_wrap().gap_2().children(
-            VideoQuality::ALL.iter().copied().map(|q| {
-                let selected = self.config.quality == q;
-                let mut btn = Button::new(SharedString::from(format!("qual-{q:?}")))
-                    .label(q.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.config.quality = q;
-                        this.config.save();
-                        cx.notify();
-                    }));
-                if selected {
-                    btn = btn.primary();
-                }
-                btn
-            }),
-        );
-
-        // Container chips
-        let container_row = div().flex().flex_wrap().gap_2().children(
-            VideoContainer::ALL.iter().copied().map(|c| {
-                let selected = self.config.video_container == c;
-                let mut btn = Button::new(SharedString::from(format!("cont-{c:?}")))
-                    .label(c.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.config.video_container = c;
-                        this.config.save();
-                        cx.notify();
-                    }));
-                if selected {
-                    btn = btn.primary();
-                }
-                btn
-            }),
-        );
-
-        // Audio format chips
-        let audio_row = div().flex().flex_wrap().gap_2().children(
-            AudioFormat::ALL.iter().copied().map(|af| {
-                let selected = self.config.audio_format == af;
-                let mut btn = Button::new(SharedString::from(format!("aud-{af:?}")))
-                    .label(af.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.config.audio_format = af;
-                        this.config.save();
-                        cx.notify();
-                    }));
-                if selected {
-                    btn = btn.primary();
-                }
-                btn
-            }),
-        );
-
-        // Cookies browser chips
-        let cookies_row = div().flex().flex_wrap().gap_2().children(
-            CookiesBrowser::ALL.iter().copied().map(|browser| {
-                let selected = self.config.cookies_browser == browser;
-                let mut btn = Button::new(SharedString::from(format!("cookie-{browser:?}")))
-                    .label(browser.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.config.cookies_browser = browser;
-                        this.config.save();
-                        cx.notify();
-                    }));
-                if selected {
-                    btn = btn.primary();
-                }
-                btn
-            }),
-        );
-
-        // Update banner
-        let update_banner = match &self.update_status {
-            UpdateStatus::Idle => None,
-            UpdateStatus::Updating => Some(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(0x132238))
-                    .border_1()
-                    .border_color(rgb(0x28568f))
-                    .text_sm()
-                    .text_color(rgb(0x7cc0ff))
-                    .child("Buscando actualizaciones..."),
-            ),
-            UpdateStatus::Success(msg) => Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(0x11291e))
-                    .border_1()
-                    .border_color(rgb(0x216b48))
-                    .text_sm()
-                    .text_color(rgb(0x63e6a6))
-                    .child(div().flex_1().child(msg.clone()))
+                    }))
+                    .child(svg_icon(icon, 14.0, rgb(accent)))
                     .child(
                         div()
-                            .id("dismiss-update-success")
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0x63e6a6))
-                            .hover(|s| s.bg(rgb(0x1a3d2d)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.update_status = UpdateStatus::Idle;
-                                cx.notify();
-                            }))
-                            .child("×"),
-                    ),
-            ),
-            UpdateStatus::Error(msg) => Some(
+                            .font_family(mono_font)
+                            .text_xs()
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if selected { rgb(0x0a0a0a) } else { rgb(0xb8b8b8) })
+                            .child(label),
+                    )
+            }));
+
+        // Right-aligned paste button matching the screenshot
+        let paste_button = div()
+            .id("paste-btn")
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_3p5()
+            .py_2()
+            .rounded_xl()
+            .cursor_pointer()
+            .bg(rgb(0x191919))
+            .border_1()
+            .border_color(rgb(0x262626))
+            .hover(|s| s.bg(rgb(0x252525)))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.paste_url_from_clipboard(window, cx);
+            }))
+            .child(svg_icon(ICON_CLIPBOARD, 14.0, rgb(0xd4a373)))
+            .child(
                 div()
+                    .font_family(mono_font)
+                    .text_xs()
+                    .text_color(rgb(0xd4d4d4))
+                    .child("Pegar"),
+            );
+
+        // Clean URL input pill with link icon on left and subtle submit/cancel button on right
+        let url_pill = div()
+            .w_full()
+            .h(px(46.0))
+            .px_3p5()
+            .rounded_xl()
+            .bg(rgb(0x050505))
+            .border_1()
+            .border_color(if has_url || is_running {
+                rgb(0xe5e5e5)
+            } else {
+                rgb(0xb8b8b8)
+            })
+            .flex()
+            .items_center()
+            .gap_2p5()
+            .child(svg_icon(ICON_LINK, 16.0, rgb(0x9a9a9a)))
+            .child(
+                div()
+                    .flex_1()
+                    .font_family(mono_font)
+                    .child(Input::new(&self.url_input).appearance(false)),
+            )
+            .child(if is_running {
+                div()
+                    .id("cancel-inline-btn")
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded_lg()
+                    .bg(rgb(0x3a1518))
+                    .border_1()
+                    .border_color(rgb(0x7f2630))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(0x33161a))
-                    .border_1()
-                    .border_color(rgb(0x8c2a36))
-                    .text_sm()
-                    .text_color(rgb(0xff808d))
-                    .child(div().flex_1().child(msg.clone()))
-                    .child(
-                        div()
-                            .id("dismiss-update-error")
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xff808d))
-                            .hover(|s| s.bg(rgb(0x4d2026)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.update_status = UpdateStatus::Idle;
-                                cx.notify();
-                            }))
-                            .child("×"),
-                    ),
-            ),
-        };
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x521d22)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_download(cx);
+                    }))
+                    .child(svg_icon(ICON_X, 14.0, rgb(0xff808d)))
+                    .into_any_element()
+            } else {
+                div()
+                    .id("download-inline-btn")
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded_lg()
+                    .bg(if has_url && !is_updating {
+                        rgb(0xf2f2f2)
+                    } else {
+                        rgb(0x1a1a1a)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| {
+                        if has_url && !is_updating {
+                            s.bg(rgb(0xffffff))
+                        } else {
+                            s.bg(rgb(0x262626))
+                        }
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.update_status != UpdateStatus::Updating {
+                            this.trigger_download(cx);
+                        }
+                    }))
+                    .child(svg_icon(
+                        ICON_CHEVRONS_RIGHT,
+                        15.0,
+                        if has_url && !is_updating {
+                            rgb(0x0a0a0a)
+                        } else {
+                            rgb(0x707070)
+                        },
+                    ))
+                    .into_any_element()
+            });
 
-        // Status banner
-        let status_banner = match &self.status {
+        // Subtle status/progress area only shown when active or after a download
+        let status_section = match &self.status {
             DownloadStatus::Idle => None,
             DownloadStatus::Running => Some(
                 div()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(0x132238))
-                    .border_1()
-                    .border_color(rgb(0x28568f))
-                    .text_sm()
-                    .text_color(rgb(0x7cc0ff))
-                    .child(format!(
-                        "Descargando... {:.1}%{}{}{}",
-                        self.progress_percent,
-                        if self.progress_speed.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" · {}", self.progress_speed)
-                        },
-                        if self.progress_eta.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" · ETA {}", self.progress_eta)
-                        },
-                        if self.progress_total.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" · {}", self.progress_total)
-                        },
-                    )),
-            ),
-            DownloadStatus::Success(msg) => Some(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(0x11291e))
-                    .border_1()
-                    .border_color(rgb(0x216b48))
-                    .text_sm()
-                    .text_color(rgb(0x63e6a6))
-                    .child(msg.clone()),
-            ),
-            DownloadStatus::Error(msg) => Some(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(0x33161a))
-                    .border_1()
-                    .border_color(rgb(0x8c2a36))
-                    .text_sm()
-                    .text_color(rgb(0xff808d))
-                    .child(msg.clone()),
-            ),
-        };
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x0c0e14))
-            .text_color(rgb(0xe8edf5))
-            .child(
-                // Top Header Bar
-                div()
+                    .w_full()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_6()
-                    .py_4()
-                    .border_b_1()
-                    .border_color(rgb(0x1e2230))
-                    .bg(rgb(0x10131c))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xf4f7fc))
-                                    .child("Download Any"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x8590a6))
-                                    .child("Descargá videos y audios de YouTube, Twitter e Instagram"),
-                            ),
-                    )
+                    .flex_col()
+                    .gap_2()
+                    .px_3p5()
+                    .py_2p5()
+                    .rounded_xl()
+                    .bg(rgb(0x111111))
+                    .border_1()
+                    .border_color(rgb(0x262626))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2p5()
-                            .child(
-                                Button::new("update-btn")
-                                    .label(if is_updating {
-                                        "Actualizando..."
-                                    } else {
-                                        "Actualizar"
-                                    })
-                                    .disabled(is_updating || is_running || !is_ready)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_update(cx);
-                                    })),
-                            )
-                            .child(self.render_runtime_badge()),
-                    ),
-            )
-            .child(
-                // Scrollable Main Body
-                div()
-                    .id("main-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p_6()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .children(update_banner)
-                    // 1. Direct URL Input Card
-                    .child(
-                        section_card()
+                            .justify_between()
+                            .text_xs()
                             .child(
                                 div()
+                                    .font_family(mono_font)
+                                    .text_color(rgb(0xe5e5e5))
+                                    .child(format!("Descargando · {:.1}%", self.progress_percent)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font)
+                                    .text_color(rgb(0x8a8a8a))
+                                    .child(format!(
+                                        "{}{}{}",
+                                        self.progress_speed,
+                                        if self.progress_eta.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · ETA {}", self.progress_eta)
+                                        },
+                                        if self.progress_total.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · {}", self.progress_total)
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(Progress::new("download-progress").value(self.progress_percent)),
+            ),
+            DownloadStatus::Success(msg) => Some(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3p5()
+                    .py_2()
+                    .rounded_xl()
+                    .bg(rgb(0x0e1f16))
+                    .border_1()
+                    .border_color(rgb(0x1d4d34))
+                    .text_xs()
+                    .text_color(rgb(0x6ee7a8))
+                    .child(msg.clone())
+                    .child(
+                        div()
+                            .id("open-folder-after-ok")
+                            .cursor_pointer()
+                            .text_color(rgb(0xb8f5d4))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_downloads_folder(cx);
+                            }))
+                            .child("Abrir carpeta"),
+                    ),
+            ),
+            DownloadStatus::Error(msg) => Some(
+                div()
+                    .w_full()
+                    .px_3p5()
+                    .py_2()
+                    .rounded_xl()
+                    .bg(rgb(0x241013))
+                    .border_1()
+                    .border_color(rgb(0x5c2028))
+                    .text_xs()
+                    .text_color(rgb(0xff8c97))
+                    .child(msg.clone()),
+            ),
+        };
+
+        let runtime_footer_text = match &self.runtime {
+            RuntimeStatus::Preparing => ("Iniciando...", 0xf5b942),
+            RuntimeStatus::Ready(_) => ("Listo", 0x4ade80),
+            RuntimeStatus::Failed(_) => ("Error de inicio", 0xf87171),
+        };
+
+        // Main Save canvas: top bar, centered input (nothing above it in the center), subtle bottom footer
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(top_bar)
+                    .children(services_panel),
+            )
+            .child(
+                // Clean centered core — NO mascot, NO title, NO clutter in the center
+                div()
+                    .id("save-center-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .px_6()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(620.0))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(url_pill)
+                            .child(
+                                div()
+                                    .w_full()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(section_label("ENLACE"))
-                                    .children(self.render_platform_badge(&current_url)),
+                                    .gap_2()
+                                    .child(div().flex_shrink_0().child(mode_switcher))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap_2p5()
+                                            .when(has_url, |mid| {
+                                                mid.children(
+                                                    self.render_platform_badge(&current_url),
+                                                )
+                                                .when(is_youtube, |row| {
+                                                    let checked = self.download_youtube_playlist;
+                                                    row.child(
+                                                        div()
+                                                            .id("opt-yt-playlist")
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.download_youtube_playlist =
+                                                                        !this.download_youtube_playlist;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .w(px(14.0))
+                                                                    .h(px(14.0))
+                                                                    .rounded(px(4.0))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .bg(if checked {
+                                                                        rgb(0xf2f2f2)
+                                                                    } else {
+                                                                        rgba(0x00000000)
+                                                                    })
+                                                                    .border_1()
+                                                                    .border_color(if checked {
+                                                                        rgb(0xf2f2f2)
+                                                                    } else {
+                                                                        rgb(0x4a4a4a)
+                                                                    })
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::BOLD)
+                                                                    .text_color(rgb(0x0a0a0a))
+                                                                    .child(if checked {
+                                                                        "✓"
+                                                                    } else {
+                                                                        ""
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_family(mono_font)
+                                                                    .text_xs()
+                                                                    .text_color(if checked {
+                                                                        rgb(0xe5e5e5)
+                                                                    } else {
+                                                                        rgb(0x9a9a9a)
+                                                                    })
+                                                                    .child("Playlist"),
+                                                            ),
+                                                    )
+                                                })
+                                            }),
+                                    )
+                                    .child(div().flex_shrink_0().child(paste_button)),
                             )
+                            .children(status_section)
+                            .when(matches!(self.status, DownloadStatus::Error(_)), |col| {
+                                col.children(self.render_logs_drawer(cx))
+                            }),
+                    ),
+            )
+            .child(
+                // Minimal bottom center footer matching the screenshot's proportions
+                div()
+                    .w_full()
+                    .px_5()
+                    .pb_3()
+                    .pt_2()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .font_family(mono_font)
+                    .text_xs()
+                    .text_color(rgb(0x6e6e6e))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().flex_1().child(Input::new(&self.url_input)))
-                                    .child(
-                                        Button::new("paste-btn")
-                                            .label("Pegar")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.paste_url_from_clipboard(window, cx);
-                                            })),
-                                    )
-                                    .child(if is_running {
-                                        Button::new("cancel-btn")
-                                            .danger()
-                                            .label("Cancelar")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.cancel_download(cx);
-                                            }))
-                                    } else {
-                                        Button::new("download-btn")
-                                            .primary()
-                                            .label("Descargar")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.trigger_download(cx);
-                                            }))
-                                    }),
+                                    .w_1p5()
+                                    .h_1p5()
+                                    .rounded_full()
+                                    .bg(rgb(runtime_footer_text.1)),
                             )
-                            .when(
-                                DetectedPlatform::detect(&current_url) == DetectedPlatform::YouTube,
-                                |this| {
-                                    this.child(self.render_toggle_row(
-                                        "opt-yt-playlist",
-                                        "¿Descargar la playlist completa?",
-                                        self.download_youtube_playlist,
-                                        |this, _| {
-                                            this.download_youtube_playlist =
-                                                !this.download_youtube_playlist;
-                                        },
-                                        cx,
-                                    ))
-                                },
-                            )
-                            .when(is_running || self.progress_percent > 0.0, |this| {
-                                this.child(
-                                    Progress::new("download-progress")
-                                        .value(self.progress_percent),
-                                )
-                            })
-                            .children(status_banner),
+                            .child(runtime_footer_text.0),
                     )
-                    // 2. Format & Quality Card
+                    .child("·")
+                    .child(
+                        div()
+                            .id("footer-settings-link")
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(0xb8b8b8)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.switch_view(ActiveView::Settings, cx);
+                            }))
+                            .child(summary),
+                    ),
+            )
+    }
+
+    fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_audio_only = self.config.mode == DownloadMode::AudioOnly;
+
+        #[cfg(windows)]
+        let mono_font = "Consolas";
+        #[cfg(not(windows))]
+        let mono_font = "monospace";
+
+        let tab_bar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .rounded_xl()
+            .bg(rgb(0x141414))
+            .border_1()
+            .border_color(rgb(0x242424))
+            .children(SettingsTab::ALL.iter().copied().map(|tab| {
+                let selected = self.settings_tab == tab;
+                div()
+                    .id(SharedString::from(format!("settings-tab-{tab:?}")))
+                    .px_3()
+                    .py_1p5()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .bg(if selected {
+                        rgb(0xf2f2f2)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(|s| {
+                        if selected {
+                            s.bg(rgb(0xffffff))
+                        } else {
+                            s.bg(rgb(0x202020))
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sync_inputs_to_config(cx);
+                        this.settings_tab = tab;
+                        cx.notify();
+                    }))
+                    .font_family(mono_font)
+                    .text_xs()
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if selected { rgb(0x0a0a0a) } else { rgb(0x9a9a9a) })
+                    .child(tab.label())
+            }));
+
+        let tab_content = match self.settings_tab {
+            SettingsTab::Format => {
+                let quality_row = div().flex().flex_wrap().gap_1p5().children(
+                    VideoQuality::ALL.iter().copied().map(|q| {
+                        let selected = self.config.quality == q;
+                        pill_option_btn(
+                            SharedString::from(format!("qual-{q:?}")),
+                            q.label(),
+                            selected,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.config.quality = q;
+                            this.config.save();
+                            cx.notify();
+                        }))
+                    }),
+                );
+
+                let container_row = div().flex().flex_wrap().gap_1p5().children(
+                    VideoContainer::ALL.iter().copied().map(|c| {
+                        let selected = self.config.video_container == c;
+                        pill_option_btn(
+                            SharedString::from(format!("cont-{c:?}")),
+                            c.label(),
+                            selected,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.config.video_container = c;
+                            this.config.save();
+                            cx.notify();
+                        }))
+                    }),
+                );
+
+                let audio_row = div().flex().flex_wrap().gap_1p5().children(
+                    AudioFormat::ALL.iter().copied().map(|af| {
+                        let selected = self.config.audio_format == af;
+                        pill_option_btn(
+                            SharedString::from(format!("aud-{af:?}")),
+                            af.label(),
+                            selected,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.config.audio_format = af;
+                            this.config.save();
+                            cx.notify();
+                        }))
+                    }),
+                );
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
                     .child(
                         section_card()
-                            .child(section_label("FORMATO"))
-                            .child(mode_row)
-                            .when(!is_audio_only, |this| {
-                                this.child(
+                            .when(!is_audio_only, |card| {
+                                card.child(
                                     div()
                                         .flex()
                                         .flex_col()
                                         .gap_2()
-                                        .pt_1()
-                                        .child(section_label("CALIDAD"))
+                                        .child(section_label("CALIDAD MÁXIMA"))
                                         .child(quality_row),
                                 )
                                 .child(
@@ -951,64 +1561,20 @@ impl Render for DownloadAnyApp {
                                         .child(container_row),
                                 )
                             })
-                            .when(is_audio_only, |this| {
-                                this.child(
+                            .when(is_audio_only, |card| {
+                                card.child(
                                     div()
                                         .flex()
                                         .flex_col()
                                         .gap_2()
-                                        .pt_1()
                                         .child(section_label("FORMATO DE AUDIO"))
                                         .child(audio_row),
                                 )
                             }),
                     )
-                    // 3. Destination Card
                     .child(
                         section_card()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(section_label("GUARDAR EN"))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap_1p5()
-                                            .child(
-                                                Button::new("dir-downloads")
-                                                    .label("Descargas")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.set_preset_dir(
-                                                            Some(DownloadConfig::default_download_dir()),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("dir-videos")
-                                                    .label("Videos")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.set_preset_dir(dirs::video_dir(), window, cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("dir-music")
-                                                    .label("Música")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.set_preset_dir(dirs::audio_dir(), window, cx);
-                                                    })),
-                                            ),
-                                    ),
-                            )
-                            .child(Input::new(&self.output_dir_input)),
-                    )
-                    // 4. Options Card
-                    .child(
-                        section_card()
-                            .child(section_label("OPCIONES"))
+                            .child(section_label("METADATOS Y SUBTÍTULOS"))
                             .child(
                                 div()
                                     .flex()
@@ -1021,7 +1587,7 @@ impl Render for DownloadAnyApp {
                                             self.config.embed_thumbnail,
                                             |this, _| {
                                                 this.config.embed_thumbnail =
-                                                    !this.config.embed_thumbnail
+                                                    !this.config.embed_thumbnail;
                                             },
                                             cx,
                                         )
@@ -1030,15 +1596,14 @@ impl Render for DownloadAnyApp {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_2p5()
                                             .px_3()
                                             .py_2()
-                                            .rounded_md()
-                                            .bg(rgb(0x13161e))
+                                            .rounded_lg()
+                                            .bg(rgb(0x111111))
                                             .border_1()
-                                            .border_color(rgb(0x222633))
+                                            .border_color(rgb(0x222222))
                                             .text_sm()
-                                            .text_color(rgb(0x6e788c))
+                                            .text_color(rgb(0x6e6e6e))
                                             .child("Portada no compatible con este formato")
                                             .into_any_element()
                                     })
@@ -1046,198 +1611,667 @@ impl Render for DownloadAnyApp {
                                         "opt-meta",
                                         "Incluir información del video",
                                         self.config.embed_metadata,
-                                        |this, _| this.config.embed_metadata = !this.config.embed_metadata,
+                                        |this, _| {
+                                            this.config.embed_metadata =
+                                                !this.config.embed_metadata;
+                                        },
                                         cx,
                                     ))
                                     .child(self.render_toggle_row(
                                         "opt-subs",
                                         "Descargar subtítulos",
                                         self.config.download_subtitles,
-                                        |this, _| this.config.download_subtitles = !this.config.download_subtitles,
+                                        |this, _| {
+                                            this.config.download_subtitles =
+                                                !this.config.download_subtitles;
+                                        },
                                         cx,
                                     ))
                                     .child(self.render_toggle_row(
                                         "opt-embed-subs",
                                         "Incrustar subtítulos en el video",
                                         self.config.embed_subtitles,
-                                        |this, _| this.config.embed_subtitles = !this.config.embed_subtitles,
+                                        |this, _| {
+                                            this.config.embed_subtitles =
+                                                !this.config.embed_subtitles;
+                                        },
                                         cx,
                                     ))
                                     .child(self.render_toggle_row(
                                         "opt-sponsorblock",
                                         "Saltar anuncios integrados",
                                         self.config.sponsorblock_remove,
-                                        |this, _| this.config.sponsorblock_remove = !this.config.sponsorblock_remove,
+                                        |this, _| {
+                                            this.config.sponsorblock_remove =
+                                                !this.config.sponsorblock_remove;
+                                        },
                                         cx,
                                     )),
                             )
-                            .when(self.config.download_subtitles, |this| {
-                                this.child(
+                            .when(self.config.download_subtitles, |card| {
+                                card.child(
                                     div()
                                         .flex()
                                         .flex_col()
                                         .gap_1()
-                                        .child(div().text_xs().text_color(rgb(0x7c869c)).child("Idiomas de subtítulos"))
-                                        .child(Input::new(&self.subtitle_langs_input)),
+                                        .pt_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x888888))
+                                                .child("Idiomas de subtítulos"),
+                                        )
+                                        .child(styled_input_box(&self.subtitle_langs_input)),
                                 )
-                            })
+                            }),
+                    )
+            }
+            SettingsTab::Destination => div().flex().flex_col().gap_4().child(
+                section_card()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(section_label("CARPETA DE DESTINO"))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .pt_1()
-                                    .child(section_label("SESIÓN DEL NAVEGADOR (OPCIONAL, PARA CONTENIDO PRIVADO)"))
-                                    .child(cookies_row),
+                                    .gap_1p5()
+                                    .child(
+                                        pill_option_btn("dir-downloads", "Descargas", false)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_preset_dir(
+                                                    Some(DownloadConfig::default_download_dir()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        pill_option_btn("dir-videos", "Videos", false).on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.set_preset_dir(dirs::video_dir(), window, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        pill_option_btn("dir-music", "Música", false).on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.set_preset_dir(dirs::audio_dir(), window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .child(styled_input_box(&self.output_dir_input))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .pt_2()
+                            .child(section_label("NOMBRE DEL ARCHIVO"))
+                            .child(styled_input_box(&self.output_template_input)),
+                    ),
+            ),
+            SettingsTab::Network => {
+                let cookies_row = div().flex().flex_wrap().gap_1p5().children(
+                    CookiesBrowser::ALL.iter().copied().map(|browser| {
+                        let selected = self.config.cookies_browser == browser;
+                        pill_option_btn(
+                            SharedString::from(format!("cookie-{browser:?}")),
+                            browser.label(),
+                            selected,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.config.cookies_browser = browser;
+                            this.config.save();
+                            cx.notify();
+                        }))
+                    }),
+                );
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        section_card()
+                            .child(section_label(
+                                "SESIÓN DEL NAVEGADOR (OPCIONAL, PARA CONTENIDO PRIVADO)",
+                            ))
+                            .child(cookies_row),
+                    )
+                    .child(
+                        section_card()
+                            .child(section_label("RED Y OPCIONES PERSONALIZADAS"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .w(px(210.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(0x888888))
+                                                    .child("Límite de velocidad"),
+                                            )
+                                            .child(styled_input_box(&self.rate_limit_input)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(0x888888))
+                                                    .child("Opciones personalizadas"),
+                                            )
+                                            .child(styled_input_box(&self.extra_args_input)),
+                                    ),
+                            ),
+                    )
+            }
+        };
+
+        div()
+            .id("settings-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .px_8()
+            .py_7()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(640.0))
+                    .mx_auto()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family(mono_font)
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xf2f2f2))
+                                    .child("Ajustes"),
+                            )
+                            .child(tab_bar),
+                    )
+                    .child(tab_content),
+            )
+    }
+
+    fn render_updates_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_running = self.status == DownloadStatus::Running;
+        let is_updating = self.update_status == UpdateStatus::Updating;
+        let is_ready = matches!(self.runtime, RuntimeStatus::Ready(_));
+        let can_update = is_ready && !is_running && !is_updating;
+
+        #[cfg(windows)]
+        let mono_font = "Consolas";
+        #[cfg(not(windows))]
+        let mono_font = "monospace";
+
+        let banner = match &self.update_status {
+            UpdateStatus::Idle => None,
+            UpdateStatus::Updating => Some(
+                div()
+                    .px_3p5()
+                    .py_2()
+                    .rounded_xl()
+                    .bg(rgb(0x161616))
+                    .border_1()
+                    .border_color(rgb(0x333333))
+                    .text_xs()
+                    .text_color(rgb(0xd4d4d4))
+                    .child("Buscando actualizaciones..."),
+            ),
+            UpdateStatus::Success(msg) => Some(
+                div()
+                    .px_3p5()
+                    .py_2()
+                    .rounded_xl()
+                    .bg(rgb(0x0e1f16))
+                    .border_1()
+                    .border_color(rgb(0x1d4d34))
+                    .text_xs()
+                    .text_color(rgb(0x6ee7a8))
+                    .child(msg.clone()),
+            ),
+            UpdateStatus::Error(msg) => Some(
+                div()
+                    .px_3p5()
+                    .py_2()
+                    .rounded_xl()
+                    .bg(rgb(0x241013))
+                    .border_1()
+                    .border_color(rgb(0x5c2028))
+                    .text_xs()
+                    .text_color(rgb(0xff8c97))
+                    .child(msg.clone()),
+            ),
+        };
+
+        div()
+            .id("updates-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .px_8()
+            .py_7()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(560.0))
+                    .mx_auto()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .font_family(mono_font)
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xf2f2f2))
+                            .child("Actualizar"),
+                    )
+                    .child(
+                        section_card()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0xd4d4d4))
+                                    .child("Mantené al día el motor interno para asegurar compatibilidad con YouTube, Twitter e Instagram."),
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
                                     .pt_1()
+                                    .child(
+                                        div()
+                                            .id("run-update-btn")
+                                            .px_4()
+                                            .py_2()
+                                            .rounded_xl()
+                                            .font_family(mono_font)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .bg(if can_update {
+                                                rgb(0xf2f2f2)
+                                            } else {
+                                                rgb(0x222222)
+                                            })
+                                            .text_color(if can_update {
+                                                rgb(0x0a0a0a)
+                                            } else {
+                                                rgb(0x707070)
+                                            })
+                                            .when(can_update, |b| {
+                                                b.cursor_pointer().hover(|s| s.bg(rgb(0xffffff)))
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.trigger_update(cx);
+                                            }))
+                                            .child(if is_updating {
+                                                "Actualizando..."
+                                            } else {
+                                                "Buscar actualizaciones"
+                                            }),
+                                    ),
+                            )
+                            .children(banner),
+                    )
+                    .when(matches!(self.update_status, UpdateStatus::Error(_)), |col| {
+                        col.children(self.render_logs_drawer(cx))
+                    }),
+            )
+    }
+
+    fn render_about_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        let mono_font = "Consolas";
+        #[cfg(not(windows))]
+        let mono_font = "monospace";
+
+        let credits: [(&'static str, &'static str, &'static str, &'static str); 5] = [
+            (
+                "credit-ytdlp",
+                "yt-dlp",
+                "Motor de extracción y descarga multimedia.",
+                "https://github.com/yt-dlp/yt-dlp",
+            ),
+            (
+                "credit-ffmpeg",
+                "FFmpeg & BtbN",
+                "Procesamiento, fusión y conversión de video y audio.",
+                "https://github.com/BtbN/FFmpeg-Builds",
+            ),
+            (
+                "credit-qjs",
+                "QuickJS (quickjs-ng)",
+                "Intérprete JavaScript liviano embebido.",
+                "https://github.com/quickjs-ng/quickjs",
+            ),
+            (
+                "credit-gpui",
+                "GPUI & gpui-component",
+                "Framework de interfaz gráfica nativa en Rust.",
+                "https://www.gpui.rs",
+            ),
+            (
+                "credit-cobalt",
+                "cobalt",
+                "Inspiración para el diseño limpio y minimalista.",
+                "https://cobalt.tools",
+            ),
+        ];
+
+        div()
+            .id("about-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .px_8()
+            .py_7()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(600.0))
+                    .mx_auto()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .font_family(mono_font)
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xf2f2f2))
+                            .child("Acerca de"),
+                    )
+                    .child(
+                        section_card()
+                            .child(
+                                div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .child(
-                                        Button::new("toggle-advanced")
-                                            .label(if self.show_advanced {
-                                                "Menos opciones ▲"
-                                            } else {
-                                                "Más opciones ▼"
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.show_advanced = !this.show_advanced;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .when(self.show_advanced, |this| {
-                                this.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_3()
-                                        .pt_1()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1()
-                                                .child(div().text_xs().text_color(rgb(0x7c869c)).child("Nombre del archivo"))
-                                                .child(Input::new(&self.output_template_input)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .gap_3()
-                                                .child(
-                                                    div()
-                                                        .w_56()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_1()
-                                                        .child(div().text_xs().text_color(rgb(0x7c869c)).child("Límite de velocidad"))
-                                                        .child(Input::new(&self.rate_limit_input)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_1()
-                                                        .child(div().text_xs().text_color(rgb(0x7c869c)).child("Opciones personalizadas"))
-                                                        .child(Input::new(&self.extra_args_input)),
-                                                ),
-                                        ),
-                                )
-                            }),
-                    )
-                    // 5. Collapsible Output / Logs Card (closed by default)
-                    .when(!self.logs.is_empty(), |this| {
-                        let log_count = self.logs.len();
-                        let logs_copied = self.logs_copied;
-                        let recent_logs: Vec<String> = self
-                            .logs
-                            .iter()
-                            .rev()
-                            .take(60)
-                            .rev()
-                            .cloned()
-                            .collect();
-                        this.child(
-                            section_card()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            Button::new("toggle-logs")
-                                                .label(if self.show_logs {
-                                                    format!("Ocultar registro ({log_count}) ▲")
-                                                } else {
-                                                    format!("Ver registro ({log_count}) ▼")
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.show_logs = !this.show_logs;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    Button::new("copy-logs")
-                                                        .label(if logs_copied {
-                                                            "Copiado ✓"
-                                                        } else {
-                                                            "Copiar registro"
-                                                        })
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.copy_logs_to_clipboard(cx);
-                                                        })),
-                                                )
-                                                .when(self.show_logs, |row| {
-                                                    row.child(
-                                                        Button::new("clear-logs")
-                                                            .label("Limpiar")
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.logs.clear();
-                                                                    this.show_logs = false;
-                                                                    this.logs_copied = false;
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                    )
-                                                }),
-                                        ),
-                                )
-                                .when(self.show_logs, |card| {
-                                    #[cfg(windows)]
-                                    let log_font = "Consolas";
-                                    #[cfg(not(windows))]
-                                    let log_font = "monospace";
-                                    card.child(
                                         div()
                                             .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .p_3()
-                                            .rounded_md()
-                                            .bg(rgb(0x090b10))
-                                            .border_1()
-                                            .border_color(rgb(0x1d2230))
-                                            .font_family(log_font)
-                                            .text_xs()
-                                            .text_color(rgb(0xaab4c8))
-                                            .children(
-                                                recent_logs.into_iter().map(|line| div().child(line)),
+                                            .items_center()
+                                            .gap_2p5()
+                                            .child(img(self.app_icon.clone()).size(px(36.0)))
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xf2f2f2))
+                                                    .child("Download Any"),
                                             ),
                                     )
-                                }),
-                        )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font)
+                                            .text_xs()
+                                            .text_color(rgb(0x7c7c7c))
+                                            .child("v0.2"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0xa8a8a8))
+                                    .child("Aplicación de escritorio local para guardar videos y audios desde YouTube, Twitter e Instagram sin instalar programas adicionales."),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .id("author-github")
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .bg(rgb(0xf2f2f2))
+                                            .hover(|s| s.bg(rgb(0xffffff)))
+                                            .font_family(mono_font)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x0a0a0a))
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.open_url("https://github.com/Leaandroo");
+                                            }))
+                                            .child("GitHub · @Leaandroo ↗"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("repo-github")
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .bg(rgb(0x181818))
+                                            .border_1()
+                                            .border_color(rgb(0x2c2c2c))
+                                            .hover(|s| s.bg(rgb(0x242424)))
+                                            .font_family(mono_font)
+                                            .text_xs()
+                                            .text_color(rgb(0xd4d4d4))
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.open_url(
+                                                    "https://github.com/Leaandroo/download-any",
+                                                );
+                                            }))
+                                            .child("Repositorio ↗"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        section_card()
+                            .child(section_label("AGRADECIMIENTOS"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x8e8e8e))
+                                    .child("Gracias a los proyectos de código abierto e inspiraciones que hacen posible esta aplicación:"),
+                            )
+                            .child(
+                                div().flex().flex_col().gap_1p5().children(
+                                    credits.into_iter().map(|(id, name, desc, url)| {
+                                        div()
+                                            .id(id)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .bg(rgb(0x161616))
+                                            .border_1()
+                                            .border_color(rgb(0x242424))
+                                            .hover(|s| s.bg(rgb(0x1f1f1f)))
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.open_url(url);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(0xededed))
+                                                            .child(name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(0x8a8a8a))
+                                                            .child(desc),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(mono_font)
+                                                    .text_xs()
+                                                    .text_color(rgb(0x7c7c7c))
+                                                    .child("↗"),
+                                            )
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
+    }
+}
+
+fn svg_icon(data: &'static [u8], size_px: f32, color: Rgba) -> impl IntoElement {
+    Icon::default()
+        .data(data)
+        .size(px(size_px))
+        .text_color(color)
+}
+
+fn service_chip(name: &'static str, dot_hex: u32) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_2p5()
+        .py_1()
+        .rounded_full()
+        .bg(rgb(0x1a1a1a))
+        .border_1()
+        .border_color(rgb(0x2a2a2a))
+        .text_xs()
+        .text_color(rgb(0xd8d8d8))
+        .child(div().w_1p5().h_1p5().rounded_full().bg(rgb(dot_hex)))
+        .child(name)
+}
+
+fn pill_option_btn(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    selected: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_3()
+        .py_1p5()
+        .rounded_lg()
+        .cursor_pointer()
+        .border_1()
+        .border_color(if selected { rgb(0xf2f2f2) } else { rgb(0x282828) })
+        .bg(if selected { rgb(0xf2f2f2) } else { rgb(0x181818) })
+        .hover(|s| {
+            if selected {
+                s.bg(rgb(0xffffff))
+            } else {
+                s.bg(rgb(0x242424))
+            }
+        })
+        .text_xs()
+        .font_weight(if selected {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if selected { rgb(0x0a0a0a) } else { rgb(0xc8c8c8) })
+        .child(label)
+}
+
+fn pill_action_btn(id: &'static str, label: String, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_2p5()
+        .py_1()
+        .rounded_lg()
+        .cursor_pointer()
+        .border_1()
+        .border_color(if active { rgb(0x4a4a4a) } else { rgb(0x282828) })
+        .bg(if active { rgb(0x242424) } else { rgb(0x181818) })
+        .hover(|s| s.bg(rgb(0x262626)))
+        .text_xs()
+        .text_color(rgb(0xd4d4d4))
+        .child(label)
+}
+
+fn styled_input_box(state: &Entity<InputState>) -> impl IntoElement {
+    div()
+        .w_full()
+        .px_3()
+        .py_1p5()
+        .rounded_lg()
+        .bg(rgb(0x090909))
+        .border_1()
+        .border_color(rgb(0x2c2c2c))
+        .child(Input::new(state).appearance(false))
+}
+
+fn section_card() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .rounded_xl()
+        .bg(rgb(0x111111))
+        .border_1()
+        .border_color(rgb(0x222222))
+}
+
+fn section_label(text: &'static str) -> impl IntoElement {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(0x7c7c7c))
+        .child(text)
+}
+
+impl Render for DownloadAnyApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .bg(rgb(0x000000))
+            .text_color(rgb(0xededed))
+            .child(self.render_sidebar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .bg(rgb(0x000000))
+                    .child(match self.active_view {
+                        ActiveView::Save => self.render_save_view(cx).into_any_element(),
+                        ActiveView::Settings => self.render_settings_view(cx).into_any_element(),
+                        ActiveView::Updates => self.render_updates_view(cx).into_any_element(),
+                        ActiveView::About => self.render_about_view(cx).into_any_element(),
                     }),
             )
     }

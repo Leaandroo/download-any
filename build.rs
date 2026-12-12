@@ -5,6 +5,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const BUNDLE_MAGIC: &[u8; 8] = b"DABN0001";
 const KIND_FILE: u8 = 0;
@@ -185,7 +186,10 @@ fn main() {
     println!("cargo:rerun-if-changed={}", ytdlp_src.display());
     println!("cargo:rerun-if-changed={}", qjs_src.display());
     println!("cargo:rerun-if-changed={}", ffmpeg_bundle_dir.display());
+    println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
+
+    embed_windows_icon(&manifest_dir, &out_dir);
 
     let generated_path = out_dir.join("bundled_assets.rs");
 
@@ -276,4 +280,94 @@ pub static QJS_GZ_BYTES: &[u8] = &[];
         let mut f = File::create(&generated_path).expect("failed to write bundled_assets.rs");
         f.write_all(code.as_bytes()).unwrap();
     }
+}
+
+/// Embeds `assets/icon.ico` as Win32 resource ID `1` so both Windows Explorer (.exe icon)
+/// and GPUI (`LoadImageW(..., PCWSTR(1), IMAGE_ICON, ...)`) display the app icon automatically.
+fn embed_windows_icon(manifest_dir: &Path, out_dir: &Path) {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "windows" {
+        return;
+    }
+
+    let icon_path = manifest_dir.join("assets").join("icon.ico");
+    if !icon_path.is_file() {
+        println!(
+            "cargo:warning=Windows icon not found at {}",
+            icon_path.display()
+        );
+        return;
+    }
+
+    let rc_path = out_dir.join("app_icon.rc");
+    let res_path = out_dir.join("app_icon.res");
+    let escaped = icon_path.to_string_lossy().replace('\\', "/");
+    let rc_content = format!("1 ICON \"{escaped}\"\n");
+    fs::write(&rc_path, rc_content).expect("failed to write app_icon.rc");
+
+    let rc_bin = find_windows_rc().unwrap_or_else(|| PathBuf::from("rc.exe"));
+    let status = Command::new(&rc_bin)
+        .args(["/nologo", "/fo"])
+        .arg(&res_path)
+        .arg(&rc_path)
+        .status();
+
+    match status {
+        Ok(s) if s.success() && res_path.is_file() => {
+            println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        }
+        Ok(s) => {
+            println!(
+                "cargo:warning=rc.exe ({}) exited with status {s}; Windows .exe icon was not embedded.",
+                rc_bin.display()
+            );
+        }
+        Err(err) => {
+            println!(
+                "cargo:warning=Could not run rc.exe ({}): {err}; Windows .exe icon was not embedded.",
+                rc_bin.display()
+            );
+        }
+    }
+}
+
+fn find_windows_rc() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("RC_PATH") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    // Check PATH first
+    if Command::new("rc.exe").arg("/?").output().is_ok() {
+        return Some(PathBuf::from("rc.exe"));
+    }
+
+    // Search standard Windows 10/11 SDK locations (same layout as fxc.exe on windows-latest)
+    let kits_root = env::var_os("ProgramFiles(x86)")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"))
+        .join("Windows Kits")
+        .join("10")
+        .join("bin");
+
+    let Ok(entries) = fs::read_dir(&kits_root) else {
+        return None;
+    };
+
+    let mut versions: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    versions.sort();
+    versions.reverse();
+
+    for ver_dir in versions {
+        let candidate = ver_dir.join("x64").join("rc.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }

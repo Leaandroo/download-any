@@ -29,20 +29,27 @@ fn hidden_command(program: &Path) -> Command {
 /// yt-dlp is a Python program: when its stdout is a pipe on Windows it writes in the
 /// ANSI code page (cp1252), not UTF-8. Force UTF-8 so titles with accents/emoji survive.
 fn force_utf8_output(cmd: &mut Command) {
-    cmd.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
+    cmd.env("PYTHONIOENCODING", "utf-8:replace")
+        .env("PYTHONUTF8", "1");
 }
 
 /// Reads a child pipe line by line until EOF, never stopping on invalid UTF-8.
 /// Stopping early would close the pipe and make yt-dlp fail with
 /// `[Errno 22] Invalid argument` (Windows) / broken pipe on its next write.
-fn for_each_line_lossy<R: std::io::Read>(source: R, mut f: impl FnMut(String)) {
+fn for_each_line_lossy<R: std::io::Read>(source: R, mut f: impl FnMut(&str)) {
     let mut reader = BufReader::new(source);
     let mut buf = Vec::new();
     loop {
         buf.clear();
         match reader.read_until(b'\n', &mut buf) {
             Ok(0) => break,
-            Ok(_) => f(String::from_utf8_lossy(&buf).into_owned()),
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                let decoded = String::from_utf8_lossy(&buf);
+                f(&decoded);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
@@ -290,7 +297,16 @@ pub fn build_ytdlp_args(
         args.push(rate.to_string());
     }
 
-    for extra in split_shell_args(&config.extra_args) {
+    let extra_args = split_shell_args(&config.extra_args);
+    let has_custom_trim = extra_args
+        .iter()
+        .any(|a| a == "--trim-filenames" || a.starts_with("--trim-filenames="));
+    if !has_custom_trim {
+        args.push("--trim-filenames".to_string());
+        args.push("180".to_string());
+    }
+
+    for extra in extra_args {
         args.push(extra);
     }
 
@@ -505,7 +521,7 @@ pub fn start_download(
 
         if let Some(stdout) = stdout {
             for_each_line_lossy(stdout, |line| {
-                if let Some((percent, speed, eta, total)) = parse_progress_line(&line) {
+                if let Some((percent, speed, eta, total)) = parse_progress_line(line) {
                     let _ = tx.send(DownloadEvent::Progress {
                         percent,
                         speed,
@@ -575,9 +591,10 @@ pub fn query_bundled_version(runtime: &BundledRuntime) -> String {
         .stdin(Stdio::null())
         .output()
         .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        })
         .unwrap_or_else(|| "desconocida".to_string())
 }
 
@@ -805,5 +822,47 @@ mod tests {
     fn splits_quoted_extra_args() {
         let args = split_shell_args(r#"--retries 5 --user-agent "Mozilla/5.0 Test""#);
         assert_eq!(args, vec!["--retries", "5", "--user-agent", "Mozilla/5.0 Test"]);
+    }
+
+    #[test]
+    fn reads_non_utf8_pipe_lines_without_stopping_early() {
+        // Simulates Windows cp1252 output on a tweet title containing accents (0xe1 = 'á', 0xf1 = 'ñ')
+        // followed by a progress line and final log line.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"[info] Downloading video thumbnail small ...\r\n");
+        payload.extend_from_slice(b"[info] Writing video thumbnail small to: Espa\xf1a caf\xe9 [123].jpg\r\n");
+        payload.extend_from_slice(b"PROG| 50.0%| 2.00MiB/s|00:05| 10.00MiB\r\n");
+        payload.extend_from_slice(b"[Merger] Merging formats into \"out.mkv\"\n");
+
+        let mut lines = Vec::new();
+        for_each_line_lossy(std::io::Cursor::new(payload), |line| {
+            lines.push(line.to_string());
+        });
+
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "[info] Downloading video thumbnail small ...");
+        assert!(lines[1].starts_with("[info] Writing video thumbnail small to: Espa"));
+        assert!(parse_progress_line(&lines[2]).is_some());
+        assert_eq!(lines[3], "[Merger] Merging formats into \"out.mkv\"");
+    }
+
+    #[test]
+    fn adds_default_trim_filenames_unless_overridden() {
+        let ffmpeg_dir = PathBuf::from("/tmp/bundled-runtime/bin");
+
+        let cfg = DownloadConfig::default();
+        let args = build_ytdlp_args("https://x.com/user/status/123", &cfg, &ffmpeg_dir, None);
+        assert!(args.contains(&"--trim-filenames".to_string()));
+        assert!(args.contains(&"180".to_string()));
+
+        let mut custom = DownloadConfig::default();
+        custom.extra_args = "--trim-filenames 80".to_string();
+        let custom_args =
+            build_ytdlp_args("https://x.com/user/status/123", &custom, &ffmpeg_dir, None);
+        assert_eq!(
+            custom_args.iter().filter(|a| a.as_str() == "--trim-filenames").count(),
+            1
+        );
+        assert!(custom_args.contains(&"80".to_string()));
     }
 }

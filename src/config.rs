@@ -14,9 +14,9 @@ impl DownloadMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::VideoAndAudio => "Video + Audio",
-            Self::AudioOnly => "Solo Audio",
-            Self::VideoOnly => "Solo Video",
+            Self::VideoAndAudio => "Auto",
+            Self::AudioOnly => "Audio",
+            Self::VideoOnly => "Sin audio",
         }
     }
 }
