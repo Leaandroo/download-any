@@ -153,6 +153,14 @@ impl DownloadAnyApp {
                 .placeholder("%(title)s [%(id)s].%(ext)s")
                 .default_value(default_tpl)
         });
+        let tpl_sub = cx.subscribe(
+            &output_template_input,
+            |_this: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
 
         let default_subs = config.subtitle_langs.clone();
         let subtitle_langs_input = cx.new(|cx| {
@@ -230,7 +238,7 @@ impl DownloadAnyApp {
             show_logs: false,
             logs_copied: false,
             download_youtube_playlist: false,
-            _subscriptions: vec![url_sub],
+            _subscriptions: vec![url_sub, tpl_sub],
         }
     }
 
@@ -550,6 +558,26 @@ impl DownloadAnyApp {
         }
     }
 
+    fn choose_download_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Elegir carpeta de descargas".into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(selected_dir) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.set_preset_dir(Some(selected_dir), window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     fn paste_url_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
@@ -562,24 +590,25 @@ impl DownloadAnyApp {
         }
     }
 
-    fn active_settings_summary(&self, cx: &App) -> String {
-        let format_part = match self.config.mode {
+    fn active_format_summary(&self) -> String {
+        match self.config.mode {
             DownloadMode::AudioOnly => self.config.audio_format.label().to_string(),
             DownloadMode::VideoAndAudio | DownloadMode::VideoOnly => format!(
                 "{} · {}",
                 self.config.quality.label(),
                 self.config.video_container.label()
             ),
-        };
+        }
+    }
 
+    fn active_dir_name(&self, cx: &App) -> String {
         let dir_raw = self.output_dir_input.read(cx).value().to_string();
-        let dir_short = Path::new(dir_raw.trim())
+        Path::new(dir_raw.trim())
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("Descargas");
-
-        format!("{format_part} · {dir_short}")
+            .unwrap_or("Descargas")
+            .to_string()
     }
 
     fn render_sidebar_item(
@@ -897,7 +926,8 @@ impl DownloadAnyApp {
         let is_running = self.status == DownloadStatus::Running;
         let is_updating = self.update_status == UpdateStatus::Updating;
         let is_youtube = DetectedPlatform::detect(&current_url) == DetectedPlatform::YouTube;
-        let summary = self.active_settings_summary(cx);
+        let format_summary = self.active_format_summary();
+        let dir_name = self.active_dir_name(cx);
 
         #[cfg(windows)]
         let mono_font = "Consolas";
@@ -1428,7 +1458,25 @@ impl DownloadAnyApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.switch_view(ActiveView::Settings, cx);
                             }))
-                            .child(summary),
+                            .child(format_summary),
+                    )
+                    .child("·")
+                    .child(
+                        div()
+                            .id("footer-choose-dir-btn")
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x161616)).text_color(rgb(0xd4d4d4)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_download_dir(window, cx);
+                            }))
+                            .child(svg_icon(ICON_FOLDER, 12.0, rgb(0x8a8a8a)))
+                            .child(dir_name),
                     ),
             )
     }
@@ -1666,55 +1714,138 @@ impl DownloadAnyApp {
                             }),
                     )
             }
-            SettingsTab::Destination => div().flex().flex_col().gap_4().child(
-                section_card()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(section_label("CARPETA DE DESTINO"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_1p5()
-                                    .child(
-                                        pill_option_btn("dir-downloads", "Descargas", false)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.set_preset_dir(
-                                                    Some(DownloadConfig::default_download_dir()),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        pill_option_btn("dir-videos", "Videos", false).on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.set_preset_dir(dirs::video_dir(), window, cx);
-                                            }),
+            SettingsTab::Destination => {
+                let tpl_raw = self.output_template_input.read(cx).value().to_string();
+                let tpl_effective = if tpl_raw.trim().is_empty() {
+                    "%(title)s [%(id)s].%(ext)s"
+                } else {
+                    tpl_raw.trim()
+                };
+                let sample_ext = match self.config.mode {
+                    DownloadMode::AudioOnly => self.config.audio_format.ytdlp_value(),
+                    DownloadMode::VideoAndAudio | DownloadMode::VideoOnly => {
+                        self.config.video_container.ext().unwrap_or("mp4")
+                    }
+                };
+                let preview_name = tpl_effective
+                    .replace("%(title)s", "Mi video")
+                    .replace("%(id)s", "abc123")
+                    .replace("%(ext)s", sample_ext)
+                    .replace("%(uploader)s", "Canal")
+                    .replace("%(upload_date)s", "20261212");
+
+                let legend_items: [(&'static str, &'static str); 4] = [
+                    ("%(title)s", "Título del video o publicación"),
+                    ("%(id)s", "Identificador único del enlace"),
+                    ("%(ext)s", "Extensión del archivo (ej. mp4, mp3)"),
+                    ("%(uploader)s", "Nombre del canal o autor (opcional)"),
+                ];
+
+                div().flex().flex_col().gap_4().child(
+                    section_card()
+                        .child(section_label("CARPETA DE DESTINO"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(styled_input_box(&self.output_dir_input)),
+                                )
+                                .child(
+                                    div()
+                                        .id("choose-dir-btn")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .cursor_pointer()
+                                        .bg(rgb(0xf2f2f2))
+                                        .hover(|s| s.bg(rgb(0xffffff)))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x0a0a0a))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.choose_download_dir(window, cx);
+                                        }))
+                                        .child(svg_icon(ICON_FOLDER, 14.0, rgb(0x0a0a0a)))
+                                        .child("Elegir carpeta"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .pt_2()
+                                .child(section_label("NOMBRE DEL ARCHIVO"))
+                                .child(styled_input_box(&self.output_template_input))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .p_3()
+                                        .rounded_lg()
+                                        .bg(rgb(0x0a0a0a))
+                                        .border_1()
+                                        .border_color(rgb(0x202020))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .text_xs()
+                                                .child(
+                                                    div()
+                                                        .text_color(rgb(0x7c7c7c))
+                                                        .child("Ejemplo:"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(mono_font)
+                                                        .text_color(rgb(0xe5e5e5))
+                                                        .child(preview_name),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .pt_1p5()
+                                                .border_t_1()
+                                                .border_color(rgb(0x1b1b1b))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .children(legend_items.into_iter().map(
+                                                    |(token, desc)| {
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .text_xs()
+                                                            .child(
+                                                                div()
+                                                                    .w(px(110.0))
+                                                                    .font_family(mono_font)
+                                                                    .text_color(rgb(0xc8c8c8))
+                                                                    .child(token),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_color(rgb(0x888888))
+                                                                    .child(desc),
+                                                            )
+                                                    },
+                                                )),
                                         ),
-                                    )
-                                    .child(
-                                        pill_option_btn("dir-music", "Música", false).on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.set_preset_dir(dirs::audio_dir(), window, cx);
-                                            }),
-                                        ),
-                                    ),
-                            ),
-                    )
-                    .child(styled_input_box(&self.output_dir_input))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .pt_2()
-                            .child(section_label("NOMBRE DEL ARCHIVO"))
-                            .child(styled_input_box(&self.output_template_input)),
-                    ),
-            ),
+                                ),
+                        ),
+                )
+            }
             SettingsTab::Network => {
                 let cookies_row = div().flex().flex_wrap().gap_1p5().children(
                     CookiesBrowser::ALL.iter().copied().map(|browser| {
@@ -2037,7 +2168,7 @@ impl DownloadAnyApp {
                                 div()
                                     .text_sm()
                                     .text_color(rgb(0xa8a8a8))
-                                    .child("Aplicación de escritorio local para guardar videos y audios desde YouTube, Twitter e Instagram sin instalar programas adicionales."),
+                                    .child("Aplicación de escritorio local para guardar videos y audios desde YouTube, Twitter e Instagram."),
                             )
                             .child(
                                 div()
