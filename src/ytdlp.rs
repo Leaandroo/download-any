@@ -286,9 +286,15 @@ pub fn build_ytdlp_args(
         args.push("sponsor".to_string());
     }
 
-    if let Some(browser) = config.cookies_browser.ytdlp_value() {
+    let cookies_file = config.cookies_file.trim();
+    if !cookies_file.is_empty() {
+        args.push("--cookies".to_string());
+        args.push(cookies_file.to_string());
+    } else if let Some(browser_arg) =
+        crate::cookies::resolve_cookies_browser_arg(config.cookies_browser)
+    {
         args.push("--cookies-from-browser".to_string());
-        args.push(browser.to_string());
+        args.push(browser_arg);
     }
 
     let rate = config.rate_limit.trim();
@@ -403,6 +409,97 @@ impl CancelHandle {
     }
 }
 
+/// Translates raw yt-dlp error logs into clear, human-friendly Rioplatense Spanish messages.
+pub fn classify_download_error(logs: &[String]) -> String {
+    let combined = logs.join("\n").to_ascii_lowercase();
+
+    // 1. Browser cookie lock / Windows DPAPI / ABE / keyring errors
+    if combined.contains("could not copy chrome cookie")
+        || combined.contains("failed to decrypt with dpapi")
+        || combined.contains("cookie database")
+        || combined.contains("cannot find cookies")
+        || combined.contains("keyring")
+    {
+        return "Tu navegador bloqueó el acceso a las cookies. Cerralo un momento, probá con Firefox o usá 'Iniciar sesión' en Ajustes → Sesión y red.".to_string();
+    }
+
+    // 2. Auth / age-restricted / private / sensitive / bot check
+    if combined.contains("sign in to confirm your age")
+        || combined.contains("age-restricted")
+        || combined.contains("sign in to confirm you're not a bot")
+        || combined.contains("login required")
+        || combined.contains("nsfw")
+        || combined.contains("sensitive")
+        || combined.contains("private video")
+        || combined.contains("members-only")
+        || combined.contains("confirm your age")
+        || combined.contains("inappropriate for some users")
+        || combined.contains("must be logged in")
+        || combined.contains("cookies")
+    {
+        return "Este contenido requiere iniciar sesión (es privado, +18 o delicado). Activá 'Automático' o usá 'Iniciar sesión' en Ajustes → Sesión y red.".to_string();
+    }
+
+    // 3. Network / DNS / timeout
+    if combined.contains("getaddrinfo failed")
+        || combined.contains("failed to resolve")
+        || combined.contains("connection refused")
+        || combined.contains("timed out")
+        || combined.contains("network is unreachable")
+        || combined.contains("unable to download webpage")
+        || combined.contains("temporary failure in name resolution")
+    {
+        return "Sin conexión a internet o el servidor no respondió. Revisá tu red e intentá de nuevo.".to_string();
+    }
+
+    // 4. Unavailable / deleted
+    if combined.contains("video unavailable")
+        || combined.contains("has been removed")
+        || combined.contains("does not exist")
+        || combined.contains("http error 404")
+        || combined.contains("this video is unavailable")
+        || combined.contains("status not found")
+    {
+        return "El video no está disponible o fue eliminado.".to_string();
+    }
+
+    // 5. Geo-blocked
+    if combined.contains("not available in your country")
+        || combined.contains("geo-restricted")
+        || combined.contains("not made this video available in your country")
+    {
+        return "Este video no está disponible en tu país.".to_string();
+    }
+
+    // 6. No video / unsupported URL
+    if combined.contains("unsupported url")
+        || combined.contains("no video formats found")
+        || combined.contains("there is no video in this tweet")
+    {
+        return "No se encontró ningún video descargable en ese enlace.".to_string();
+    }
+
+    // 7. Disk space / permissions
+    if combined.contains("no space left on device") {
+        return "No hay suficiente espacio libre en el disco.".to_string();
+    }
+    if combined.contains("permission denied") || combined.contains("access is denied") {
+        return "No hay permisos para guardar en la carpeta elegida. Probá cambiar la carpeta de destino.".to_string();
+    }
+
+    // 8. Extractor outdated / 403 / nsig
+    if combined.contains("http error 403")
+        || combined.contains("signature extraction failed")
+        || combined.contains("unable to extract")
+        || combined.contains("nsig")
+    {
+        return "La plataforma bloqueó la descarga o cambió su formato. Probá actualizar desde la pestaña Actualizar.".to_string();
+    }
+
+    // 9. Default fallback
+    "No se pudo completar la descarga. Abrí el registro para ver el detalle.".to_string()
+}
+
 /// Spawns yt-dlp in a background thread and streams progress + log events to `tx`.
 pub fn start_download(
     runtime: BundledRuntime,
@@ -508,17 +605,22 @@ pub fn start_download(
 
         // Read stderr in a helper thread so pipes never deadlock
         let tx_err = tx.clone();
-        let err_thread = std::thread::spawn(move || {
+        let err_thread = std::thread::spawn(move || -> Vec<String> {
+            let mut lines = Vec::new();
             if let Some(stderr) = stderr {
                 for_each_line_lossy(stderr, |line| {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        let _ = tx_err.send(DownloadEvent::Log(trimmed.to_string()));
+                        let s = trimmed.to_string();
+                        let _ = tx_err.send(DownloadEvent::Log(s.clone()));
+                        lines.push(s);
                     }
                 });
             }
+            lines
         });
 
+        let mut collected_logs = Vec::new();
         if let Some(stdout) = stdout {
             for_each_line_lossy(stdout, |line| {
                 if let Some((percent, speed, eta, total)) = parse_progress_line(line) {
@@ -531,13 +633,17 @@ pub fn start_download(
                 } else {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        let _ = tx.send(DownloadEvent::Log(trimmed.to_string()));
+                        let s = trimmed.to_string();
+                        let _ = tx.send(DownloadEvent::Log(s.clone()));
+                        collected_logs.push(s);
                     }
                 }
             });
         }
 
-        let _ = err_thread.join();
+        if let Ok(err_lines) = err_thread.join() {
+            collected_logs.extend(err_lines);
+        }
 
         let exit_status = child_slot
             .lock()
@@ -562,8 +668,7 @@ pub fn start_download(
             }
             Some(status) => {
                 let msg = if status.code().is_some() {
-                    "No se pudo completar la descarga. Abrí el registro para ver el detalle."
-                        .to_string()
+                    classify_download_error(&collected_logs)
                 } else {
                     "Descarga cancelada.".to_string()
                 };
@@ -957,5 +1062,59 @@ mod tests {
             1
         );
         assert!(custom_args.contains(&"80".to_string()));
+    }
+
+    #[test]
+    fn cookies_file_takes_precedence_over_browser() {
+        let ffmpeg_dir = PathBuf::from("/tmp/bundled-runtime/bin");
+        let mut cfg = DownloadConfig::default();
+        cfg.cookies_browser = crate::config::CookiesBrowser::Firefox;
+        cfg.cookies_file = "/tmp/my-cookies.txt".to_string();
+
+        let args = build_ytdlp_args("https://youtu.be/abc", &cfg, &ffmpeg_dir, None);
+        assert!(args.contains(&"--cookies".to_string()));
+        assert!(args.contains(&"/tmp/my-cookies.txt".to_string()));
+        assert!(!args.contains(&"--cookies-from-browser".to_string()));
+    }
+
+    #[test]
+    fn classifies_download_errors_in_friendly_spanish() {
+        // Windows DPAPI / ABE cookie lock
+        let dpapi = classify_download_error(&[
+            "ERROR: Failed to decrypt with DPAPI".to_string(),
+        ]);
+        assert!(dpapi.contains("Tu navegador bloqueó el acceso a las cookies"));
+
+        let locked = classify_download_error(&[
+            "ERROR: Could not copy Chrome cookie database".to_string(),
+        ]);
+        assert!(locked.contains("Tu navegador bloqueó el acceso a las cookies"));
+
+        // Age-restricted / login / bot check
+        let age = classify_download_error(&[
+            "ERROR: [youtube] abc: Sign in to confirm your age. This video may be inappropriate for some users.".to_string(),
+        ]);
+        assert!(age.contains("Este contenido requiere iniciar sesión"));
+
+        // Network / DNS
+        let net = classify_download_error(&[
+            "ERROR: Unable to download webpage: <urlopen error [Errno 11001] getaddrinfo failed>".to_string(),
+        ]);
+        assert!(net.contains("Sin conexión a internet"));
+
+        // Unavailable
+        let unavail = classify_download_error(&[
+            "ERROR: [youtube] abc: Video unavailable".to_string(),
+        ]);
+        assert_eq!(unavail, "El video no está disponible o fue eliminado.");
+
+        // Fallback
+        let unknown = classify_download_error(&[
+            "ERROR: Something completely unexpected happened".to_string(),
+        ]);
+        assert_eq!(
+            unknown,
+            "No se pudo completar la descarga. Abrí el registro para ver el detalle."
+        );
     }
 }

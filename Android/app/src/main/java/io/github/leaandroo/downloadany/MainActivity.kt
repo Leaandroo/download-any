@@ -78,10 +78,10 @@ class MainActivity : ComponentActivity() {
     private val viewModel: DownloadViewModel by viewModels()
     private var activeDestination by mutableStateOf(AppDestination.Download)
 
-    private val notificationPermissionLauncher = registerForActivityResult(
+    private val runtimePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { _ ->
-        // Permission result handled silently; foreground service continues either way.
+        // Permission result handled silently; app continues gracefully either way.
     }
 
     private val openFolderLauncher = registerForActivityResult(
@@ -106,7 +106,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.BLACK),
         )
 
-        requestNotificationsPermissionIfNeeded()
+        requestRuntimePermissionsIfNeeded()
         handleShareIntent(intent)
 
         setContent {
@@ -181,14 +181,22 @@ class MainActivity : ComponentActivity() {
         handleShareIntent(intent)
     }
 
-    private fun requestNotificationsPermissionIfNeeded() {
+    private fun requestRuntimePermissionsIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.POST_NOTIFICATIONS,
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                runtimePermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        } else if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                runtimePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
         }
     }

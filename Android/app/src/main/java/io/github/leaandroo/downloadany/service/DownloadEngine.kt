@@ -11,6 +11,7 @@ import androidx.documentfile.provider.DocumentFile
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import io.github.leaandroo.downloadany.BuildConfig
+import io.github.leaandroo.downloadany.core.CookiesManager
 import io.github.leaandroo.downloadany.core.DownloadConfig
 import io.github.leaandroo.downloadany.core.YtDlpConfigBuilder
 import kotlinx.coroutines.CancellationException
@@ -182,6 +183,7 @@ object DownloadEngine {
                     url = normalizedUrl,
                     config = effectiveConfig,
                     workDirPath = workDir.absolutePath,
+                    cookiesFilePath = CookiesManager.cookiesFilePath(appContext),
                 )
 
                 val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
@@ -229,7 +231,7 @@ object DownloadEngine {
                         current.copy(
                             logs = logs,
                             downloadStatus = DownloadStatus.Error(
-                                "No se pudo completar la descarga. Abrí el registro para ver el detalle.",
+                                YtDlpConfigBuilder.classifyDownloadError(logs),
                             ),
                         )
                     }
@@ -289,7 +291,7 @@ object DownloadEngine {
                         current.copy(
                             logs = updatedLogs,
                             downloadStatus = DownloadStatus.Error(
-                                "No se pudo completar la descarga. Abrí el registro para ver el detalle.",
+                                YtDlpConfigBuilder.classifyDownloadError(updatedLogs),
                             ),
                         )
                     }

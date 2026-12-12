@@ -2,6 +2,7 @@
 
 mod bundled;
 mod config;
+mod cookies;
 mod ui;
 mod updater;
 mod ytdlp;

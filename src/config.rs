@@ -136,6 +136,8 @@ impl AudioFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CookiesBrowser {
     None,
+    Auto,
+    Helium,
     Firefox,
     Chrome,
     Chromium,
@@ -146,6 +148,8 @@ pub enum CookiesBrowser {
 impl CookiesBrowser {
     pub const ALL: &'static [Self] = &[
         Self::None,
+        Self::Auto,
+        Self::Helium,
         Self::Firefox,
         Self::Chrome,
         Self::Chromium,
@@ -156,22 +160,13 @@ impl CookiesBrowser {
     pub fn label(self) -> &'static str {
         match self {
             Self::None => "Ninguno",
+            Self::Auto => "Automático",
+            Self::Helium => "Helium",
             Self::Firefox => "Firefox",
             Self::Chrome => "Chrome",
             Self::Chromium => "Chromium",
             Self::Brave => "Brave",
             Self::Edge => "Edge",
-        }
-    }
-
-    pub fn ytdlp_value(self) -> Option<&'static str> {
-        match self {
-            Self::None => None,
-            Self::Firefox => Some("firefox"),
-            Self::Chrome => Some("chrome"),
-            Self::Chromium => Some("chromium"),
-            Self::Brave => Some("brave"),
-            Self::Edge => Some("edge"),
         }
     }
 }
@@ -192,6 +187,8 @@ pub struct DownloadConfig {
     pub no_playlist: bool,
     pub sponsorblock_remove: bool,
     pub cookies_browser: CookiesBrowser,
+    #[serde(default)]
+    pub cookies_file: String,
     pub rate_limit: String,
     pub extra_args: String,
 }
@@ -217,6 +214,7 @@ impl Default for DownloadConfig {
             no_playlist: true,
             sponsorblock_remove: false,
             cookies_browser: CookiesBrowser::None,
+            cookies_file: String::new(),
             rate_limit: String::new(),
             extra_args: String::new(),
         }

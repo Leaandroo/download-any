@@ -144,11 +144,27 @@ jobs:
         with:
           gradle-version: 8.11.1
 
-      - name: Run unit tests and assemble APK
+      - name: Decode Android release keystore (if configured)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          gradle -p Android testDebugUnitTest assembleDebug
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > Android/release.jks
+            echo "Decoded Android release keystore."
+          else
+            echo "ANDROID_KEYSTORE_BASE64 not set; falling back to debug signing."
+          fi
+
+      - name: Run unit tests and assemble release APK
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/Android/release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          gradle -p Android testDebugUnitTest assembleRelease
           mkdir -p dist
-          cp Android/app/build/outputs/apk/debug/app-debug.apk dist/download-any-android.apk
+          cp Android/app/build/outputs/apk/release/app-release.apk dist/download-any-android.apk
           ls -lh dist/download-any-android.apk
 
       - name: Upload Android artifact

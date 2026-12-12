@@ -8,4 +8,7 @@ AGENTS.md
 /Android/build
 /Android/app/build
 /Android/local.properties
+/Android/keystore.properties
 /Android/.idea
+*.jks
+*.keystore

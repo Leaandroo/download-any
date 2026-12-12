@@ -1,5 +1,11 @@
 package io.github.leaandroo.downloadany.ui
 
+import android.annotation.SuppressLint
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -39,13 +45,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import io.github.leaandroo.downloadany.core.AudioFormat
+import io.github.leaandroo.downloadany.core.CookiesManager
 import io.github.leaandroo.downloadany.core.DownloadConfig
 import io.github.leaandroo.downloadany.core.DownloadMode
 import io.github.leaandroo.downloadany.core.VideoContainer
@@ -58,6 +69,10 @@ import io.github.leaandroo.downloadany.ui.theme.InputDark
 import io.github.leaandroo.downloadany.ui.theme.OnPillWhite
 import io.github.leaandroo.downloadany.ui.theme.PillWhite
 import io.github.leaandroo.downloadany.ui.theme.PureBlack
+import io.github.leaandroo.downloadany.ui.theme.StatusGreen
+import io.github.leaandroo.downloadany.ui.theme.StatusRed
+import io.github.leaandroo.downloadany.ui.theme.StatusRedBg
+import io.github.leaandroo.downloadany.ui.theme.StatusRedBorder
 import io.github.leaandroo.downloadany.ui.theme.SurfaceDark
 import io.github.leaandroo.downloadany.ui.theme.TextMuted
 import io.github.leaandroo.downloadany.ui.theme.TextPrimary
@@ -66,7 +81,13 @@ import io.github.leaandroo.downloadany.ui.theme.TextSecondary
 private enum class SettingsTab(val label: String) {
     Format("Formato y contenido"),
     Destination("Carpeta y nombre"),
-    Network("Opciones y red"),
+    Network("Sesión y red"),
+}
+
+private enum class LoginSite(val label: String, val loginUrl: String) {
+    YouTube("YouTube", "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fm.youtube.com%2F"),
+    Twitter("Twitter", "https://x.com/i/flow/login"),
+    Instagram("Instagram", "https://www.instagram.com/accounts/login/"),
 }
 
 private val TemplateLegend = listOf(
@@ -429,6 +450,111 @@ fun SettingsScreen(
             }
 
             SettingsTab.Network -> {
+                val context = LocalContext.current
+                var hasSavedCookies by remember {
+                    mutableStateOf(CookiesManager.hasSavedCookies(context))
+                }
+                var sessionMessage by remember { mutableStateOf<String?>(null) }
+                var activeLoginSite by remember { mutableStateOf<LoginSite?>(null) }
+
+                SettingsCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SectionLabel("SESIÓN (CONTENIDO DELICADO O PRIVADO)")
+                    }
+
+                    Text(
+                        text = if (hasSavedCookies) "Sesión guardada ✓" else "Sin sesión iniciada",
+                        color = if (hasSavedCookies) StatusGreen else TextMuted,
+                        fontSize = 13.sp,
+                        fontWeight = if (hasSavedCookies) FontWeight.SemiBold else FontWeight.Normal,
+                        fontFamily = FontFamily.Monospace,
+                    )
+
+                    Text(
+                        text = "Iniciá sesión para descargar videos privados, +18 o con contenido delicado.",
+                        color = TextMuted,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        LoginSite.entries.forEach { site ->
+                            Surface(
+                                onClick = {
+                                    sessionMessage = null
+                                    activeLoginSite = site
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = SurfaceDark,
+                                border = BorderStroke(1.dp, BorderDark),
+                            ) {
+                                Text(
+                                    text = site.label,
+                                    color = TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                                )
+                            }
+                        }
+
+                        if (hasSavedCookies) {
+                            Surface(
+                                onClick = {
+                                    CookiesManager.clearSavedCookies(context)
+                                    hasSavedCookies = false
+                                    sessionMessage = "Sesión eliminada."
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = StatusRedBg,
+                                border = BorderStroke(1.dp, StatusRedBorder),
+                            ) {
+                                Text(
+                                    text = "Borrar sesión",
+                                    color = StatusRed,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    sessionMessage?.let { msg ->
+                        Text(
+                            text = msg,
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+
+                activeLoginSite?.let { site ->
+                    WebViewLoginDialog(
+                        site = site,
+                        onSaveSession = {
+                            val savedCount = CookiesManager.saveCookiesFromWebView(context)
+                            hasSavedCookies = CookiesManager.hasSavedCookies(context)
+                            sessionMessage = if (savedCount > 0) {
+                                "Sesión guardada correctamente."
+                            } else {
+                                "No se detectaron cookies activas. Iniciá sesión primero."
+                            }
+                            activeLoginSite = null
+                        },
+                        onDismiss = { activeLoginSite = null },
+                    )
+                }
+
                 SettingsCard {
                     SectionLabel("RED Y OPCIONES PERSONALIZADAS")
 
@@ -611,5 +737,121 @@ private fun StyledTextInput(
             cursorBrush = SolidColor(PillWhite),
             modifier = Modifier.fillMaxWidth(),
         )
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun WebViewLoginDialog(
+    site: LoginSite,
+    onSaveSession: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(PureBlack),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SurfaceDark)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Iniciar sesión · ${site.label}",
+                    color = TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        onClick = onSaveSession,
+                        shape = RoundedCornerShape(10.dp),
+                        color = PillWhite,
+                    ) {
+                        Text(
+                            text = "Guardar sesión",
+                            color = OnPillWhite,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+
+                    Surface(
+                        onClick = onDismiss,
+                        shape = RoundedCornerShape(10.dp),
+                        color = InputDark,
+                        border = BorderStroke(1.dp, BorderDark),
+                    ) {
+                        Text(
+                            text = "Cerrar",
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = BorderDark, thickness = 1.dp)
+
+            AndroidView(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        )
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.databaseEnabled = true
+                        settings.useWideViewPort = true
+                        settings.loadWithOverviewMode = true
+                        settings.userAgentString = settings.userAgentString.replace("; wv", "")
+
+                        val cookieManager = CookieManager.getInstance()
+                        cookieManager.setAcceptCookie(true)
+                        cookieManager.setAcceptThirdPartyCookies(this, true)
+
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                            ): Boolean = false
+                        }
+
+                        loadUrl(site.loginUrl)
+                    }
+                },
+                onRelease = { webView ->
+                    webView.stopLoading()
+                    webView.destroy()
+                },
+            )
+        }
     }
 }

@@ -119,6 +119,11 @@ pub struct DownloadAnyApp {
     logs_copied: bool,
     download_youtube_playlist: bool,
 
+    // Zero-extension browser login assistant state
+    login_session: Option<Arc<crate::cookies::LoginSession>>,
+    login_capturing: bool,
+    login_status: Option<(bool, String)>,
+
     _subscriptions: Vec<Subscription>,
 }
 
@@ -245,6 +250,9 @@ impl DownloadAnyApp {
             show_logs: false,
             logs_copied: false,
             download_youtube_playlist: false,
+            login_session: None,
+            login_capturing: false,
+            login_status: None,
             _subscriptions: vec![url_sub, tpl_sub],
         }
     }
@@ -597,6 +605,134 @@ impl DownloadAnyApp {
             }
         })
         .detach();
+    }
+
+    fn start_login_assistant(&mut self, url: &'static str, cx: &mut Context<Self>) {
+        if let Some(prev) = self.login_session.take() {
+            prev.close();
+        }
+        self.login_capturing = false;
+        match crate::cookies::start_login_browser(url) {
+            Ok(session) => {
+                self.login_session = Some(Arc::new(session));
+                self.login_status = None;
+            }
+            Err(err) => {
+                self.login_status = Some((true, format!("{err}")));
+            }
+        }
+        cx.notify();
+    }
+
+    fn capture_login_session(&mut self, cx: &mut Context<Self>) {
+        if self.login_capturing {
+            return;
+        }
+        let Some(session) = self.login_session.clone() else {
+            return;
+        };
+
+        self.login_capturing = true;
+        self.login_status = None;
+        cx.notify();
+
+        let (tx, rx) = mpsc::channel::<Result<std::path::PathBuf, String>>();
+        std::thread::spawn(move || {
+            let res = crate::cookies::capture_cookies_from_session(&session)
+                .map_err(|e| format!("{e}"));
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.login_capturing = false;
+                            match res {
+                                Ok(path) => {
+                                    app.config.cookies_file =
+                                        path.to_string_lossy().to_string();
+                                    app.config.save();
+                                    app.login_session = None;
+                                    app.login_status = Some((
+                                        false,
+                                        "Sesión guardada correctamente.".to_string(),
+                                    ));
+                                }
+                                Err(err) => {
+                                    app.login_status = Some((true, err));
+                                }
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(60))
+                            .await;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.login_capturing = false;
+                            cx.notify();
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn cancel_login_session(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.login_session.take() {
+            session.close();
+        }
+        self.login_capturing = false;
+        self.login_status = None;
+        cx.notify();
+    }
+
+    fn choose_cookies_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Elegir archivo cookies.txt".into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(selected_file) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |app, _, cx| {
+                    app.config.cookies_file = selected_file.to_string_lossy().to_string();
+                    app.config.save();
+                    app.login_status = Some((
+                        false,
+                        "Archivo de cookies cargado correctamente.".to_string(),
+                    ));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn clear_saved_cookies(&mut self, cx: &mut Context<Self>) {
+        let current = self.config.cookies_file.trim();
+        if !current.is_empty()
+            && let Some(managed) = crate::cookies::managed_cookies_path()
+            && Path::new(current) == managed.as_path()
+        {
+            let _ = std::fs::remove_file(managed);
+        }
+        self.config.cookies_file.clear();
+        self.config.save();
+        self.login_status = None;
+        cx.notify();
     }
 
     fn paste_url_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1884,6 +2020,39 @@ impl DownloadAnyApp {
                     }),
                 );
 
+                let login_open = self.login_session.is_some();
+                let login_capturing = self.login_capturing;
+                let cookies_file_trimmed = self.config.cookies_file.trim().to_string();
+                let cookies_file_name = if cookies_file_trimmed.is_empty() {
+                    None
+                } else {
+                    Some(
+                        Path::new(&cookies_file_trimmed)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("cookies.txt")
+                            .to_string(),
+                    )
+                };
+                let login_status = self.login_status.clone();
+
+                let login_action_btn = |id: &'static str, label: &'static str| {
+                    div()
+                        .id(id)
+                        .px_3()
+                        .py_1p5()
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .bg(rgb(0x1b1b1b))
+                        .border_1()
+                        .border_color(rgb(0x2a2a2a))
+                        .hover(|s| s.bg(rgb(0x242424)))
+                        .text_xs()
+                        .text_color(rgb(0xdcdcdc))
+                        .child(label)
+                };
+
                 div()
                     .flex()
                     .flex_col()
@@ -1893,7 +2062,217 @@ impl DownloadAnyApp {
                             .child(section_label(
                                 "SESIÓN DEL NAVEGADOR (OPCIONAL, PARA CONTENIDO PRIVADO)",
                             ))
-                            .child(cookies_row),
+                            .child(cookies_row)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .pt_3()
+                                    .mt_1()
+                                    .border_t_1()
+                                    .border_color(rgb(0x222222))
+                                    .child(section_label("SESIÓN GUARDADA (SIN EXTENSIONES)"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                login_action_btn(
+                                                    "login-youtube",
+                                                    "Iniciar sesión (YouTube)",
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.start_login_assistant(
+                                                        "https://accounts.google.com/ServiceLogin?service=youtube",
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                login_action_btn("login-twitter", "Twitter")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.start_login_assistant(
+                                                            "https://x.com/i/flow/login",
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                login_action_btn("login-instagram", "Instagram")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.start_login_assistant(
+                                                            "https://www.instagram.com/accounts/login/",
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                login_action_btn(
+                                                    "choose-cookies-file",
+                                                    "Elegir cookies.txt",
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.choose_cookies_file(window, cx);
+                                                })),
+                                            ),
+                                    )
+                                    .when(login_open, |sec| {
+                                        sec.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_3()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded_lg()
+                                                .bg(rgb(0x111822))
+                                                .border_1()
+                                                .border_color(rgb(0x233852))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .text_xs()
+                                                        .text_color(rgb(0xcbd5e1))
+                                                        .child("Iniciá sesión en la ventana del navegador y después tocá Guardar sesión."),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .id("save-login-session")
+                                                                .px_3()
+                                                                .py_1p5()
+                                                                .rounded_lg()
+                                                                .cursor_pointer()
+                                                                .bg(if login_capturing {
+                                                                    rgb(0x333333)
+                                                                } else {
+                                                                    rgb(0xf2f2f2)
+                                                                })
+                                                                .hover(|s| {
+                                                                    if login_capturing {
+                                                                        s
+                                                                    } else {
+                                                                        s.bg(rgb(0xffffff))
+                                                                    }
+                                                                })
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(if login_capturing {
+                                                                    rgb(0x888888)
+                                                                } else {
+                                                                    rgb(0x0a0a0a)
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.capture_login_session(
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(if login_capturing {
+                                                                    "Guardando..."
+                                                                } else {
+                                                                    "Guardar sesión"
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("cancel-login-session")
+                                                                .px_2p5()
+                                                                .py_1p5()
+                                                                .rounded_lg()
+                                                                .cursor_pointer()
+                                                                .bg(rgb(0x1a1a1a))
+                                                                .border_1()
+                                                                .border_color(rgb(0x2e2e2e))
+                                                                .hover(|s| s.bg(rgb(0x242424)))
+                                                                .text_xs()
+                                                                .text_color(rgb(0xb8b8b8))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.cancel_login_session(
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child("Cancelar"),
+                                                        ),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(cookies_file_name, |sec, file_name| {
+                                        sec.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .px_3()
+                                                .py_1p5()
+                                                .rounded_lg()
+                                                .bg(rgb(0x0e1f16))
+                                                .border_1()
+                                                .border_color(rgb(0x1d4d34))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .text_xs()
+                                                        .child(
+                                                            div()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(0x6ee7a8))
+                                                                .child("Sesión guardada ✓"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_family(mono_font)
+                                                                .text_color(rgb(0x9ca3af))
+                                                                .child(file_name),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("clear-cookies-file")
+                                                        .px_2p5()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .bg(rgb(0x181818))
+                                                        .border_1()
+                                                        .border_color(rgb(0x2c2c2c))
+                                                        .hover(|s| s.bg(rgb(0x262626)))
+                                                        .text_xs()
+                                                        .text_color(rgb(0xd4d4d4))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.clear_saved_cookies(cx);
+                                                        }))
+                                                        .child("Borrar sesión"),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(login_status, |sec, (is_err, msg)| {
+                                        sec.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if is_err {
+                                                    rgb(0xff8c97)
+                                                } else {
+                                                    rgb(0x6ee7a8)
+                                                })
+                                                .child(msg),
+                                        )
+                                    }),
+                            ),
                     )
                     .child(
                         section_card()
@@ -2247,7 +2626,7 @@ impl DownloadAnyApp {
                                             .font_family(mono_font)
                                             .text_xs()
                                             .text_color(rgb(0x7c7c7c))
-                                            .child("v0.3"),
+                                            .child("v0.3.1"),
                                     ),
                             )
                             .child(

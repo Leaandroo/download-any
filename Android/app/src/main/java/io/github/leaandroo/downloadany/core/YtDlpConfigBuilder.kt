@@ -158,6 +158,7 @@ object YtDlpConfigBuilder {
         url: String,
         config: DownloadConfig,
         workDirPath: String,
+        cookiesFilePath: String? = null,
     ): List<Pair<String, String?>> {
         val options = mutableListOf<Pair<String, String?>>()
 
@@ -256,6 +257,13 @@ object YtDlpConfigBuilder {
             options.add("--trim-filenames" to "180")
         }
 
+        val hasCustomCookies = extraArgs.any {
+            it == "--cookies" || it.startsWith("--cookies=")
+        }
+        if (!cookiesFilePath.isNullOrBlank() && !hasCustomCookies) {
+            options.add("--cookies" to cookiesFilePath)
+        }
+
         var index = 0
         while (index < extraArgs.size) {
             val token = extraArgs[index]
@@ -280,9 +288,10 @@ object YtDlpConfigBuilder {
         url: String,
         config: DownloadConfig,
         workDirPath: String,
+        cookiesFilePath: String? = null,
     ): YoutubeDLRequest {
         val request = YoutubeDLRequest(url)
-        for ((flag, value) in buildOptions(url, config, workDirPath)) {
+        for ((flag, value) in buildOptions(url, config, workDirPath, cookiesFilePath)) {
             if (value != null) {
                 request.addOption(flag, value)
             } else {
@@ -290,5 +299,122 @@ object YtDlpConfigBuilder {
             }
         }
         return request
+    }
+
+    fun classifyDownloadError(logs: List<String>): String {
+        val joined = logs.joinToString("\n").lowercase(Locale.ROOT)
+        if (joined.isBlank()) {
+            return "No se pudo completar la descarga. Abrí el registro para ver el detalle."
+        }
+
+        return when {
+            containsAny(
+                joined,
+                "sign in",
+                "login required",
+                "requires login",
+                "logged-in",
+                "age-restricted",
+                "confirm your age",
+                "private video",
+                "this video is private",
+                "members-only",
+                "nsfw",
+                "sensitive",
+                "not a bot",
+                "protected tweets",
+                "only available to followers",
+                "http error 401",
+                "authentication",
+                "use --cookies",
+                "cookies are needed",
+                "iniciar sesión",
+            ) -> "Este contenido requiere iniciar sesión (es privado, +18 o delicado). Iniciá sesión desde Ajustes → Sesión y red."
+
+            containsAny(
+                joined,
+                "failed to resolve",
+                "name or service not known",
+                "temporary failure in name resolution",
+                "nodename nor servname",
+                "no address associated with hostname",
+                "getaddrinfo failed",
+                "could not resolve host",
+                "timed out",
+                "timeout",
+                "connection reset",
+                "connection refused",
+                "connection aborted",
+                "network is unreachable",
+                "no route to host",
+                "urlopen error",
+            ) -> "Sin conexión a internet o el servidor no respondió. Revisá tu red e intentá de nuevo."
+
+            containsAny(
+                joined,
+                "not available in your country",
+                "not made this video available in your country",
+                "not available in your region",
+                "blocked it in your country",
+                "geo-restricted",
+                "geo restricted",
+                "geoblock",
+            ) -> "Este video no está disponible en tu país."
+
+            containsAny(
+                joined,
+                "video unavailable",
+                "this video is unavailable",
+                "has been removed",
+                "no longer available",
+                "account associated with this video has been terminated",
+                "tweet is unavailable",
+                "post isn't available",
+                "http error 404",
+                "404: not found",
+                "deleted",
+            ) -> "El video no está disponible o fue eliminado."
+
+            containsAny(
+                joined,
+                "unsupported url",
+                "no video could be found",
+                "no video formats found",
+                "there is no video",
+                "no media found",
+                "does not contain a video",
+            ) -> "No se encontró ningún video descargable en ese enlace."
+
+            containsAny(
+                joined,
+                "no space left on device",
+                "enospc",
+                "permission denied",
+                "eacces",
+                "read-only file system",
+                "unable to open for writing",
+                "no se pudo guardar",
+                "no se pudo crear",
+                "no se pudo escribir",
+            ) -> "No hay suficiente espacio libre o permisos para guardar el archivo."
+
+            containsAny(
+                joined,
+                "http error 403",
+                "403: forbidden",
+                "nsig",
+                "signature extraction failed",
+                "unable to extract",
+                "js challenge",
+                "please report this issue",
+                "cipher",
+            ) -> "La plataforma bloqueó la descarga o cambió su formato. Probá tocar 'Actualizar' para actualizar el motor."
+
+            else -> "No se pudo completar la descarga. Abrí el registro para ver el detalle."
+        }
+    }
+
+    private fun containsAny(text: String, vararg needles: String): Boolean {
+        return needles.any { text.contains(it) }
     }
 }

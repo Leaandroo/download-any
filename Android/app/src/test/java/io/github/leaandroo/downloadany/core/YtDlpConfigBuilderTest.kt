@@ -192,4 +192,123 @@ class YtDlpConfigBuilderTest {
             args,
         )
     }
+
+    @Test
+    fun addsCookiesOptionWhenProvidedUnlessOverridden() {
+        val withCookies = YtDlpConfigBuilder.buildOptions(
+            url = "https://www.youtube.com/watch?v=abc",
+            config = DownloadConfig(),
+            workDirPath = "/tmp/work",
+            cookiesFilePath = "/data/user/0/app/files/cookies.txt",
+        )
+        assertTrue(
+            withCookies.any {
+                it.first == "--cookies" && it.second == "/data/user/0/app/files/cookies.txt"
+            },
+        )
+
+        val withoutCookies = YtDlpConfigBuilder.buildOptions(
+            url = "https://www.youtube.com/watch?v=abc",
+            config = DownloadConfig(),
+            workDirPath = "/tmp/work",
+            cookiesFilePath = null,
+        )
+        assertFalse(withoutCookies.any { it.first == "--cookies" })
+
+        val overridden = YtDlpConfigBuilder.buildOptions(
+            url = "https://www.youtube.com/watch?v=abc",
+            config = DownloadConfig(extraArgs = "--cookies /custom/cookies.txt"),
+            workDirPath = "/tmp/work",
+            cookiesFilePath = "/data/user/0/app/files/cookies.txt",
+        )
+        assertEquals(1, overridden.count { it.first == "--cookies" })
+        assertTrue(overridden.any { it.first == "--cookies" && it.second == "/custom/cookies.txt" })
+
+        val overriddenEquals = YtDlpConfigBuilder.buildOptions(
+            url = "https://www.youtube.com/watch?v=abc",
+            config = DownloadConfig(extraArgs = "--cookies=/custom/cookies.txt"),
+            workDirPath = "/tmp/work",
+            cookiesFilePath = "/data/user/0/app/files/cookies.txt",
+        )
+        assertFalse(overriddenEquals.any { it.first == "--cookies" })
+        assertTrue(overriddenEquals.any { it.first == "--cookies=/custom/cookies.txt" })
+    }
+
+    @Test
+    fun classifiesDownloadErrorsWithFriendlySpanishMessages() {
+        assertEquals(
+            "Este contenido requiere iniciar sesión (es privado, +18 o delicado). Iniciá sesión desde Ajustes → Sesión y red.",
+            YtDlpConfigBuilder.classifyDownloadError(
+                listOf("ERROR: [youtube] abc: Sign in to confirm you're not a bot."),
+            ),
+        )
+        assertEquals(
+            "Este contenido requiere iniciar sesión (es privado, +18 o delicado). Iniciá sesión desde Ajustes → Sesión y red.",
+            YtDlpConfigBuilder.classifyDownloadError(
+                listOf("ERROR: [twitter] 123: NSFW tweet requires login"),
+            ),
+        )
+        assertEquals(
+            "Sin conexión a internet o el servidor no respondió. Revisá tu red e intentá de nuevo.",
+            YtDlpConfigBuilder.classifyDownloadError(
+                listOf("ERROR: Unable to download webpage: <urlopen error [Errno -2] Name or service not known>"),
+            ),
+        )
+        assertEquals(
+            "El video no está disponible o fue eliminado.",
+            YtDlpConfigBuilder.classifyDownloadError(
+                listOf("ERROR: [youtube] xyz: Video unavailable"),
+            ),
+        )
+        assertEquals(
+            "Este video no está disponible en tu país.",
+            YtDlpConfigBuilder.classifyDownloadError(
+                listOf("ERROR: [youtube] xyz: The uploader has not made this video available in your country"),
+            ),
+        )
+        assertEquals(
+            "No se encontró ningún video descargable en ese enlace.",
+            YtDlpConfigBuilder.classifyDownloadError(
+                listOf("ERROR: Unsupported URL: https://example.com/page"),
+            ),
+        )
+        assertEquals(
+            "No hay suficiente espacio libre o permisos para guardar el archivo.",
+            YtDlpConfigBuilder.classifyDownloadError(
+                listOf("OSError: [Errno 28] No space left on device"),
+            ),
+        )
+        assertEquals(
+            "La plataforma bloqueó la descarga o cambió su formato. Probá tocar 'Actualizar' para actualizar el motor.",
+            YtDlpConfigBuilder.classifyDownloadError(
+                listOf("ERROR: unable to download video data: HTTP Error 403: Forbidden"),
+            ),
+        )
+        assertEquals(
+            "No se pudo completar la descarga. Abrí el registro para ver el detalle.",
+            YtDlpConfigBuilder.classifyDownloadError(
+                listOf("ERROR: Something completely unexpected happened"),
+            ),
+        )
+    }
+
+    @Test
+    fun buildsValidNetscapeCookiesFile() {
+        val content = CookiesManager.buildNetscapeCookiesFile(
+            linkedMapOf(
+                "youtube.com" to "SID=abc123; HSID=def=456; invalid_entry",
+                ".x.com" to "auth_token=tok999; ct0=csrf000",
+                "instagram.com" to "   ",
+            ),
+        )
+
+        val expected = buildString {
+            append("# Netscape HTTP Cookie File\n")
+            append(".youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tabc123\n")
+            append(".youtube.com\tTRUE\t/\tTRUE\t2147483647\tHSID\tdef=456\n")
+            append(".x.com\tTRUE\t/\tTRUE\t2147483647\tauth_token\ttok999\n")
+            append(".x.com\tTRUE\t/\tTRUE\t2147483647\tct0\tcsrf000\n")
+        }
+        assertEquals(expected, content)
+    }
 }
