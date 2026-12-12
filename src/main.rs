@@ -3,6 +3,7 @@
 mod bundled;
 mod config;
 mod ui;
+mod updater;
 mod ytdlp;
 
 use gpui::*;
@@ -53,6 +54,23 @@ fn ensure_linux_desktop_icon() {
         }
     }
 
+    // Also install under hicolor as `download_any.png` (matching the binary name without `-`)
+    // so KDE Plasma System Monitor resolves the real icon in its Processes tab.
+    let hicolor_dir = data_dir
+        .join("icons")
+        .join("hicolor")
+        .join("512x512")
+        .join("apps");
+    let hicolor_icon = hicolor_dir.join("download_any.png");
+    let needs_hicolor = std::fs::read(&hicolor_icon)
+        .map(|existing| existing != APP_ICON_PNG)
+        .unwrap_or(true);
+    if needs_hicolor && std::fs::create_dir_all(&hicolor_dir).is_ok() {
+        if std::fs::write(&hicolor_icon, APP_ICON_PNG).is_ok() {
+            updated = true;
+        }
+    }
+
     let apps_dir = data_dir.join("applications");
     let desktop_path = apps_dir.join(format!("{LINUX_APP_ID}.desktop"));
     if let Ok(exe) = std::env::current_exe()
@@ -90,6 +108,8 @@ fn ensure_linux_desktop_icon() {
 }
 
 fn main() {
+    updater::cleanup_stale_old_exe();
+
     // Support `--check-runtime` CLI flag for automated verification without opening a GUI window.
     if std::env::args().any(|a| a == "--check-runtime") {
         #[cfg(windows)]

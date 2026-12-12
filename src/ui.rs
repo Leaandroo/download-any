@@ -50,8 +50,15 @@ enum DownloadStatus {
 enum UpdateStatus {
     Idle,
     Updating,
-    Success(String),
-    Error(String),
+    Success {
+        message: String,
+        restart_required: bool,
+        manual_url: Option<String>,
+    },
+    Error {
+        message: String,
+        manual_url: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,11 +476,23 @@ impl DownloadAnyApp {
                                 UpdateEvent::Log(line) => {
                                     app.push_log(line);
                                 }
-                                UpdateEvent::Finished { success, message } => {
+                                UpdateEvent::Finished {
+                                    success,
+                                    message,
+                                    app_restart_required,
+                                    manual_release_url,
+                                } => {
                                     app.update_status = if success {
-                                        UpdateStatus::Success(message)
+                                        UpdateStatus::Success {
+                                            message,
+                                            restart_required: app_restart_required,
+                                            manual_url: manual_release_url,
+                                        }
                                     } else {
-                                        UpdateStatus::Error(message)
+                                        UpdateStatus::Error {
+                                            message,
+                                            manual_url: manual_release_url,
+                                        }
                                     };
                                     finished = true;
                                 }
@@ -481,9 +500,11 @@ impl DownloadAnyApp {
                         }
                         if disconnected && !finished {
                             if app.update_status == UpdateStatus::Updating {
-                                app.update_status = UpdateStatus::Error(
-                                    "La actualización se interrumpió inesperadamente.".to_string(),
-                                );
+                                app.update_status = UpdateStatus::Error {
+                                    message: "La actualización se interrumpió inesperadamente."
+                                        .to_string(),
+                                    manual_url: None,
+                                };
                             }
                             finished = true;
                         }
@@ -1958,6 +1979,16 @@ impl DownloadAnyApp {
         #[cfg(not(windows))]
         let mono_font = "monospace";
 
+        let (restart_required, manual_url) = match &self.update_status {
+            UpdateStatus::Success {
+                restart_required,
+                manual_url,
+                ..
+            } => (*restart_required, manual_url.clone()),
+            UpdateStatus::Error { manual_url, .. } => (false, manual_url.clone()),
+            _ => (false, None),
+        };
+
         let banner = match &self.update_status {
             UpdateStatus::Idle => None,
             UpdateStatus::Updating => Some(
@@ -1972,7 +2003,7 @@ impl DownloadAnyApp {
                     .text_color(rgb(0xd4d4d4))
                     .child("Buscando actualizaciones..."),
             ),
-            UpdateStatus::Success(msg) => Some(
+            UpdateStatus::Success { message, .. } => Some(
                 div()
                     .px_3p5()
                     .py_2()
@@ -1982,9 +2013,9 @@ impl DownloadAnyApp {
                     .border_color(rgb(0x1d4d34))
                     .text_xs()
                     .text_color(rgb(0x6ee7a8))
-                    .child(msg.clone()),
+                    .child(message.clone()),
             ),
-            UpdateStatus::Error(msg) => Some(
+            UpdateStatus::Error { message, .. } => Some(
                 div()
                     .px_3p5()
                     .py_2()
@@ -1994,7 +2025,7 @@ impl DownloadAnyApp {
                     .border_color(rgb(0x5c2028))
                     .text_xs()
                     .text_color(rgb(0xff8c97))
-                    .child(msg.clone()),
+                    .child(message.clone()),
             ),
         };
 
@@ -2026,13 +2057,14 @@ impl DownloadAnyApp {
                                 div()
                                     .text_sm()
                                     .text_color(rgb(0xd4d4d4))
-                                    .child("Mantené al día el motor interno para asegurar compatibilidad con YouTube, Twitter e Instagram."),
+                                    .child("Mantené al día Download Any y el motor interno para asegurar compatibilidad con YouTube, Twitter e Instagram."),
                             )
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
-                                    .justify_between()
+                                    .gap_2()
                                     .pt_1()
                                     .child(
                                         div()
@@ -2064,13 +2096,67 @@ impl DownloadAnyApp {
                                             } else {
                                                 "Buscar actualizaciones"
                                             }),
-                                    ),
+                                    )
+                                    .when(restart_required, |row| {
+                                        row.child(
+                                            div()
+                                                .id("restart-app-btn")
+                                                .px_4()
+                                                .py_2()
+                                                .rounded_xl()
+                                                .cursor_pointer()
+                                                .font_family(mono_font)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .bg(rgb(0xf2f2f2))
+                                                .hover(|s| s.bg(rgb(0xffffff)))
+                                                .text_color(rgb(0x0a0a0a))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    match crate::updater::restart_current_app() {
+                                                        Ok(()) => std::process::exit(0),
+                                                        Err(err) => {
+                                                            this.push_log(format!(
+                                                                "Error al reiniciar la aplicación: {err:#}"
+                                                            ));
+                                                            this.update_status = UpdateStatus::Error {
+                                                                message: "No se pudo reiniciar automáticamente. Cerrá y abrí la aplicación manualmente.".to_string(),
+                                                                manual_url: None,
+                                                            };
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                }))
+                                                .child("Reiniciar ahora"),
+                                        )
+                                    })
+                                    .when_some(manual_url, |row, url| {
+                                        row.child(
+                                            div()
+                                                .id("open-release-btn")
+                                                .px_3p5()
+                                                .py_2()
+                                                .rounded_xl()
+                                                .cursor_pointer()
+                                                .bg(rgb(0x181818))
+                                                .border_1()
+                                                .border_color(rgb(0x2c2c2c))
+                                                .hover(|s| s.bg(rgb(0x242424)))
+                                                .font_family(mono_font)
+                                                .text_xs()
+                                                .text_color(rgb(0xd4d4d4))
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.open_url(&url);
+                                                }))
+                                                .child("Abrir descarga en GitHub ↗"),
+                                        )
+                                    }),
                             )
                             .children(banner),
                     )
-                    .when(matches!(self.update_status, UpdateStatus::Error(_)), |col| {
-                        col.children(self.render_logs_drawer(cx))
-                    }),
+                    .when(
+                        matches!(self.update_status, UpdateStatus::Error { .. }),
+                        |col| col.children(self.render_logs_drawer(cx)),
+                    ),
             )
     }
 
@@ -2161,7 +2247,7 @@ impl DownloadAnyApp {
                                             .font_family(mono_font)
                                             .text_xs()
                                             .text_color(rgb(0x7c7c7c))
-                                            .child("v0.2"),
+                                            .child("v0.3"),
                                     ),
                             )
                             .child(

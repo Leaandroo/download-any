@@ -4,3 +4,8 @@
 /vendor/tmp
 *.log
 AGENTS.md
+/Android/.gradle
+/Android/build
+/Android/app/build
+/Android/local.properties
+/Android/.idea

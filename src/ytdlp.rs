@@ -605,106 +605,199 @@ pub enum UpdateEvent {
     Finished {
         success: bool,
         message: String,
+        app_restart_required: bool,
+        manual_release_url: Option<String>,
     },
 }
 
-/// Runs `yt-dlp -U` in a background thread and streams progress logs and final status to `tx`.
-pub fn start_update(runtime: BundledRuntime, tx: Sender<UpdateEvent>) {
-    std::thread::spawn(move || {
-        runtime.cleanup_stale_old_binary();
-        let _ = tx.send(UpdateEvent::Started);
+enum YtdlpUpdateOutcome {
+    UpToDate,
+    Updated(Option<String>),
+    Failed(String),
+}
 
-        let mut cmd = hidden_command(&runtime.ytdlp_path);
-        cmd.arg("-U")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+fn run_ytdlp_self_update(runtime: &BundledRuntime, tx: &Sender<UpdateEvent>) -> YtdlpUpdateOutcome {
+    runtime.cleanup_stale_old_binary();
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(err) => {
-                let _ = tx.send(UpdateEvent::Log(format!("Error al ejecutar yt-dlp -U: {err}")));
-                let _ = tx.send(UpdateEvent::Finished {
-                    success: false,
-                    message: format!("No se pudo ejecutar yt-dlp para actualizar: {err}"),
-                });
-                return;
-            }
-        };
+    let mut cmd = hidden_command(&runtime.ytdlp_path);
+    cmd.arg("-U")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = tx.send(UpdateEvent::Log(format!("Error al ejecutar yt-dlp -U: {err}")));
+            return YtdlpUpdateOutcome::Failed(format!(
+                "No se pudo ejecutar yt-dlp para actualizar: {err}"
+            ));
+        }
+    };
 
-        let tx_err = tx.clone();
-        let err_thread = std::thread::spawn(move || -> Vec<String> {
-            let mut lines = Vec::new();
-            if let Some(stderr) = stderr {
-                for_each_line_lossy(stderr, |line| {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        let s = trimmed.to_string();
-                        let _ = tx_err.send(UpdateEvent::Log(s.clone()));
-                        lines.push(s);
-                    }
-                });
-            }
-            lines
-        });
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
 
-        let mut collected = Vec::new();
-        if let Some(stdout) = stdout {
-            for_each_line_lossy(stdout, |line| {
+    let tx_err = tx.clone();
+    let err_thread = std::thread::spawn(move || -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(stderr) = stderr {
+            for_each_line_lossy(stderr, |line| {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
                     let s = trimmed.to_string();
-                    let _ = tx.send(UpdateEvent::Log(s.clone()));
-                    collected.push(s);
+                    let _ = tx_err.send(UpdateEvent::Log(s.clone()));
+                    lines.push(s);
                 }
             });
         }
+        lines
+    });
 
-        if let Ok(err_lines) = err_thread.join() {
-            collected.extend(err_lines);
-        }
+    let mut collected = Vec::new();
+    if let Some(stdout) = stdout {
+        for_each_line_lossy(stdout, |line| {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                let s = trimmed.to_string();
+                let _ = tx.send(UpdateEvent::Log(s.clone()));
+                collected.push(s);
+            }
+        });
+    }
 
-        let exit_status = child.wait().ok();
-        let combined_lower = collected.join("\n").to_ascii_lowercase();
+    if let Ok(err_lines) = err_thread.join() {
+        collected.extend(err_lines);
+    }
 
-        if let Some(status) = exit_status
-            && status.success()
-        {
-            runtime.cleanup_stale_old_binary();
-            runtime.mark_ytdlp_self_updated();
-            let ver = query_bundled_version(&runtime);
-            let message = if combined_lower.contains("is up to date") {
-                "Ya tenés la última versión disponible.".to_string()
-            } else if ver != "desconocida" {
-                format!("Actualización completada ({ver}).")
-            } else {
-                "Actualización completada.".to_string()
-            };
-            let _ = tx.send(UpdateEvent::Finished {
-                success: true,
-                message,
-            });
+    let exit_status = child.wait().ok();
+    let combined_lower = collected.join("\n").to_ascii_lowercase();
+
+    if let Some(status) = exit_status
+        && status.success()
+    {
+        runtime.cleanup_stale_old_binary();
+        runtime.mark_ytdlp_self_updated();
+        let ver = query_bundled_version(runtime);
+        if combined_lower.contains("is up to date") {
+            YtdlpUpdateOutcome::UpToDate
+        } else if ver != "desconocida" {
+            YtdlpUpdateOutcome::Updated(Some(ver))
         } else {
-            let message = if combined_lower.contains("permission denied")
-                || combined_lower.contains("access is denied")
-                || combined_lower.contains("acceso denegado")
-                || combined_lower.contains("errno 13")
-                || combined_lower.contains("winerror 5")
-            {
-                "No se pudo actualizar por falta de permisos en la carpeta del ejecutable. \
-                 Verificá los permisos de escritura o ejecutá la app desde una carpeta de usuario."
-                    .to_string()
-            } else {
-                "No se pudo actualizar. Abrí el registro para ver el detalle.".to_string()
-            };
-            let _ = tx.send(UpdateEvent::Finished {
-                success: false,
-                message,
-            });
+            YtdlpUpdateOutcome::Updated(None)
         }
+    } else if combined_lower.contains("permission denied")
+        || combined_lower.contains("access is denied")
+        || combined_lower.contains("acceso denegado")
+        || combined_lower.contains("errno 13")
+        || combined_lower.contains("winerror 5")
+    {
+        YtdlpUpdateOutcome::Failed(
+            "No se pudo actualizar por falta de permisos en la carpeta del ejecutable. \
+             Verificá los permisos de escritura o ejecutá la app desde una carpeta de usuario."
+                .to_string(),
+        )
+    } else {
+        YtdlpUpdateOutcome::Failed(
+            "No se pudo actualizar el motor. Abrí el registro para ver el detalle.".to_string(),
+        )
+    }
+}
+
+/// Runs `yt-dlp -U` and checks GitHub Releases for app updates in a background thread,
+/// streaming progress logs and the combined final status to `tx`.
+pub fn start_update(runtime: BundledRuntime, tx: Sender<UpdateEvent>) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UpdateEvent::Started);
+
+        let ytdlp_outcome = run_ytdlp_self_update(&runtime, &tx);
+
+        let app_outcome = crate::updater::check_and_apply_app_update(&mut |line| {
+            let _ = tx.send(UpdateEvent::Log(line));
+        });
+
+        let (success, message, app_restart_required, manual_release_url) = match app_outcome {
+            Ok(crate::updater::AppUpdateOutcome::Updated { version }) => {
+                let msg = match ytdlp_outcome {
+                    YtdlpUpdateOutcome::Updated(Some(ver)) => format!(
+                        "App actualizada a {version} y motor actualizado ({ver}). Reiniciá para aplicar los cambios."
+                    ),
+                    YtdlpUpdateOutcome::Updated(None) => format!(
+                        "App actualizada a {version} y motor actualizado. Reiniciá para aplicar los cambios."
+                    ),
+                    YtdlpUpdateOutcome::UpToDate => format!(
+                        "App actualizada a {version}. Reiniciá para aplicar los cambios."
+                    ),
+                    YtdlpUpdateOutcome::Failed(_) => format!(
+                        "App actualizada a {version}, pero el motor no se pudo actualizar. Reiniciá para aplicar los cambios."
+                    ),
+                };
+                (true, msg, true, None)
+            }
+            Ok(crate::updater::AppUpdateOutcome::ManualDownloadNeeded { url, reason, .. }) => {
+                let (ok, msg) = match ytdlp_outcome {
+                    YtdlpUpdateOutcome::Updated(Some(ver)) => {
+                        (true, format!("Motor actualizado ({ver}). {reason}"))
+                    }
+                    YtdlpUpdateOutcome::Updated(None) => {
+                        (true, format!("Motor actualizado. {reason}"))
+                    }
+                    YtdlpUpdateOutcome::UpToDate => (true, reason),
+                    YtdlpUpdateOutcome::Failed(_) => {
+                        (false, format!("No se pudo actualizar el motor. {reason}"))
+                    }
+                };
+                (ok, msg, false, Some(url))
+            }
+            Ok(crate::updater::AppUpdateOutcome::UpToDate { .. }) => match ytdlp_outcome {
+                YtdlpUpdateOutcome::UpToDate => (
+                    true,
+                    "Ya tenés la última versión de la app y del motor.".to_string(),
+                    false,
+                    None,
+                ),
+                YtdlpUpdateOutcome::Updated(Some(ver)) => (
+                    true,
+                    format!("Motor actualizado ({ver}) y app al día."),
+                    false,
+                    None,
+                ),
+                YtdlpUpdateOutcome::Updated(None) => (
+                    true,
+                    "Motor actualizado y app al día.".to_string(),
+                    false,
+                    None,
+                ),
+                YtdlpUpdateOutcome::Failed(err_msg) => (false, err_msg, false, None),
+            },
+            Err(app_err) => {
+                let _ = tx.send(UpdateEvent::Log(format!(
+                    "Error al buscar actualización de la app: {app_err:#}"
+                )));
+                let msg = match ytdlp_outcome {
+                    YtdlpUpdateOutcome::Updated(Some(ver)) => format!(
+                        "Motor actualizado ({ver}), pero no se pudo comprobar la versión de la app. Abrí el registro para ver el detalle."
+                    ),
+                    YtdlpUpdateOutcome::Updated(None) => {
+                        "Motor actualizado, pero no se pudo comprobar la versión de la app. Abrí el registro para ver el detalle."
+                            .to_string()
+                    }
+                    YtdlpUpdateOutcome::UpToDate => {
+                        "El motor está al día, pero no se pudo comprobar la versión de la app. Abrí el registro para ver el detalle."
+                            .to_string()
+                    }
+                    YtdlpUpdateOutcome::Failed(err_msg) => err_msg,
+                };
+                (false, msg, false, None)
+            }
+        };
+
+        let _ = tx.send(UpdateEvent::Finished {
+            success,
+            message,
+            app_restart_required,
+            manual_release_url,
+        });
     });
 }
 

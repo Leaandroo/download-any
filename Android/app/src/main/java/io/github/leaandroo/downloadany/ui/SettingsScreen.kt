@@ -1,0 +1,615 @@
+package io.github.leaandroo.downloadany.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.github.leaandroo.downloadany.core.AudioFormat
+import io.github.leaandroo.downloadany.core.DownloadConfig
+import io.github.leaandroo.downloadany.core.DownloadMode
+import io.github.leaandroo.downloadany.core.VideoContainer
+import io.github.leaandroo.downloadany.core.VideoQuality
+import io.github.leaandroo.downloadany.core.YtDlpConfigBuilder
+import io.github.leaandroo.downloadany.ui.theme.AccentAmber
+import io.github.leaandroo.downloadany.ui.theme.BorderDark
+import io.github.leaandroo.downloadany.ui.theme.CardDark
+import io.github.leaandroo.downloadany.ui.theme.InputDark
+import io.github.leaandroo.downloadany.ui.theme.OnPillWhite
+import io.github.leaandroo.downloadany.ui.theme.PillWhite
+import io.github.leaandroo.downloadany.ui.theme.PureBlack
+import io.github.leaandroo.downloadany.ui.theme.SurfaceDark
+import io.github.leaandroo.downloadany.ui.theme.TextMuted
+import io.github.leaandroo.downloadany.ui.theme.TextPrimary
+import io.github.leaandroo.downloadany.ui.theme.TextSecondary
+
+private enum class SettingsTab(val label: String) {
+    Format("Formato y contenido"),
+    Destination("Carpeta y nombre"),
+    Network("Opciones y red"),
+}
+
+private val TemplateLegend = listOf(
+    "%(title)s" to "Título del video o publicación",
+    "%(id)s" to "Identificador único del enlace",
+    "%(ext)s" to "Extensión del archivo (ej. mp4, mp3)",
+    "%(uploader)s" to "Nombre del canal o autor (opcional)",
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SettingsScreen(
+    config: DownloadConfig,
+    onUpdateConfig: ((DownloadConfig) -> DownloadConfig) -> Unit,
+    onChooseFolder: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var activeTab by remember { mutableStateOf(SettingsTab.Format) }
+    val isAudioOnly = config.mode == DownloadMode.AudioOnly
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(PureBlack)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Text(
+            text = "Ajustes",
+            color = TextPrimary,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+        )
+
+        // Pill tab bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .clip(RoundedCornerShape(14.dp))
+                .background(SurfaceDark)
+                .border(1.dp, BorderDark, RoundedCornerShape(14.dp))
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            SettingsTab.entries.forEach { tab ->
+                val selected = activeTab == tab
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (selected) PillWhite else Color.Transparent)
+                        .clickable { activeTab = tab }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = tab.label,
+                        color = if (selected) OnPillWhite else TextMuted,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+
+        when (activeTab) {
+            SettingsTab.Format -> {
+                // Quality / Container or Audio Format card
+                SettingsCard {
+                    if (!isAudioOnly) {
+                        SectionLabel("CALIDAD MÁXIMA")
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            VideoQuality.entries.forEach { quality ->
+                                PillOptionButton(
+                                    label = quality.label,
+                                    selected = config.quality == quality,
+                                    onClick = { onUpdateConfig { it.copy(quality = quality) } },
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+                        SectionLabel("TIPO DE ARCHIVO")
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            VideoContainer.entries.forEach { container ->
+                                PillOptionButton(
+                                    label = container.label,
+                                    selected = config.videoContainer == container,
+                                    onClick = { onUpdateConfig { it.copy(videoContainer = container) } },
+                                )
+                            }
+                        }
+
+                        if (config.videoContainer != VideoContainer.Mp4 &&
+                            config.videoContainer != VideoContainer.Auto
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0xFF1F1A10))
+                                    .border(1.dp, Color(0xFF4A3B1C), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                            ) {
+                                Text(
+                                    text = "MP4 es el mejor formato para dispositivos móviles",
+                                    color = AccentAmber,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                        }
+                    } else {
+                        SectionLabel("FORMATO DE AUDIO")
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            AudioFormat.entries.forEach { audioFormat ->
+                                PillOptionButton(
+                                    label = audioFormat.label,
+                                    selected = config.audioFormat == audioFormat,
+                                    onClick = { onUpdateConfig { it.copy(audioFormat = audioFormat) } },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Metadata & Subtitles card
+                SettingsCard {
+                    SectionLabel("METADATOS Y SUBTÍTULOS")
+
+                    if (YtDlpConfigBuilder.supportsThumbnailEmbedding(config)) {
+                        SettingsToggleRow(
+                            label = "Incluir portada",
+                            checked = config.embedThumbnail,
+                            onToggle = {
+                                onUpdateConfig { it.copy(embedThumbnail = !it.embedThumbnail) }
+                            },
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(InputDark)
+                                .border(1.dp, Color(0xFF222222), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                text = "Portada no compatible con este formato",
+                                color = Color(0xFF6E6E6E),
+                                fontSize = 13.sp,
+                            )
+                        }
+                    }
+
+                    SettingsToggleRow(
+                        label = "Incluir información del video",
+                        checked = config.embedMetadata,
+                        onToggle = {
+                            onUpdateConfig { it.copy(embedMetadata = !it.embedMetadata) }
+                        },
+                    )
+
+                    SettingsToggleRow(
+                        label = "Descargar subtítulos",
+                        checked = config.downloadSubtitles,
+                        onToggle = {
+                            onUpdateConfig { it.copy(downloadSubtitles = !it.downloadSubtitles) }
+                        },
+                    )
+
+                    if (config.downloadSubtitles) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Idiomas de subtítulos",
+                                color = TextMuted,
+                                fontSize = 12.sp,
+                            )
+                            StyledTextInput(
+                                value = config.subtitleLangs,
+                                onValueChange = { value ->
+                                    onUpdateConfig { it.copy(subtitleLangs = value) }
+                                },
+                                placeholder = "es,en",
+                            )
+                        }
+                    }
+
+                    SettingsToggleRow(
+                        label = "Incrustar subtítulos en el video",
+                        checked = config.embedSubtitles,
+                        onToggle = {
+                            onUpdateConfig { it.copy(embedSubtitles = !it.embedSubtitles) }
+                        },
+                    )
+
+                    SettingsToggleRow(
+                        label = "Saltar anuncios integrados",
+                        checked = config.sponsorblockRemove,
+                        onToggle = {
+                            onUpdateConfig { it.copy(sponsorblockRemove = !it.sponsorblockRemove) }
+                        },
+                    )
+                }
+            }
+
+            SettingsTab.Destination -> {
+                val effectiveTemplate = config.outputTemplate.trim()
+                    .ifEmpty { "%(title)s [%(id)s].%(ext)s" }
+                val sampleExt = when (config.mode) {
+                    DownloadMode.AudioOnly -> config.audioFormat.ytdlpValue
+                    DownloadMode.VideoAndAudio,
+                    DownloadMode.VideoOnly,
+                    -> config.videoContainer.ext ?: "mp4"
+                }
+                val previewName = remember(effectiveTemplate, sampleExt) {
+                    effectiveTemplate
+                        .replace("%(title)s", "Mi video")
+                        .replace("%(id)s", "abc123")
+                        .replace("%(ext)s", sampleExt)
+                        .replace("%(uploader)s", "Canal")
+                        .replace("%(upload_date)s", "20261212")
+                }
+
+                SettingsCard {
+                    SectionLabel("CARPETA DE DESTINO")
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(InputDark)
+                                .border(1.dp, BorderDark, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                        ) {
+                            Text(
+                                text = if (config.outputTreeUri.isBlank()) {
+                                    "${config.outputFolderLabel}/DownloadAny"
+                                } else {
+                                    config.outputFolderLabel
+                                },
+                                color = TextSecondary,
+                                fontSize = 13.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        Surface(
+                            onClick = onChooseFolder,
+                            shape = RoundedCornerShape(10.dp),
+                            color = PillWhite,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Folder,
+                                    contentDescription = null,
+                                    tint = OnPillWhite,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = "Elegir carpeta",
+                                    color = OnPillWhite,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    SectionLabel("NOMBRE DEL ARCHIVO")
+
+                    StyledTextInput(
+                        value = config.outputTemplate,
+                        onValueChange = { value ->
+                            onUpdateConfig { it.copy(outputTemplate = value) }
+                        },
+                        placeholder = "%(title)s [%(id)s].%(ext)s",
+                    )
+
+                    // Live preview + variable legend
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(InputDark)
+                            .border(1.dp, Color(0xFF202020), RoundedCornerShape(12.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "Ejemplo:",
+                                color = TextMuted,
+                                fontSize = 12.sp,
+                            )
+                            Text(
+                                text = previewName,
+                                color = TextPrimary,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        HorizontalDivider(color = Color(0xFF1B1B1B), thickness = 1.dp)
+
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            TemplateLegend.forEach { (token, description) ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.Top,
+                                ) {
+                                    Text(
+                                        text = token,
+                                        color = TextSecondary,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier.width(106.dp),
+                                    )
+                                    Text(
+                                        text = description,
+                                        color = TextMuted,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            SettingsTab.Network -> {
+                SettingsCard {
+                    SectionLabel("RED Y OPCIONES PERSONALIZADAS")
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Límite de velocidad",
+                            color = TextMuted,
+                            fontSize = 12.sp,
+                        )
+                        StyledTextInput(
+                            value = config.rateLimit,
+                            onValueChange = { value ->
+                                onUpdateConfig { it.copy(rateLimit = value) }
+                            },
+                            placeholder = "Ej: 5M (sin límite si está vacío)",
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Opciones personalizadas",
+                            color = TextMuted,
+                            fontSize = 12.sp,
+                        )
+                        StyledTextInput(
+                            value = config.extraArgs,
+                            onValueChange = { value ->
+                                onUpdateConfig { it.copy(extraArgs = value) }
+                            },
+                            placeholder = "Opciones adicionales (opcional)",
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun SettingsCard(
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = CardDark,
+        border = BorderStroke(1.dp, BorderDark),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun SectionLabel(text: String) {
+    Text(
+        text = text,
+        color = TextMuted,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = 1.sp,
+    )
+}
+
+@Composable
+private fun PillOptionButton(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) PillWhite else SurfaceDark,
+        border = BorderStroke(1.dp, if (selected) PillWhite else BorderDark),
+    ) {
+        Text(
+            text = label,
+            color = if (selected) OnPillWhite else TextSecondary,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        )
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    label: String,
+    checked: Boolean,
+    onToggle: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (checked) Color(0xFF1E1E1E) else InputDark)
+            .border(
+                width = 1.dp,
+                color = if (checked) Color(0xFF4A4A4A) else BorderDark,
+                shape = RoundedCornerShape(10.dp),
+            )
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(18.dp)
+                .clip(RoundedCornerShape(5.dp))
+                .background(if (checked) PillWhite else SurfaceDark)
+                .border(
+                    width = 1.dp,
+                    color = if (checked) PillWhite else Color(0xFF3A3A3A),
+                    shape = RoundedCornerShape(5.dp),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (checked) {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = null,
+                    tint = OnPillWhite,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+        }
+        Text(
+            text = label,
+            color = TextPrimary,
+            fontSize = 13.sp,
+        )
+    }
+}
+
+@Composable
+private fun StyledTextInput(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(InputDark)
+            .border(1.dp, BorderDark, RoundedCornerShape(10.dp))
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        if (value.isEmpty()) {
+            Text(
+                text = placeholder,
+                color = Color(0xFF666666),
+                fontSize = 13.sp,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            textStyle = TextStyle(
+                color = TextPrimary,
+                fontSize = 13.sp,
+                fontFamily = FontFamily.Monospace,
+            ),
+            cursorBrush = SolidColor(PillWhite),
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}

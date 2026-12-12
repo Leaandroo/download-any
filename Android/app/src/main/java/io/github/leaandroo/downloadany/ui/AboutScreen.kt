@@ -1,0 +1,251 @@
+package io.github.leaandroo.downloadany.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.github.leaandroo.downloadany.R
+import io.github.leaandroo.downloadany.ui.theme.BorderDark
+import io.github.leaandroo.downloadany.ui.theme.CardDark
+import io.github.leaandroo.downloadany.ui.theme.InputDark
+import io.github.leaandroo.downloadany.ui.theme.OnPillWhite
+import io.github.leaandroo.downloadany.ui.theme.PillWhite
+import io.github.leaandroo.downloadany.ui.theme.PureBlack
+import io.github.leaandroo.downloadany.ui.theme.SurfaceDark
+import io.github.leaandroo.downloadany.ui.theme.TextMuted
+import io.github.leaandroo.downloadany.ui.theme.TextPrimary
+import io.github.leaandroo.downloadany.ui.theme.TextSecondary
+
+private data class CreditItem(
+    val name: String,
+    val description: String,
+    val url: String,
+)
+
+private val Credits = listOf(
+    CreditItem(
+        name = "yt-dlp",
+        description = "Motor de extracción y descarga multimedia.",
+        url = "https://github.com/yt-dlp/yt-dlp",
+    ),
+    CreditItem(
+        name = "youtubedl-android",
+        description = "Integración nativa de yt-dlp y Python para Android.",
+        url = "https://github.com/yausername/youtubedl-android",
+    ),
+    CreditItem(
+        name = "FFmpeg",
+        description = "Procesamiento, fusión y conversión de video y audio.",
+        url = "https://ffmpeg.org",
+    ),
+    CreditItem(
+        name = "Jetpack Compose",
+        description = "Interfaz nativa y declarativa para Android.",
+        url = "https://developer.android.com/compose",
+    ),
+    CreditItem(
+        name = "cobalt",
+        description = "Inspiración para el diseño limpio y minimalista.",
+        url = "https://cobalt.tools",
+    ),
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun AboutScreen(
+    modifier: Modifier = Modifier,
+) {
+    val uriHandler = LocalUriHandler.current
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(PureBlack)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Text(
+            text = "Acerca de",
+            color = TextPrimary,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+        )
+
+        // App info card
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = CardDark,
+            border = BorderStroke(1.dp, BorderDark),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.app_logo),
+                            contentDescription = "Download Any",
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(10.dp)),
+                        )
+                        Text(
+                            text = "Download Any",
+                            color = TextPrimary,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Text(
+                        text = "v0.3",
+                        color = TextMuted,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+
+                Text(
+                    text = "Aplicación local para guardar videos y audios desde YouTube, Twitter e Instagram.",
+                    color = TextSecondary,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        onClick = { uriHandler.openUri("https://github.com/Leaandroo") },
+                        shape = RoundedCornerShape(10.dp),
+                        color = PillWhite,
+                    ) {
+                        Text(
+                            text = "GitHub · @Leaandroo ↗",
+                            color = OnPillWhite,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+
+                    Surface(
+                        onClick = { uriHandler.openUri("https://github.com/Leaandroo/download-any") },
+                        shape = RoundedCornerShape(10.dp),
+                        color = SurfaceDark,
+                        border = BorderStroke(1.dp, BorderDark),
+                    ) {
+                        Text(
+                            text = "Repositorio ↗",
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Credits card
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = CardDark,
+            border = BorderStroke(1.dp, BorderDark),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "AGRADECIMIENTOS",
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 1.sp,
+                )
+
+                Credits.forEach { credit ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(InputDark)
+                            .border(1.dp, BorderDark, RoundedCornerShape(12.dp))
+                            .clickable { uriHandler.openUri(credit.url) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = credit.name,
+                                color = TextPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = credit.description,
+                                color = TextMuted,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                            )
+                        }
+                        Text(
+                            text = "↗",
+                            color = TextMuted,
+                            fontSize = 14.sp,
+                            modifier = Modifier.padding(start = 8.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+    }
+}

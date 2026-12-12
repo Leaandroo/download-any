@@ -1,0 +1,3 @@
+-keep class com.yausername.** { *; }
+-dontwarn com.yausername.**
+-keep class io.github.leaandroo.downloadany.** { *; }
