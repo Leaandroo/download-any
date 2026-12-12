@@ -15,12 +15,38 @@ fn hidden_command(program: &Path) -> Command {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = Command::new(program);
     cmd.creation_flags(CREATE_NO_WINDOW);
+    force_utf8_output(&mut cmd);
     cmd
 }
 
 #[cfg(not(windows))]
 fn hidden_command(program: &Path) -> Command {
-    Command::new(program)
+    let mut cmd = Command::new(program);
+    force_utf8_output(&mut cmd);
+    cmd
+}
+
+/// yt-dlp is a Python program: when its stdout is a pipe on Windows it writes in the
+/// ANSI code page (cp1252), not UTF-8. Force UTF-8 so titles with accents/emoji survive.
+fn force_utf8_output(cmd: &mut Command) {
+    cmd.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
+}
+
+/// Reads a child pipe line by line until EOF, never stopping on invalid UTF-8.
+/// Stopping early would close the pipe and make yt-dlp fail with
+/// `[Errno 22] Invalid argument` (Windows) / broken pipe on its next write.
+fn for_each_line_lossy<R: std::io::Read>(source: R, mut f: impl FnMut(String)) {
+    let mut reader = BufReader::new(source);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => f(String::from_utf8_lossy(&buf).into_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
 }
 
 /// Passive platform badge inferred purely from the URL host.
@@ -468,19 +494,17 @@ pub fn start_download(
         let tx_err = tx.clone();
         let err_thread = std::thread::spawn(move || {
             if let Some(stderr) = stderr {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
+                for_each_line_lossy(stderr, |line| {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
                         let _ = tx_err.send(DownloadEvent::Log(trimmed.to_string()));
                     }
-                }
+                });
             }
         });
 
         if let Some(stdout) = stdout {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
+            for_each_line_lossy(stdout, |line| {
                 if let Some((percent, speed, eta, total)) = parse_progress_line(&line) {
                     let _ = tx.send(DownloadEvent::Progress {
                         percent,
@@ -494,7 +518,7 @@ pub fn start_download(
                         let _ = tx.send(DownloadEvent::Log(trimmed.to_string()));
                     }
                 }
-            }
+            });
         }
 
         let _ = err_thread.join();
@@ -598,30 +622,28 @@ pub fn start_update(runtime: BundledRuntime, tx: Sender<UpdateEvent>) {
         let err_thread = std::thread::spawn(move || -> Vec<String> {
             let mut lines = Vec::new();
             if let Some(stderr) = stderr {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
+                for_each_line_lossy(stderr, |line| {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
                         let s = trimmed.to_string();
                         let _ = tx_err.send(UpdateEvent::Log(s.clone()));
                         lines.push(s);
                     }
-                }
+                });
             }
             lines
         });
 
         let mut collected = Vec::new();
         if let Some(stdout) = stdout {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
+            for_each_line_lossy(stdout, |line| {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
                     let s = trimmed.to_string();
                     let _ = tx.send(UpdateEvent::Log(s.clone()));
                     collected.push(s);
                 }
-            }
+            });
         }
 
         if let Ok(err_lines) = err_thread.join() {
