@@ -311,4 +311,22 @@ class YtDlpConfigBuilderTest {
         }
         assertEquals(expected, content)
     }
+
+    @Test
+    fun detectsTwitterGifUrlsAndNormalizesTrailingVideoSegment() {
+        assertTrue(YtDlpConfigBuilder.isTwitterGifUrl("https://video.twimg.com/tweet_video/AbC123.mp4"))
+        assertFalse(
+            YtDlpConfigBuilder.isTwitterGifUrl("https://video.twimg.com/ext_tw_video/123/pu/vid/a.mp4"),
+        )
+        assertEquals(
+            DetectedPlatform.Twitter,
+            DetectedPlatform.detect("https://video.twimg.com/tweet_video/AbC123.mp4"),
+        )
+        assertEquals(
+            "https://x.com/miensha00/status/2119869530327732250",
+            YtDlpConfigBuilder.normalizeUrl(
+                "https://x.com/miensha00/status/2119869530327732250/video/1",
+            ).getOrThrow(),
+        )
+    }
 }

@@ -192,7 +192,8 @@ fun SettingsScreen(
                         }
 
                         if (config.videoContainer != VideoContainer.Mp4 &&
-                            config.videoContainer != VideoContainer.Auto
+                            config.videoContainer != VideoContainer.Auto &&
+                            config.videoContainer != VideoContainer.Gif
                         ) {
                             Box(
                                 modifier = Modifier

@@ -34,7 +34,6 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.KeyboardDoubleArrowRight
-import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material3.Icon
@@ -245,16 +244,26 @@ fun DownloadScreen(
                         color = if (hasUrl || isRunning) Color(0xFFE5E5E5) else Color(0xFF8A8A8A),
                         shape = RoundedCornerShape(14.dp),
                     )
-                    .padding(start = 14.dp, end = 8.dp),
+                    .padding(start = 8.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Link,
-                    contentDescription = null,
-                    tint = TextMuted,
-                    modifier = Modifier.size(18.dp),
-                )
+                Surface(
+                    onClick = { if (hasUrl) onUrlChange("") },
+                    enabled = hasUrl,
+                    modifier = Modifier.size(32.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color.Transparent,
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Borrar enlace",
+                            tint = if (hasUrl) TextSecondary else Color(0xFF4A4A4A),
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
 
                 Box(
                     modifier = Modifier.weight(1f),

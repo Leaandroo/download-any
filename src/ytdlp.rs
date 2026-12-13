@@ -102,6 +102,8 @@ impl DetectedPlatform {
             || host.ends_with(".twitter.com")
             || host == "fxtwitter.com"
             || host == "vxtwitter.com"
+            || host == "twimg.com"
+            || host.ends_with(".twimg.com")
         {
             Self::Twitter
         } else if host == "instagram.com"
@@ -143,11 +145,26 @@ pub fn normalize_url(raw_url: &str) -> Result<String> {
     let mut parsed = Url::parse(&with_scheme)
         .with_context(|| format!("La URL no es válida: {trimmed}"))?;
 
-    // Normalize common Twitter embed proxies so yt-dlp resolves them reliably
+    // Normalize common Twitter embed proxies and trailing `/video/1` (which Twitter's
+    // "Copy GIF address" appends, causing yt-dlp to fail with `Media #1 is not a video` on GIFs).
     if let Some(host) = parsed.host_str() {
         let lower = host.to_ascii_lowercase();
+        let is_twitter = lower == "x.com"
+            || lower.ends_with(".x.com")
+            || lower == "twitter.com"
+            || lower.ends_with(".twitter.com")
+            || lower == "fxtwitter.com"
+            || lower == "vxtwitter.com";
         if lower == "fxtwitter.com" || lower == "vxtwitter.com" {
             let _ = parsed.set_host(Some("x.com"));
+        }
+        if is_twitter {
+            let path = parsed.path().trim_end_matches('/').to_string();
+            if let Some(stripped) = path.strip_suffix("/video/1")
+                && stripped.contains("/status/")
+            {
+                parsed.set_path(stripped);
+            }
         }
     }
 
@@ -159,7 +176,10 @@ pub fn supports_thumbnail_embedding(config: &DownloadConfig) -> bool {
     match config.mode {
         DownloadMode::AudioOnly => config.audio_format != AudioFormat::Wav,
         DownloadMode::VideoAndAudio | DownloadMode::VideoOnly => {
-            config.video_container != VideoContainer::Webm
+            !matches!(
+                config.video_container,
+                VideoContainer::Webm | VideoContainer::Gif
+            )
         }
     }
 }
@@ -182,6 +202,14 @@ pub fn build_ytdlp_args(
         "--ffmpeg-location".to_string(),
         ffmpeg_dir.to_string_lossy().to_string(),
     ];
+
+    if DetectedPlatform::detect(url) == DetectedPlatform::Twitter
+        && config.mode != DownloadMode::AudioOnly
+        && config.video_container != VideoContainer::Gif
+    {
+        args.push("--print".to_string());
+        args.push("before_dl:MEDIA_URL|%(url)s|%(requested_formats.0.url)s".to_string());
+    }
 
     if let Some(qjs) = qjs_path {
         args.push("--no-js-runtimes".to_string());
@@ -208,24 +236,35 @@ pub fn build_ytdlp_args(
     // Format selection based on mode + quality + container
     match config.mode {
         DownloadMode::VideoAndAudio => {
-            let format_expr = match (config.quality.max_height(), config.video_container) {
-                (Some(h), VideoContainer::Mp4) => format!(
-                    "bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
-                ),
-                (Some(h), _) => {
-                    format!("bestvideo[height<={h}]+bestaudio/best[height<={h}]/best")
-                }
-                (None, VideoContainer::Mp4) => {
-                    "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string()
-                }
-                (None, _) => "bestvideo+bestaudio/best".to_string(),
-            };
-            args.push("-f".to_string());
-            args.push(format_expr);
+            if config.video_container == VideoContainer::Gif {
+                let format_expr = match config.quality.max_height() {
+                    Some(h) => format!("bestvideo[height<={h}]/best[height<={h}]/best"),
+                    None => "bestvideo/best".to_string(),
+                };
+                args.push("-f".to_string());
+                args.push(format_expr);
+                args.push("--recode-video".to_string());
+                args.push("gif".to_string());
+            } else {
+                let format_expr = match (config.quality.max_height(), config.video_container) {
+                    (Some(h), VideoContainer::Mp4) => format!(
+                        "bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+                    ),
+                    (Some(h), _) => {
+                        format!("bestvideo[height<={h}]+bestaudio/best[height<={h}]/best")
+                    }
+                    (None, VideoContainer::Mp4) => {
+                        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string()
+                    }
+                    (None, _) => "bestvideo+bestaudio/best".to_string(),
+                };
+                args.push("-f".to_string());
+                args.push(format_expr);
 
-            if let Some(ext) = config.video_container.ext() {
-                args.push("--merge-output-format".to_string());
-                args.push(ext.to_string());
+                if let Some(ext) = config.video_container.ext() {
+                    args.push("--merge-output-format".to_string());
+                    args.push(ext.to_string());
+                }
             }
         }
         DownloadMode::AudioOnly => {
@@ -244,7 +283,10 @@ pub fn build_ytdlp_args(
             };
             args.push("-f".to_string());
             args.push(format_expr);
-            if let Some(ext) = config.video_container.ext() {
+            if config.video_container == VideoContainer::Gif {
+                args.push("--recode-video".to_string());
+                args.push("gif".to_string());
+            } else if let Some(ext) = config.video_container.ext() {
                 args.push("--remux-video".to_string());
                 args.push(ext.to_string());
             }
@@ -272,7 +314,10 @@ pub fn build_ytdlp_args(
         }
     }
 
-    if config.embed_subtitles && config.mode != DownloadMode::AudioOnly {
+    if config.embed_subtitles
+        && config.mode != DownloadMode::AudioOnly
+        && config.video_container != VideoContainer::Gif
+    {
         args.push("--embed-subs".to_string());
     }
 
@@ -289,15 +334,25 @@ pub fn build_ytdlp_args(
         args.push("sponsor".to_string());
     }
 
-    let cookies_file = config.cookies_file.trim();
-    if !cookies_file.is_empty() {
-        args.push("--cookies".to_string());
-        args.push(cookies_file.to_string());
-    } else if let Some(browser_arg) =
-        crate::cookies::resolve_cookies_browser_arg(config.cookies_browser)
-    {
-        args.push("--cookies-from-browser".to_string());
-        args.push(browser_arg);
+    let extra_args = split_shell_args(&config.extra_args);
+    let has_custom_cookies = extra_args.iter().any(|a| {
+        a == "--cookies"
+            || a.starts_with("--cookies=")
+            || a == "--cookies-from-browser"
+            || a.starts_with("--cookies-from-browser=")
+    });
+
+    if !has_custom_cookies {
+        let cookies_file = config.cookies_file.trim();
+        if !cookies_file.is_empty() {
+            args.push("--cookies".to_string());
+            args.push(cookies_file.to_string());
+        } else if let Some(browser_arg) =
+            crate::cookies::resolve_cookies_browser_arg(config.cookies_browser)
+        {
+            args.push("--cookies-from-browser".to_string());
+            args.push(browser_arg);
+        }
     }
 
     let rate = config.rate_limit.trim();
@@ -306,7 +361,6 @@ pub fn build_ytdlp_args(
         args.push(rate.to_string());
     }
 
-    let extra_args = split_shell_args(&config.extra_args);
     let has_custom_trim = extra_args
         .iter()
         .any(|a| a == "--trim-filenames" || a.starts_with("--trim-filenames="));
@@ -386,6 +440,72 @@ pub fn parse_saved_file_line(line: &str) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(rest))
+}
+
+/// Returns true if a URL directly points to Twitter's dedicated animated GIF endpoint.
+pub fn is_twitter_gif_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("twimg.com/tweet_video/") || lower.contains("/tweet_video/")
+}
+
+/// Parses a `MEDIA_URL|...` line emitted by `--print before_dl:...`.
+/// Returns `Some(true)` if the resolved media URL is a Twitter animated GIF (`tweet_video`).
+pub fn parse_media_url_is_twitter_gif(line: &str) -> Option<bool> {
+    let rest = line.trim().strip_prefix("MEDIA_URL|")?;
+    Some(is_twitter_gif_url(rest))
+}
+
+fn convert_video_to_gif(ffmpeg_dir: &Path, input_path: &Path) -> Result<PathBuf> {
+    #[cfg(windows)]
+    let ffmpeg_bin = ffmpeg_dir.join("ffmpeg.exe");
+    #[cfg(not(windows))]
+    let ffmpeg_bin = ffmpeg_dir.join("ffmpeg");
+
+    let parent = input_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = input_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("animacion");
+
+    let mut gif_path = parent.join(format!("{stem}.gif"));
+    if gif_path.exists() && gif_path != input_path {
+        let mut counter = 1u32;
+        loop {
+            let candidate = parent.join(format!("{stem} ({counter}).gif"));
+            if !candidate.exists() {
+                gif_path = candidate;
+                break;
+            }
+            counter += 1;
+        }
+    }
+
+    let output = hidden_command(&ffmpeg_bin)
+        .args(["-y", "-i"])
+        .arg(input_path)
+        .args([
+            "-vf",
+            "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+            "-loop",
+            "0",
+        ])
+        .arg(&gif_path)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("No se pudo ejecutar ffmpeg en {}", ffmpeg_bin.display()))?;
+
+    if !output.status.success() || !gif_path.is_file() {
+        let _ = std::fs::remove_file(&gif_path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("ffmpeg falló al convertir a GIF: {}", stderr.trim());
+    }
+
+    if gif_path != input_path {
+        let _ = std::fs::remove_file(input_path);
+    }
+
+    Ok(gif_path)
 }
 
 #[derive(Clone)]
@@ -513,6 +633,123 @@ pub fn classify_download_error(logs: &[String]) -> String {
     "No se pudo completar la descarga. Abrí el registro para ver el detalle.".to_string()
 }
 
+/// Returns true if the URL points directly to a `.gif` file (e.g. Giphy, Tenor, Imgur, Discord CDN).
+pub fn is_direct_gif_url(url: &str) -> bool {
+    Url::parse(url)
+        .ok()
+        .map(|u| u.path().to_ascii_lowercase().ends_with(".gif"))
+        .unwrap_or(false)
+}
+
+/// Returns true if the URL is a Tenor or Giphy HTML page whose embedded `.gif` should be resolved.
+pub fn is_gif_page_host(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    lower == "tenor.com"
+        || lower.ends_with(".tenor.com")
+        || lower == "giphy.com"
+        || lower.ends_with(".giphy.com")
+}
+
+/// Extracts a direct `.gif` URL from HTML metadata (`og:image` / `contentUrl` / direct media link).
+pub fn extract_gif_url_from_html(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("https://") {
+        let start = search_from + rel;
+        let rest = &html[start..];
+        let end = rest
+            .find(|c: char| matches!(c, '"' | '\'' | '<' | '>' | ' ' | '\n' | '\r' | '\\'))
+            .unwrap_or(rest.len());
+        let candidate = &rest[..end];
+        if is_direct_gif_url(candidate) {
+            return Some(candidate.to_string());
+        }
+        search_from = start + 8;
+    }
+    None
+}
+
+/// Builds a safe `.gif` filename from a direct GIF URL, avoiding collisions in `target_dir`.
+fn build_unique_gif_path(target_dir: &Path, gif_url: &str) -> std::path::PathBuf {
+    let raw_name = Url::parse(gif_url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut s| s.rfind(|seg| !seg.is_empty()).map(str::to_string))
+        })
+        .unwrap_or_else(|| "animacion.gif".to_string());
+
+    let sanitized: String = raw_name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            other => other,
+        })
+        .collect();
+    let trimmed = sanitized.trim().trim_matches('.');
+    let base_name = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("giphy.gif") {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("gif_{ts}.gif")
+    } else if trimmed.to_ascii_lowercase().ends_with(".gif") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.gif")
+    };
+
+    let mut candidate = target_dir.join(&base_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+
+    let stem = base_name.strip_suffix(".gif").unwrap_or(&base_name);
+    let mut counter = 1u32;
+    loop {
+        candidate = target_dir.join(format!("{stem} ({counter}).gif"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+fn resolve_direct_gif_url(url: &str) -> Option<String> {
+    if is_direct_gif_url(url) {
+        return Some(url.to_string());
+    }
+    if !is_gif_page_host(url) {
+        return None;
+    }
+
+    let output = hidden_command(Path::new("curl"))
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "30",
+            "-A",
+            "Mozilla/5.0",
+            url,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let html = String::from_utf8_lossy(&output.stdout);
+    extract_gif_url_from_html(&html)
+}
+
 /// Spawns yt-dlp in a background thread and streams progress + log events to `tx`.
 pub fn start_download(
     runtime: BundledRuntime,
@@ -552,15 +789,102 @@ pub fn start_download(
             return;
         }
 
+        // Handle direct `.gif` URLs and Tenor/Giphy pages directly (yt-dlp rejects `image/gif`).
+        if let Some(direct_gif_url) = resolve_direct_gif_url(&url) {
+            let preview = format!("curl -fsSL {direct_gif_url}");
+            let _ = tx.send(DownloadEvent::Started {
+                command_preview: preview.clone(),
+            });
+
+            if cancelled.load(Ordering::SeqCst) {
+                let _ = tx.send(DownloadEvent::Finished {
+                    success: false,
+                    message: "Descarga cancelada.".to_string(),
+                });
+                return;
+            }
+
+            let dest_path = build_unique_gif_path(&target_dir, &direct_gif_url);
+            let _ = tx.send(DownloadEvent::Log(format!(
+                "Descargando GIF directo en {}...",
+                dest_path.display()
+            )));
+
+            let output = hidden_command(Path::new("curl"))
+                .args([
+                    "-fsSL",
+                    "--connect-timeout",
+                    "15",
+                    "--max-time",
+                    "120",
+                    "-A",
+                    "Mozilla/5.0",
+                    "-o",
+                ])
+                .arg(&dest_path)
+                .arg(&direct_gif_url)
+                .stdin(Stdio::null())
+                .output();
+
+            match output {
+                Ok(out) if out.status.success() && dest_path.is_file() => {
+                    let platform_label = DetectedPlatform::detect(&url).label();
+                    crate::history::record_download(&dest_path, &url, platform_label);
+                    let _ = tx.send(DownloadEvent::Progress {
+                        percent: 100.0,
+                        speed: String::new(),
+                        eta: String::new(),
+                        total: String::new(),
+                    });
+                    let _ = tx.send(DownloadEvent::FileSaved(dest_path));
+                    let _ = tx.send(DownloadEvent::Finished {
+                        success: true,
+                        message: "¡Descarga completada!".to_string(),
+                    });
+                }
+                Ok(out) => {
+                    let _ = std::fs::remove_file(&dest_path);
+                    let err_text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let logs = if err_text.is_empty() {
+                        vec!["Error al descargar el archivo GIF directo.".to_string()]
+                    } else {
+                        vec![err_text]
+                    };
+                    let log_body = format!(
+                        "Download Any - Registro de error\nURL: {url}\nComando: $ {preview}\n----------------------------------------\n{}\n",
+                        logs.join("\n")
+                    );
+                    let _ = std::fs::write(target_dir.join("error-log.txt"), log_body);
+                    let _ = tx.send(DownloadEvent::Finished {
+                        success: false,
+                        message: classify_download_error(&logs),
+                    });
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&dest_path);
+                    let _ = tx.send(DownloadEvent::Finished {
+                        success: false,
+                        message: format!("No se pudo descargar el GIF: {err}"),
+                    });
+                }
+            }
+            return;
+        }
+
+        let mut effective_config = config;
+        if is_twitter_gif_url(&url) && effective_config.mode != DownloadMode::AudioOnly {
+            effective_config.video_container = VideoContainer::Gif;
+        }
+
         let args = build_ytdlp_args(
             &url,
-            &config,
+            &effective_config,
             &runtime.ffmpeg_dir,
             runtime.qjs_path.as_deref(),
         );
         let preview = format!("yt-dlp {}", args.join(" "));
         let _ = tx.send(DownloadEvent::Started {
-            command_preview: preview,
+            command_preview: preview.clone(),
         });
 
         if cancelled.load(Ordering::SeqCst) {
@@ -635,11 +959,21 @@ pub fn start_download(
 
         let platform_label = DetectedPlatform::detect(&url).label();
         let mut collected_logs = Vec::new();
+        let mut detected_twitter_gif = false;
+        let mut deferred_gif_files: Vec<PathBuf> = Vec::new();
         if let Some(stdout) = stdout {
             for_each_line_lossy(stdout, |line| {
-                if let Some(saved_path) = parse_saved_file_line(line) {
-                    crate::history::record_download(&saved_path, &url, platform_label);
-                    let _ = tx.send(DownloadEvent::FileSaved(saved_path));
+                if let Some(is_gif) = parse_media_url_is_twitter_gif(line) {
+                    if is_gif {
+                        detected_twitter_gif = true;
+                    }
+                } else if let Some(saved_path) = parse_saved_file_line(line) {
+                    if detected_twitter_gif {
+                        deferred_gif_files.push(saved_path);
+                    } else {
+                        crate::history::record_download(&saved_path, &url, platform_label);
+                        let _ = tx.send(DownloadEvent::FileSaved(saved_path));
+                    }
                 } else if let Some((percent, speed, eta, total)) = parse_progress_line(line) {
                     let _ = tx.send(DownloadEvent::Progress {
                         percent,
@@ -678,6 +1012,32 @@ pub fn start_download(
 
         match exit_status {
             Some(status) if status.success() => {
+                for saved_path in deferred_gif_files {
+                    let already_gif = saved_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("gif"))
+                        .unwrap_or(false);
+                    let final_path = if already_gif {
+                        saved_path
+                    } else {
+                        let _ = tx.send(DownloadEvent::Log(
+                            "GIF de Twitter detectado: convirtiendo automáticamente a .gif..."
+                                .to_string(),
+                        ));
+                        match convert_video_to_gif(&runtime.ffmpeg_dir, &saved_path) {
+                            Ok(gif_path) => gif_path,
+                            Err(err) => {
+                                let _ = tx.send(DownloadEvent::Log(format!(
+                                    "Aviso: no se pudo convertir a GIF ({err}), se conserva el archivo original."
+                                )));
+                                saved_path
+                            }
+                        }
+                    };
+                    crate::history::record_download(&final_path, &url, platform_label);
+                    let _ = tx.send(DownloadEvent::FileSaved(final_path));
+                }
                 let _ = tx.send(DownloadEvent::Finished {
                     success: true,
                     message: "¡Descarga completada!".to_string(),
@@ -685,6 +1045,11 @@ pub fn start_download(
             }
             Some(status) => {
                 let msg = if status.code().is_some() {
+                    let log_body = format!(
+                        "Download Any - Registro de error\nURL: {url}\nComando: $ {preview}\n----------------------------------------\n{}\n",
+                        collected_logs.join("\n")
+                    );
+                    let _ = std::fs::write(target_dir.join("error-log.txt"), log_body);
                     classify_download_error(&collected_logs)
                 } else {
                     "Descarga cancelada.".to_string()
@@ -1147,5 +1512,60 @@ mod tests {
             unknown,
             "No se pudo completar la descarga. Abrí el registro para ver el detalle."
         );
+    }
+
+    #[test]
+    fn detects_direct_gif_and_extracts_from_html() {
+        assert!(is_direct_gif_url("https://media.giphy.com/media/abc/giphy.gif?cid=123"));
+        assert!(is_direct_gif_url("https://media1.tenor.com/m/xyz/cat.GIF"));
+        assert!(!is_direct_gif_url("https://x.com/user/status/123"));
+        assert!(is_gif_page_host("https://tenor.com/view/funny-cat-123"));
+        assert!(is_gif_page_host("https://giphy.com/gifs/abc-123"));
+
+        let html = r#"<meta property="og:image" content="https://media1.tenor.com/m/abc/cat.gif">"#;
+        assert_eq!(
+            extract_gif_url_from_html(html).as_deref(),
+            Some("https://media1.tenor.com/m/abc/cat.gif")
+        );
+
+        assert_eq!(
+            normalize_url("https://x.com/miensha00/status/2119869530327732250/video/1").unwrap(),
+            "https://x.com/miensha00/status/2119869530327732250"
+        );
+        assert_eq!(
+            normalize_url("https://x.com/miensha00/status/2119869530327732250/video/2").unwrap(),
+            "https://x.com/miensha00/status/2119869530327732250/video/2"
+        );
+    }
+
+    #[test]
+    fn detects_twitter_gif_urls_and_media_print_lines() {
+        assert!(is_twitter_gif_url("https://video.twimg.com/tweet_video/AbCdEf123.mp4"));
+        assert!(!is_twitter_gif_url("https://video.twimg.com/ext_tw_video/123/pu/vid/720x720/a.mp4"));
+        assert_eq!(
+            DetectedPlatform::detect("https://video.twimg.com/tweet_video/AbCdEf123.mp4"),
+            DetectedPlatform::Twitter
+        );
+        assert_eq!(
+            parse_media_url_is_twitter_gif(
+                "MEDIA_URL|https://video.twimg.com/tweet_video/AbCdEf123.mp4|NA"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            parse_media_url_is_twitter_gif(
+                "MEDIA_URL|https://video.twimg.com/ext_tw_video/123/a.mp4|NA"
+            ),
+            Some(false)
+        );
+        assert_eq!(parse_media_url_is_twitter_gif("[download] 100%"), None);
+
+        let ffmpeg_dir = PathBuf::from("/tmp/bundled-runtime/bin");
+        let cfg = DownloadConfig::default();
+        let tw_args = build_ytdlp_args("https://x.com/user/status/123", &cfg, &ffmpeg_dir, None);
+        assert!(tw_args.iter().any(|a| a.starts_with("before_dl:MEDIA_URL|")));
+
+        let yt_args = build_ytdlp_args("https://youtu.be/abc", &cfg, &ffmpeg_dir, None);
+        assert!(!yt_args.iter().any(|a| a.starts_with("before_dl:MEDIA_URL|")));
     }
 }

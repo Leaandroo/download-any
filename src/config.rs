@@ -70,10 +70,11 @@ pub enum VideoContainer {
     Mp4,
     Mkv,
     Webm,
+    Gif,
 }
 
 impl VideoContainer {
-    pub const ALL: &'static [Self] = &[Self::Auto, Self::Mp4, Self::Mkv, Self::Webm];
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Mp4, Self::Mkv, Self::Webm, Self::Gif];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -81,6 +82,7 @@ impl VideoContainer {
             Self::Mp4 => "MP4",
             Self::Mkv => "MKV",
             Self::Webm => "WebM",
+            Self::Gif => "GIF",
         }
     }
 
@@ -90,6 +92,7 @@ impl VideoContainer {
             Self::Mp4 => Some("mp4"),
             Self::Mkv => Some("mkv"),
             Self::Webm => Some("webm"),
+            Self::Gif => Some("gif"),
         }
     }
 }

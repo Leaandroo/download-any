@@ -20,6 +20,7 @@ enum class VideoContainer(val label: String, val ext: String?) {
     Mp4("MP4", "mp4"),
     Mkv("MKV", "mkv"),
     Webm("WebM", "webm"),
+    Gif("GIF", "gif"),
 }
 
 enum class AudioFormat(val label: String, val ytdlpValue: String) {

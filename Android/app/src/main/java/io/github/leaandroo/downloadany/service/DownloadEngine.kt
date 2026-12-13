@@ -10,11 +10,14 @@ import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import io.github.leaandroo.downloadany.BuildConfig
 import io.github.leaandroo.downloadany.core.CookiesManager
 import io.github.leaandroo.downloadany.core.DetectedPlatform
 import io.github.leaandroo.downloadany.core.DownloadConfig
 import io.github.leaandroo.downloadany.core.DownloadHistoryStore
+import io.github.leaandroo.downloadany.core.DownloadMode
+import io.github.leaandroo.downloadany.core.VideoContainer
 import io.github.leaandroo.downloadany.core.YtDlpConfigBuilder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -28,6 +31,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URL
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -51,7 +57,11 @@ sealed class DownloadStatus {
         val message: String,
         val savedFiles: List<SavedFileRef> = emptyList(),
     ) : DownloadStatus()
-    data class Error(val message: String) : DownloadStatus()
+    data class Error(
+        val message: String,
+        val isCancelled: Boolean = false,
+        val errorLogSaved: Boolean = false,
+    ) : DownloadStatus()
 }
 
 sealed class UpdateStatus {
@@ -190,59 +200,113 @@ object DownloadEngine {
                     throw IOException("No se pudo crear la carpeta temporal de descarga.")
                 }
 
-                val request = YtDlpConfigBuilder.buildYoutubeDLRequest(
-                    url = normalizedUrl,
-                    config = effectiveConfig,
-                    workDirPath = workDir.absolutePath,
-                    cookiesFilePath = CookiesManager.cookiesFilePath(appContext),
-                )
+                // Direct `.gif` URLs and Tenor/Giphy pages bypass yt-dlp (which rejects `image/gif`).
+                val directGifUrl = resolveDirectGifUrl(normalizedUrl)
+                if (directGifUrl != null) {
+                    downloadDirectGifIntoWorkDir(directGifUrl, workDir)
+                } else {
+                    val cookiesPath = CookiesManager.cookiesFilePath(appContext)
+                    val shouldAutoGif = effectiveConfig.mode != DownloadMode.AudioOnly &&
+                        effectiveConfig.videoContainer != VideoContainer.Gif &&
+                        (
+                            YtDlpConfigBuilder.isTwitterGifUrl(normalizedUrl) ||
+                                (
+                                    DetectedPlatform.detect(normalizedUrl) == DetectedPlatform.Twitter &&
+                                        isTwitterGifByMetadata(normalizedUrl, cookiesPath)
+                                    )
+                            )
+                    val downloadConfig = if (shouldAutoGif) {
+                        _state.update { current ->
+                            current.copy(
+                                logs = appendLog(
+                                    current.logs,
+                                    "GIF de Twitter detectado: se descargará automáticamente en formato .gif.",
+                                ),
+                            )
+                        }
+                        effectiveConfig.copy(videoContainer = VideoContainer.Gif)
+                    } else {
+                        effectiveConfig
+                    }
 
-                val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
-                    val trimmedLine = line.trim()
-                    _state.update { current ->
-                        val updatedLogs = if (trimmedLine.isNotEmpty()) {
-                            appendLog(current.logs, trimmedLine)
-                        } else {
-                            current.logs
+                    val request = YtDlpConfigBuilder.buildYoutubeDLRequest(
+                        url = normalizedUrl,
+                        config = downloadConfig,
+                        workDirPath = workDir.absolutePath,
+                        cookiesFilePath = cookiesPath,
+                    )
+
+                    val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
+                        val trimmedLine = line.trim()
+                        _state.update { current ->
+                            val updatedLogs = if (trimmedLine.isNotEmpty()) {
+                                appendLog(current.logs, trimmedLine)
+                            } else {
+                                current.logs
+                            }
+                            val nextProgress = if (progress >= 0f) {
+                                progress.coerceIn(0f, 100f)
+                            } else {
+                                current.progressPercent
+                            }
+                            current.copy(
+                                progressPercent = nextProgress,
+                                progressEtaSeconds = etaInSeconds,
+                                progressLine = if (trimmedLine.isNotEmpty()) trimmedLine else current.progressLine,
+                                logs = updatedLogs,
+                            )
                         }
-                        val nextProgress = if (progress >= 0f) {
-                            progress.coerceIn(0f, 100f)
-                        } else {
-                            current.progressPercent
+                    }
+
+                    if (cancelled.get()) {
+                        _state.update {
+                            it.copy(
+                                downloadStatus = DownloadStatus.Error(
+                                    message = "Descarga cancelada.",
+                                    isCancelled = true,
+                                ),
+                            )
                         }
-                        current.copy(
-                            progressPercent = nextProgress,
-                            progressEtaSeconds = etaInSeconds,
-                            progressLine = if (trimmedLine.isNotEmpty()) trimmedLine else current.progressLine,
-                            logs = updatedLogs,
+                        return@launch
+                    }
+
+                    if (response.exitCode != 0) {
+                        val stderrLines = response.err.orEmpty()
+                            .lineSequence()
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .toList()
+                        var finalLogs = _state.value.logs
+                        for (line in stderrLines) {
+                            if (finalLogs.lastOrNull() != line) {
+                                finalLogs = appendLog(finalLogs, line)
+                            }
+                        }
+                        val savedLog = writeErrorLogFile(
+                            context = appContext,
+                            config = effectiveConfig,
+                            url = normalizedUrl,
+                            logs = finalLogs,
                         )
+                        _state.update { current ->
+                            current.copy(
+                                logs = finalLogs,
+                                downloadStatus = DownloadStatus.Error(
+                                    message = YtDlpConfigBuilder.classifyDownloadError(finalLogs),
+                                    errorLogSaved = savedLog,
+                                ),
+                            )
+                        }
+                        return@launch
                     }
                 }
 
                 if (cancelled.get()) {
                     _state.update {
-                        it.copy(downloadStatus = DownloadStatus.Error("Descarga cancelada."))
-                    }
-                    return@launch
-                }
-
-                if (response.exitCode != 0) {
-                    val stderrLines = response.err.orEmpty()
-                        .lineSequence()
-                        .map { it.trim() }
-                        .filter { it.isNotEmpty() }
-                        .toList()
-                    _state.update { current ->
-                        var logs = current.logs
-                        for (line in stderrLines) {
-                            if (logs.lastOrNull() != line) {
-                                logs = appendLog(logs, line)
-                            }
-                        }
-                        current.copy(
-                            logs = logs,
+                        it.copy(
                             downloadStatus = DownloadStatus.Error(
-                                YtDlpConfigBuilder.classifyDownloadError(logs),
+                                message = "Descarga cancelada.",
+                                isCancelled = true,
                             ),
                         )
                     }
@@ -254,10 +318,17 @@ object DownloadEngine {
                     .toList()
 
                 if (producedFiles.isEmpty()) {
+                    val savedLog = writeErrorLogFile(
+                        context = appContext,
+                        config = effectiveConfig,
+                        url = normalizedUrl,
+                        logs = _state.value.logs,
+                    )
                     _state.update {
                         it.copy(
                             downloadStatus = DownloadStatus.Error(
-                                "No se encontró ningún archivo descargado. Abrí el registro para ver el detalle.",
+                                message = "No se encontró ningún archivo descargado.",
+                                errorLogSaved = savedLog,
                             ),
                         )
                     }
@@ -289,29 +360,56 @@ object DownloadEngine {
                 }
             } catch (_: YoutubeDL.CanceledException) {
                 _state.update {
-                    it.copy(downloadStatus = DownloadStatus.Error("Descarga cancelada."))
+                    it.copy(
+                        downloadStatus = DownloadStatus.Error(
+                            message = "Descarga cancelada.",
+                            isCancelled = true,
+                        ),
+                    )
                 }
             } catch (_: CancellationException) {
                 _state.update {
-                    it.copy(downloadStatus = DownloadStatus.Error("Descarga cancelada."))
+                    it.copy(
+                        downloadStatus = DownloadStatus.Error(
+                            message = "Descarga cancelada.",
+                            isCancelled = true,
+                        ),
+                    )
                 }
             } catch (e: Exception) {
                 if (cancelled.get()) {
                     _state.update {
-                        it.copy(downloadStatus = DownloadStatus.Error("Descarga cancelada."))
+                        it.copy(
+                            downloadStatus = DownloadStatus.Error(
+                                message = "Descarga cancelada.",
+                                isCancelled = true,
+                            ),
+                        )
                     }
                 } else {
-                    val errText = e.message?.trim().orEmpty()
+                    val errText = e.stackTraceToString().trim()
+                    val shortErr = e.message?.trim().orEmpty()
+                    var updatedLogs = _state.value.logs
+                    if (shortErr.isNotEmpty()) {
+                        updatedLogs = appendLog(updatedLogs, shortErr)
+                    }
+                    val logPayload = if (errText.isNotEmpty()) {
+                        updatedLogs + errText
+                    } else {
+                        updatedLogs
+                    }
+                    val savedLog = writeErrorLogFile(
+                        context = appContext,
+                        config = effectiveConfig,
+                        url = normalizedUrl,
+                        logs = logPayload,
+                    )
                     _state.update { current ->
-                        val updatedLogs = if (errText.isNotEmpty()) {
-                            appendLog(current.logs, errText)
-                        } else {
-                            current.logs
-                        }
                         current.copy(
                             logs = updatedLogs,
                             downloadStatus = DownloadStatus.Error(
-                                YtDlpConfigBuilder.classifyDownloadError(updatedLogs),
+                                message = YtDlpConfigBuilder.classifyDownloadError(updatedLogs),
+                                errorLogSaved = savedLog,
                             ),
                         )
                     }
@@ -433,12 +531,121 @@ object DownloadEngine {
 
     fun dismissDownloadStatus() {
         _state.update {
-            if (it.downloadStatus is DownloadStatus.Success) {
+            if (it.downloadStatus is DownloadStatus.Success ||
+                it.downloadStatus is DownloadStatus.Error
+            ) {
                 it.copy(downloadStatus = DownloadStatus.Idle)
             } else {
                 it
             }
         }
+    }
+
+    private fun isTwitterGifByMetadata(url: String, cookiesFilePath: String?): Boolean {
+        return runCatching {
+            val probeRequest = YoutubeDLRequest(url).apply {
+                addOption("--no-playlist")
+                addOption("--playlist-items", "1")
+                if (!cookiesFilePath.isNullOrBlank()) {
+                    addOption("--cookies", cookiesFilePath)
+                }
+            }
+            val info = YoutubeDL.getInstance().getInfo(probeRequest)
+            val directUrlMatch = info.url?.let { YtDlpConfigBuilder.isTwitterGifUrl(it) } == true
+            val formatUrlMatch = info.formats?.any { fmt ->
+                fmt.url?.let { YtDlpConfigBuilder.isTwitterGifUrl(it) } == true
+            } == true
+            directUrlMatch || formatUrlMatch
+        }.getOrDefault(false)
+    }
+
+    private fun writeErrorLogFile(
+        context: Context,
+        config: DownloadConfig,
+        url: String,
+        logs: List<String>,
+    ): Boolean {
+        val content = buildString {
+            appendLine("Download Any - Registro de error")
+            appendLine("URL: $url")
+            appendLine("Fecha (ms): ${System.currentTimeMillis()}")
+            appendLine("----------------------------------------")
+            if (logs.isEmpty()) {
+                appendLine("(Sin salida técnica registrada)")
+            } else {
+                for (line in logs) {
+                    appendLine(line)
+                }
+            }
+        }
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        val fileName = "error-log.txt"
+
+        // 1. SAF folder if configured
+        val treeUriRaw = config.outputTreeUri.trim()
+        if (treeUriRaw.isNotEmpty()) {
+            val savedSaf = runCatching {
+                val rootDoc = DocumentFile.fromTreeUri(context, Uri.parse(treeUriRaw))
+                    ?: return@runCatching false
+                rootDoc.findFile(fileName)?.delete()
+                val doc = rootDoc.createFile("text/plain", fileName) ?: return@runCatching false
+                context.contentResolver.openOutputStream(doc.uri)?.use { it.write(bytes) }
+                    ?: return@runCatching false
+                true
+            }.getOrDefault(false)
+            if (savedSaf) return true
+        }
+
+        // 2. MediaStore Downloads/DownloadAny on Android 10+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val savedMediaStore = runCatching {
+                val resolver = context.contentResolver
+                val relPath = "${Environment.DIRECTORY_DOWNLOADS}/$DOWNLOADS_SUBFOLDER/"
+                runCatching {
+                    resolver.delete(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
+                        arrayOf(fileName, relPath),
+                    )
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                    put(
+                        MediaStore.MediaColumns.RELATIVE_PATH,
+                        "${Environment.DIRECTORY_DOWNLOADS}/$DOWNLOADS_SUBFOLDER",
+                    )
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: return@runCatching false
+                resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return@runCatching false
+                resolver.update(
+                    uri,
+                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                    null,
+                    null,
+                )
+                true
+            }.getOrDefault(false)
+            if (savedMediaStore) return true
+        }
+
+        // 3. Legacy Downloads or app-private external fallback
+        return runCatching {
+            @Suppress("DEPRECATION")
+            val downloadsDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                DOWNLOADS_SUBFOLDER,
+            )
+            val targetDir = if (downloadsDir.exists() || downloadsDir.mkdirs()) {
+                downloadsDir
+            } else {
+                context.getExternalFilesDir(null) ?: context.filesDir
+            }
+            File(targetDir, fileName).writeBytes(bytes)
+            true
+        }.getOrDefault(false)
     }
 
     private fun appendLog(existing: List<String>, line: String): List<String> {
@@ -463,6 +670,7 @@ object DownloadEngine {
                 "mkv" -> "video/x-matroska"
                 "webm" -> "video/webm"
                 "mp4" -> "video/mp4"
+                "gif" -> "image/gif"
                 "mp3" -> "audio/mpeg"
                 "m4a" -> "audio/mp4"
                 "opus" -> "audio/opus"
@@ -588,6 +796,82 @@ object DownloadEngine {
             saved.add(SavedFileRef(uriStr, destFile.name, mimeType))
         }
         return saved
+    }
+
+    private fun resolveDirectGifUrl(url: String): String? {
+        if (YtDlpConfigBuilder.isDirectGifUrl(url)) return url
+        if (!YtDlpConfigBuilder.isGifPageHost(url)) return null
+
+        return runCatching {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+            }
+            try {
+                if (conn.responseCode !in 200..299) return@runCatching null
+                val html = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                YtDlpConfigBuilder.extractGifUrlFromHtml(html)
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+    }
+
+    private fun downloadDirectGifIntoWorkDir(gifUrl: String, workDir: File) {
+        val rawName = runCatching {
+            URI(gifUrl).path
+                ?.split('/')
+                ?.lastOrNull { it.isNotBlank() }
+        }.getOrNull().orEmpty()
+
+        val cleaned = rawName.replace(Regex("""[/\\:*?"<>|]"""), "_").trim().trim('.')
+        val fileName = when {
+            cleaned.isEmpty() || cleaned.equals("giphy.gif", ignoreCase = true) ->
+                "gif_${System.currentTimeMillis() / 1000L}.gif"
+            cleaned.lowercase(Locale.ROOT).endsWith(".gif") -> cleaned
+            else -> "$cleaned.gif"
+        }
+
+        val destFile = File(workDir, fileName)
+        val conn = (URL(gifUrl).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 60_000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "Mozilla/5.0")
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw IOException("HTTP Error $code al descargar el GIF directo.")
+            }
+            val totalBytes = conn.contentLengthLong
+            var downloaded = 0L
+            conn.inputStream.use { input ->
+                destFile.outputStream().use { out ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        if (cancelled.get()) throw CancellationException("Descarga cancelada.")
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        out.write(buffer, 0, read)
+                        downloaded += read
+                        if (totalBytes > 0L) {
+                            val pct = ((downloaded * 100f) / totalBytes).coerceIn(0f, 100f)
+                            _state.update {
+                                it.copy(
+                                    progressPercent = pct,
+                                    progressLine = "Descargando GIF...",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun resolveUniqueFile(dir: File, fileName: String): File {

@@ -107,6 +107,7 @@ private suspend fun loadThumbnail(
 
     val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return@withContext null
     val isAudio = mimeType.startsWith("audio/", ignoreCase = true)
+    val isImage = mimeType.startsWith("image/", ignoreCase = true)
     var bitmap: Bitmap? = null
 
     if (uri.scheme == "content" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -115,7 +116,19 @@ private suspend fun loadThumbnail(
         }.getOrNull()
     }
 
-    if (bitmap == null) {
+    if (bitmap == null && isImage) {
+        bitmap = runCatching {
+            val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+            when (uri.scheme) {
+                "file" -> uri.path?.let { BitmapFactory.decodeFile(it, opts) }
+                else -> context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, opts)
+                }
+            }
+        }.getOrNull()
+    }
+
+    if (bitmap == null && !isImage) {
         val retriever = MediaMetadataRetriever()
         try {
             when (uri.scheme) {

@@ -45,7 +45,9 @@ enum class DetectedPlatform(val label: String) {
                     host == "fxtwitter.com" ||
                     host.endsWith(".fxtwitter.com") ||
                     host == "vxtwitter.com" ||
-                    host.endsWith(".vxtwitter.com") -> Twitter
+                    host.endsWith(".vxtwitter.com") ||
+                    host == "twimg.com" ||
+                    host.endsWith(".twimg.com") -> Twitter
 
                 host == "instagram.com" ||
                     host.endsWith(".instagram.com") ||
@@ -59,6 +61,37 @@ enum class DetectedPlatform(val label: String) {
 }
 
 object YtDlpConfigBuilder {
+
+    fun isDirectGifUrl(url: String): Boolean {
+        val path = try {
+            URI(url).path?.lowercase(Locale.ROOT)
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        return path.endsWith(".gif")
+    }
+
+    fun isGifPageHost(url: String): Boolean {
+        val host = try {
+            URI(url).host?.lowercase(Locale.ROOT)
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        return host == "tenor.com" ||
+            host.endsWith(".tenor.com") ||
+            host == "giphy.com" ||
+            host.endsWith(".giphy.com")
+    }
+
+    fun extractGifUrlFromHtml(html: String): String? {
+        val regex = Regex("""https://[^"'<>\s\\]+?\.gif(?:\?[^"'<>\s\\]*)?""", RegexOption.IGNORE_CASE)
+        return regex.find(html)?.value
+    }
+
+    fun isTwitterGifUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.ROOT)
+        return lower.contains("twimg.com/tweet_video/") || lower.contains("/tweet_video/")
+    }
 
     fun normalizeUrl(rawUrl: String): Result<String> {
         val trimmed = rawUrl.trim()
@@ -94,19 +127,46 @@ object YtDlpConfigBuilder {
             )
         }
 
-        val normalizedUri = if (
+        val isTwitter = host == "x.com" ||
+            host.endsWith(".x.com") ||
+            host == "twitter.com" ||
+            host.endsWith(".twitter.com") ||
+            host == "fxtwitter.com" ||
+            host == "www.fxtwitter.com" ||
+            host == "vxtwitter.com" ||
+            host == "www.vxtwitter.com"
+
+        val targetHost = if (
             host == "fxtwitter.com" ||
             host == "www.fxtwitter.com" ||
             host == "vxtwitter.com" ||
             host == "www.vxtwitter.com"
         ) {
+            "x.com"
+        } else {
+            parsed.host
+        }
+
+        val rawPath = parsed.path ?: ""
+        val trimmedPath = rawPath.trimEnd('/')
+        val targetPath = if (
+            isTwitter &&
+            trimmedPath.endsWith("/video/1") &&
+            trimmedPath.contains("/status/")
+        ) {
+            trimmedPath.removeSuffix("/video/1")
+        } else {
+            parsed.path
+        }
+
+        val normalizedUri = if (targetHost != parsed.host || targetPath != parsed.path) {
             try {
                 URI(
                     parsed.scheme,
                     parsed.userInfo,
-                    "x.com",
+                    targetHost,
                     parsed.port,
-                    parsed.path,
+                    targetPath,
                     parsed.query,
                     parsed.fragment,
                 )
@@ -125,7 +185,8 @@ object YtDlpConfigBuilder {
             DownloadMode.AudioOnly -> config.audioFormat != AudioFormat.Wav
             DownloadMode.VideoAndAudio,
             DownloadMode.VideoOnly,
-            -> config.videoContainer != VideoContainer.Webm
+            -> config.videoContainer != VideoContainer.Webm &&
+                config.videoContainer != VideoContainer.Gif
         }
     }
 
@@ -171,22 +232,32 @@ object YtDlpConfigBuilder {
         when (config.mode) {
             DownloadMode.VideoAndAudio -> {
                 val maxHeight = config.quality.maxHeight
-                val preferMp4 =
-                    config.videoContainer == VideoContainer.Mp4 ||
-                        config.videoContainer == VideoContainer.Auto
-                val formatExpr = when {
-                    maxHeight != null && preferMp4 ->
-                        "bestvideo[height<=$maxHeight][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$maxHeight]+bestaudio/best[height<=$maxHeight]/best"
-                    maxHeight != null ->
-                        "bestvideo[height<=$maxHeight]+bestaudio/best[height<=$maxHeight]/best"
-                    preferMp4 ->
-                        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
-                    else ->
-                        "bestvideo+bestaudio/best"
+                if (config.videoContainer == VideoContainer.Gif) {
+                    val formatExpr = if (maxHeight != null) {
+                        "bestvideo[height<=$maxHeight]/best[height<=$maxHeight]/best"
+                    } else {
+                        "bestvideo/best"
+                    }
+                    options.add("-f" to formatExpr)
+                    options.add("--recode-video" to "gif")
+                } else {
+                    val preferMp4 =
+                        config.videoContainer == VideoContainer.Mp4 ||
+                            config.videoContainer == VideoContainer.Auto
+                    val formatExpr = when {
+                        maxHeight != null && preferMp4 ->
+                            "bestvideo[height<=$maxHeight][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$maxHeight]+bestaudio/best[height<=$maxHeight]/best"
+                        maxHeight != null ->
+                            "bestvideo[height<=$maxHeight]+bestaudio/best[height<=$maxHeight]/best"
+                        preferMp4 ->
+                            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+                        else ->
+                            "bestvideo+bestaudio/best"
+                    }
+                    options.add("-f" to formatExpr)
+                    val targetExt = config.videoContainer.ext ?: "mp4"
+                    options.add("--merge-output-format" to targetExt)
                 }
-                options.add("-f" to formatExpr)
-                val targetExt = config.videoContainer.ext ?: "mp4"
-                options.add("--merge-output-format" to targetExt)
             }
 
             DownloadMode.AudioOnly -> {
@@ -204,8 +275,12 @@ object YtDlpConfigBuilder {
                     "bestvideo"
                 }
                 options.add("-f" to formatExpr)
-                val targetExt = config.videoContainer.ext ?: "mp4"
-                options.add("--remux-video" to targetExt)
+                if (config.videoContainer == VideoContainer.Gif) {
+                    options.add("--recode-video" to "gif")
+                } else {
+                    val targetExt = config.videoContainer.ext ?: "mp4"
+                    options.add("--remux-video" to targetExt)
+                }
             }
         }
 
@@ -228,7 +303,10 @@ object YtDlpConfigBuilder {
             }
         }
 
-        if (config.embedSubtitles && config.mode != DownloadMode.AudioOnly) {
+        if (config.embedSubtitles &&
+            config.mode != DownloadMode.AudioOnly &&
+            config.videoContainer != VideoContainer.Gif
+        ) {
             options.add("--embed-subs" to null)
         }
 

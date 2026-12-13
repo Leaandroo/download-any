@@ -267,6 +267,52 @@ class MainActivity : ComponentActivity() {
                         },
                     )
                 }
+
+                val errorStatus = engineState.downloadStatus as? DownloadStatus.Error
+                if (errorStatus != null && !errorStatus.isCancelled) {
+                    val bodyText = if (errorStatus.errorLogSaved) {
+                        "${errorStatus.message}\n\nSe guardó el detalle técnico en error-log.txt."
+                    } else {
+                        errorStatus.message
+                    }
+                    AlertDialog(
+                        onDismissRequest = { viewModel.dismissDownloadStatus() },
+                        containerColor = CardDark,
+                        shape = RoundedCornerShape(16.dp),
+                        title = {
+                            Text(
+                                text = "Error en la descarga",
+                                color = TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 18.sp,
+                            )
+                        },
+                        text = {
+                            Text(
+                                text = bodyText,
+                                color = TextMuted,
+                                fontSize = 13.sp,
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = { viewModel.dismissDownloadStatus() },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PillWhite,
+                                    contentColor = OnPillWhite,
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text(
+                                    text = "Ok",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                )
+                            }
+                        },
+                    )
+                }
             }
         }
     }
