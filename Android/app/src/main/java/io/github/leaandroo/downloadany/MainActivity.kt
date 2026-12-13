@@ -26,15 +26,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -45,31 +50,38 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.leaandroo.downloadany.service.DownloadStatus
+import io.github.leaandroo.downloadany.service.SavedFileRef
 import io.github.leaandroo.downloadany.ui.AboutScreen
 import io.github.leaandroo.downloadany.ui.DownloadScreen
 import io.github.leaandroo.downloadany.ui.DownloadViewModel
+import io.github.leaandroo.downloadany.ui.DownloadsScreen
 import io.github.leaandroo.downloadany.ui.SettingsScreen
-import io.github.leaandroo.downloadany.ui.UpdatesScreen
 import io.github.leaandroo.downloadany.ui.theme.BorderDark
+import io.github.leaandroo.downloadany.ui.theme.CardDark
 import io.github.leaandroo.downloadany.ui.theme.DownloadAnyTheme
 import io.github.leaandroo.downloadany.ui.theme.OnPillWhite
 import io.github.leaandroo.downloadany.ui.theme.PillWhite
 import io.github.leaandroo.downloadany.ui.theme.PureBlack
 import io.github.leaandroo.downloadany.ui.theme.SurfaceDark
 import io.github.leaandroo.downloadany.ui.theme.TextMuted
+import io.github.leaandroo.downloadany.ui.theme.TextPrimary
+import java.io.File
 
 private enum class AppDestination(
     val label: String,
     val icon: ImageVector,
 ) {
     Download("Descargar", Icons.Rounded.Download),
+    Downloads("Descargas", Icons.Rounded.FolderCopy),
     Settings("Ajustes", Icons.Rounded.Settings),
-    Updates("Actualizar", Icons.Rounded.AutoAwesome),
     About("Acerca de", Icons.Rounded.Info),
 }
 
@@ -115,6 +127,14 @@ class MainActivity : ComponentActivity() {
                 val config by viewModel.config.collectAsStateWithLifecycle()
                 val youtubePlaylist by viewModel.downloadYoutubePlaylist.collectAsStateWithLifecycle()
                 val engineState by viewModel.engineState.collectAsStateWithLifecycle()
+                val downloads by viewModel.downloads.collectAsStateWithLifecycle()
+                val downloadsFeedback by viewModel.downloadsFeedback.collectAsStateWithLifecycle()
+
+                LaunchedEffect(engineState.downloadStatus) {
+                    if (engineState.downloadStatus is DownloadStatus.Success) {
+                        viewModel.refreshDownloads()
+                    }
+                }
 
                 Scaffold(
                     modifier = Modifier
@@ -125,7 +145,12 @@ class MainActivity : ComponentActivity() {
                     bottomBar = {
                         DownloadAnyBottomBar(
                             active = activeDestination,
-                            onSelect = { activeDestination = it },
+                            onSelect = { destination ->
+                                activeDestination = destination
+                                if (destination == AppDestination.Downloads) {
+                                    viewModel.refreshDownloads()
+                                }
+                            },
                         )
                     },
                 ) { innerPadding ->
@@ -152,6 +177,16 @@ class MainActivity : ComponentActivity() {
                             modifier = contentModifier,
                         )
 
+                        AppDestination.Downloads -> DownloadsScreen(
+                            downloads = downloads,
+                            feedback = downloadsFeedback,
+                            onRefresh = viewModel::refreshDownloads,
+                            onRename = viewModel::renameDownload,
+                            onDelete = viewModel::deleteDownload,
+                            onDismissFeedback = viewModel::dismissDownloadsFeedback,
+                            modifier = contentModifier,
+                        )
+
                         AppDestination.Settings -> SettingsScreen(
                             config = config,
                             onUpdateConfig = viewModel::updateConfig,
@@ -159,17 +194,78 @@ class MainActivity : ComponentActivity() {
                             modifier = contentModifier,
                         )
 
-                        AppDestination.Updates -> UpdatesScreen(
+                        AppDestination.About -> AboutScreen(
                             engineState = engineState,
                             onStartUpdate = viewModel::startUpdate,
                             onClearLogs = viewModel::clearLogs,
                             modifier = contentModifier,
                         )
-
-                        AppDestination.About -> AboutScreen(
-                            modifier = contentModifier,
-                        )
                     }
+                }
+
+                val completedStatus = engineState.downloadStatus as? DownloadStatus.Success
+                if (completedStatus != null) {
+                    val subtitle = when (completedStatus.savedFiles.size) {
+                        0 -> completedStatus.message
+                        1 -> completedStatus.savedFiles.first().fileName
+                        else -> "${completedStatus.savedFiles.size} archivos guardados"
+                    }
+                    AlertDialog(
+                        onDismissRequest = { viewModel.dismissDownloadStatus() },
+                        containerColor = CardDark,
+                        shape = RoundedCornerShape(16.dp),
+                        title = {
+                            Text(
+                                text = "Descarga completa!",
+                                color = TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 18.sp,
+                            )
+                        },
+                        text = {
+                            Text(
+                                text = subtitle,
+                                color = TextMuted,
+                                fontSize = 13.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = { viewModel.dismissDownloadStatus() },
+                            ) {
+                                Text(
+                                    text = "Ok",
+                                    color = TextPrimary,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 13.sp,
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    val filesToShare = completedStatus.savedFiles
+                                    viewModel.dismissDownloadStatus()
+                                    shareDownloadedFiles(filesToShare)
+                                },
+                                enabled = completedStatus.savedFiles.isNotEmpty(),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PillWhite,
+                                    contentColor = OnPillWhite,
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text(
+                                    text = "Compartir",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                )
+                            }
+                        },
+                    )
                 }
             }
         }
@@ -221,6 +317,43 @@ class MainActivity : ComponentActivity() {
             return match.trimEnd('.', ',', ';', ')', ']', '"', '\'')
         }
         return rawText.trim()
+    }
+
+    private fun resolveShareableUri(uriString: String): Uri? {
+        val parsed = runCatching { Uri.parse(uriString) }.getOrNull() ?: return null
+        if (parsed.scheme == "file") {
+            val filePath = parsed.path ?: return null
+            return runCatching {
+                FileProvider.getUriForFile(this, "$packageName.fileprovider", File(filePath))
+            }.getOrNull()
+        }
+        return parsed
+    }
+
+    private fun shareDownloadedFiles(files: List<SavedFileRef>) {
+        if (files.isEmpty()) return
+        val shareUris = files.mapNotNull { resolveShareableUri(it.uriString) }
+        if (shareUris.isEmpty()) return
+
+        val intent = if (shareUris.size == 1) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = files.first().mimeType.ifBlank { "*/*" }
+                putExtra(Intent.EXTRA_STREAM, shareUris.first())
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            val commonType = files.map { it.mimeType.substringBefore('/') }.distinct().singleOrNull()
+                ?.let { "$it/*" } ?: "*/*"
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = commonType
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(shareUris))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+
+        runCatching {
+            startActivity(Intent.createChooser(intent, "Compartir descarga"))
+        }
     }
 
     private fun resolveFolderLabel(treeUri: Uri): String {

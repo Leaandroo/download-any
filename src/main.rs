@@ -3,6 +3,7 @@
 mod bundled;
 mod config;
 mod cookies;
+mod history;
 mod ui;
 mod updater;
 mod ytdlp;

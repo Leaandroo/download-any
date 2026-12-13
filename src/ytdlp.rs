@@ -2,7 +2,7 @@ use crate::bundled::BundledRuntime;
 use crate::config::{AudioFormat, DownloadConfig, DownloadMode, VideoContainer};
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -176,6 +176,9 @@ pub fn build_ytdlp_args(
         "--progress".to_string(),
         "--progress-template".to_string(),
         "download:PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress._total_bytes_estimate_str)s".to_string(),
+        "--no-simulate".to_string(),
+        "--print".to_string(),
+        "after_move:SAVED_FILE|%(filepath)s".to_string(),
         "--ffmpeg-location".to_string(),
         ffmpeg_dir.to_string_lossy().to_string(),
     ];
@@ -357,6 +360,7 @@ pub enum DownloadEvent {
         total: String,
     },
     Log(String),
+    FileSaved(PathBuf),
     Finished {
         success: bool,
         message: String,
@@ -373,6 +377,15 @@ pub fn parse_progress_line(line: &str) -> Option<(f32, String, String, String)> 
     let eta = parts.next().unwrap_or("").trim().to_string();
     let total = parts.next().unwrap_or("").trim().to_string();
     Some((percent, speed, eta, total))
+}
+
+/// Parses a `SAVED_FILE|<filepath>` line emitted by `--print after_move:...`.
+pub fn parse_saved_file_line(line: &str) -> Option<PathBuf> {
+    let rest = line.trim().strip_prefix("SAVED_FILE|")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(rest))
 }
 
 #[derive(Clone)]
@@ -620,10 +633,14 @@ pub fn start_download(
             lines
         });
 
+        let platform_label = DetectedPlatform::detect(&url).label();
         let mut collected_logs = Vec::new();
         if let Some(stdout) = stdout {
             for_each_line_lossy(stdout, |line| {
-                if let Some((percent, speed, eta, total)) = parse_progress_line(line) {
+                if let Some(saved_path) = parse_saved_file_line(line) {
+                    crate::history::record_download(&saved_path, &url, platform_label);
+                    let _ = tx.send(DownloadEvent::FileSaved(saved_path));
+                } else if let Some((percent, speed, eta, total)) = parse_progress_line(line) {
                     let _ = tx.send(DownloadEvent::Progress {
                         percent,
                         speed,
@@ -1014,6 +1031,20 @@ mod tests {
         assert_eq!(parsed.1, "3.20MiB/s");
         assert_eq!(parsed.2, "00:12");
         assert_eq!(parsed.3, "50.00MiB");
+    }
+
+    #[test]
+    fn parses_saved_file_lines() {
+        assert_eq!(
+            parse_saved_file_line("SAVED_FILE|/home/user/Downloads/video.mp4"),
+            Some(PathBuf::from("/home/user/Downloads/video.mp4"))
+        );
+        assert_eq!(
+            parse_saved_file_line("  SAVED_FILE| C:\\Users\\test\\clip.mp3  "),
+            Some(PathBuf::from(r"C:\Users\test\clip.mp3"))
+        );
+        assert_eq!(parse_saved_file_line("SAVED_FILE|   "), None);
+        assert_eq!(parse_saved_file_line("[download] 100% of 10MiB"), None);
     }
 
     #[test]

@@ -2,6 +2,10 @@ use crate::bundled::BundledRuntime;
 use crate::config::{
     AudioFormat, CookiesBrowser, DownloadConfig, DownloadMode, VideoContainer, VideoQuality,
 };
+use crate::history::{
+    DownloadItem, delete_download, format_file_size, load_existing, open_downloaded_file,
+    rename_download,
+};
 use crate::ytdlp::{
     CancelHandle, DetectedPlatform, DownloadEvent, UpdateEvent, start_download, start_update,
     supports_thumbnail_embedding,
@@ -11,7 +15,7 @@ use gpui::*;
 use gpui_component::Icon;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::progress::Progress;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -19,6 +23,7 @@ use std::time::Duration;
 // Crisp inline SVG icons (Lucide-compatible strokes) so zero external asset setup is required.
 const ICON_CHEVRONS_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 17 5-5-5-5"/><path d="m13 17 5-5-5-5"/></svg>"#;
 const ICON_DOWNLOAD_TRAY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>"#;
+const ICON_DOWNLOADS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M12 10v6"/><path d="m15 13-3 3-3-3"/></svg>"#;
 const ICON_FOLDER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>"#;
 const ICON_SETTINGS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>"#;
 const ICON_UPDATES: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/></svg>"#;
@@ -64,6 +69,7 @@ enum UpdateStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
     Save,
+    Downloads,
     Settings,
     Updates,
     About,
@@ -123,6 +129,15 @@ pub struct DownloadAnyApp {
     login_session: Option<Arc<crate::cookies::LoginSession>>,
     login_capturing: bool,
     login_status: Option<(bool, String)>,
+
+    // Downloaded files history state
+    downloads: Vec<DownloadItem>,
+    download_thumbs: std::collections::HashMap<PathBuf, Arc<gpui::Image>>,
+    thumb_loading: std::collections::HashSet<PathBuf>,
+    renaming_path: Option<PathBuf>,
+    rename_input: Entity<InputState>,
+    confirm_delete_path: Option<PathBuf>,
+    downloads_feedback: Option<(bool, String)>,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -195,6 +210,17 @@ impl DownloadAnyApp {
                 .default_value(default_extra)
         });
 
+        let rename_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Nuevo nombre del archivo")
+        });
+        let rename_sub = cx.subscribe(&rename_input, |this: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_rename(cx);
+            }
+        });
+
+        let downloads = load_existing();
+
         // Prepare bundled runtime asynchronously so the window opens immediately.
         let (tx, rx) = mpsc::channel::<Result<BundledRuntime, String>>();
         std::thread::spawn(move || {
@@ -210,6 +236,9 @@ impl DownloadAnyApp {
                             Ok(runtime) => RuntimeStatus::Ready(runtime),
                             Err(err) => RuntimeStatus::Failed(err),
                         };
+                        if matches!(app.runtime, RuntimeStatus::Ready(_)) {
+                            app.ensure_download_thumbnails(cx);
+                        }
                         cx.notify();
                     });
                     break;
@@ -253,7 +282,14 @@ impl DownloadAnyApp {
             login_session: None,
             login_capturing: false,
             login_status: None,
-            _subscriptions: vec![url_sub, tpl_sub],
+            downloads,
+            download_thumbs: std::collections::HashMap::new(),
+            thumb_loading: std::collections::HashSet::new(),
+            renaming_path: None,
+            rename_input,
+            confirm_delete_path: None,
+            downloads_feedback: None,
+            _subscriptions: vec![url_sub, tpl_sub, rename_sub],
         }
     }
 
@@ -270,8 +306,177 @@ impl DownloadAnyApp {
         if self.active_view == ActiveView::Settings && view != ActiveView::Settings {
             self.sync_inputs_to_config(cx);
         }
+        if view == ActiveView::Downloads {
+            self.downloads = load_existing();
+            self.renaming_path = None;
+            self.confirm_delete_path = None;
+            self.downloads_feedback = None;
+            self.ensure_download_thumbnails(cx);
+        } else if self.active_view == ActiveView::Downloads {
+            self.renaming_path = None;
+            self.confirm_delete_path = None;
+        }
         self.show_services = false;
         self.active_view = view;
+        cx.notify();
+    }
+
+    fn ensure_download_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let RuntimeStatus::Ready(rt) = &self.runtime else {
+            return;
+        };
+        let ffmpeg_path = rt.ffmpeg_path.clone();
+
+        let pending: Vec<PathBuf> = self
+            .downloads
+            .iter()
+            .map(|item| item.path.clone())
+            .filter(|path| {
+                !self.download_thumbs.contains_key(path) && !self.thumb_loading.contains(path)
+            })
+            .collect();
+
+        if pending.is_empty() {
+            return;
+        }
+
+        for path in &pending {
+            self.thumb_loading.insert(path.clone());
+        }
+
+        let (tx, rx) = mpsc::channel::<(PathBuf, Option<Arc<gpui::Image>>)>();
+        std::thread::spawn(move || {
+            for path in pending {
+                let image = crate::history::ensure_thumbnail(&path, &ffmpeg_path)
+                    .and_then(|thumb_path| std::fs::read(thumb_path).ok())
+                    .filter(|bytes| bytes.len() > 100)
+                    .map(|bytes| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes)));
+                if tx.send((path, image)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                let mut batch = Vec::new();
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(item) => batch.push(item),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+
+                if !batch.is_empty() {
+                    let update_res = this.update(cx, |app, cx| {
+                        let mut changed = false;
+                        for (path, maybe_img) in batch {
+                            if let Some(img) = maybe_img {
+                                app.thumb_loading.remove(&path);
+                                app.download_thumbs.insert(path, img);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    });
+                    if update_res.is_err() {
+                        break;
+                    }
+                }
+
+                if disconnected {
+                    break;
+                }
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_downloads(&mut self, cx: &mut Context<Self>) {
+        self.downloads = load_existing();
+        self.thumb_loading.clear();
+        self.renaming_path = None;
+        self.confirm_delete_path = None;
+        self.ensure_download_thumbnails(cx);
+        cx.notify();
+    }
+
+    fn begin_rename(
+        &mut self,
+        path: PathBuf,
+        file_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.renaming_path = Some(path);
+        self.confirm_delete_path = None;
+        self.downloads_feedback = None;
+        self.rename_input.update(cx, |input, cx| {
+            input.set_value(file_name, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        self.renaming_path = None;
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(old_path) = self.renaming_path.clone() else {
+            return;
+        };
+        let new_name = self.rename_input.read(cx).value().to_string();
+        match rename_download(&old_path, &new_name) {
+            Ok(new_path) => {
+                let display_name = new_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("archivo")
+                    .to_string();
+                self.renaming_path = None;
+                self.thumb_loading.remove(&old_path);
+                if let Some(thumb) = self.download_thumbs.remove(&old_path) {
+                    self.download_thumbs.insert(new_path.clone(), thumb);
+                }
+                self.downloads = load_existing();
+                self.ensure_download_thumbnails(cx);
+                self.downloads_feedback =
+                    Some((true, format!("Archivo renombrado a {display_name}.")));
+            }
+            Err(err) => {
+                self.downloads_feedback = Some((false, format!("{err}")));
+            }
+        }
+        cx.notify();
+    }
+
+    fn confirm_delete(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match delete_download(&path) {
+            Ok(()) => {
+                self.confirm_delete_path = None;
+                self.renaming_path = None;
+                self.download_thumbs.remove(&path);
+                self.thumb_loading.remove(&path);
+                self.downloads = load_existing();
+                self.downloads_feedback = Some((true, "Archivo eliminado.".to_string()));
+            }
+            Err(err) => {
+                self.confirm_delete_path = None;
+                self.downloads_feedback = Some((false, format!("{err}")));
+            }
+        }
         cx.notify();
     }
 
@@ -409,6 +614,10 @@ impl DownloadAnyApp {
                                 }
                                 DownloadEvent::Log(line) => {
                                     app.push_log(line);
+                                }
+                                DownloadEvent::FileSaved(_path) => {
+                                    app.downloads = load_existing();
+                                    app.ensure_download_thumbnails(cx);
                                 }
                                 DownloadEvent::Finished { success, message } => {
                                     if success {
@@ -857,6 +1066,14 @@ impl DownloadAnyApp {
                         "Descargar",
                         self.active_view == ActiveView::Save,
                         ActiveView::Save,
+                        cx,
+                    ))
+                    .child(self.render_sidebar_item(
+                        "nav-downloads",
+                        ICON_DOWNLOADS,
+                        "Descargas",
+                        self.active_view == ActiveView::Downloads,
+                        ActiveView::Downloads,
                         cx,
                     )),
             )
@@ -2539,6 +2756,440 @@ impl DownloadAnyApp {
             )
     }
 
+    fn render_downloads_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        let mono_font = "Consolas";
+        #[cfg(not(windows))]
+        let mono_font = "monospace";
+
+        let total_count = self.downloads.len();
+        let feedback = self.downloads_feedback.clone();
+
+        let cards: Vec<AnyElement> = self
+            .downloads
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let is_renaming = self.renaming_path.as_ref() == Some(&item.path);
+                let is_confirming_delete = self.confirm_delete_path.as_ref() == Some(&item.path);
+
+                let ext_label = item
+                    .path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_uppercase());
+
+                let mut subtitle_parts = vec![format_file_size(item.size_bytes)];
+                if !item.platform.trim().is_empty() {
+                    subtitle_parts.push(item.platform.clone());
+                }
+                if let Some(ext) = ext_label {
+                    subtitle_parts.push(ext);
+                }
+                let subtitle = subtitle_parts.join(" · ");
+
+                let card = div()
+                    .w_full()
+                    .p_3p5()
+                    .rounded_xl()
+                    .bg(rgb(0x111111))
+                    .border_1()
+                    .border_color(rgb(0x222222));
+
+                if is_renaming {
+                    card.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(styled_input_box(&self.rename_input)))
+                            .child(
+                                div()
+                                    .id(("dl-save-rename", idx))
+                                    .flex_shrink_0()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .cursor_pointer()
+                                    .bg(rgb(0xf2f2f2))
+                                    .hover(|s| s.bg(rgb(0xffffff)))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0a0a0a))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.commit_rename(cx);
+                                    }))
+                                    .child("Guardar"),
+                            )
+                            .child(
+                                div()
+                                    .id(("dl-cancel-rename", idx))
+                                    .flex_shrink_0()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .cursor_pointer()
+                                    .bg(rgb(0x181818))
+                                    .border_1()
+                                    .border_color(rgb(0x2c2c2c))
+                                    .hover(|s| s.bg(rgb(0x242424)))
+                                    .text_xs()
+                                    .text_color(rgb(0xd4d4d4))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_rename(cx);
+                                    }))
+                                    .child("Cancelar"),
+                            ),
+                    )
+                    .into_any_element()
+                } else {
+                    let open_path = item.path.clone();
+                    let rename_path = item.path.clone();
+                    let rename_name = item.file_name.clone();
+                    let delete_path = item.path.clone();
+                    let confirm_path = item.path.clone();
+                    let thumb = self.download_thumbs.get(&item.path).cloned();
+                    let is_audio = item
+                        .path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "mp3" | "m4a" | "opus" | "flac" | "wav"
+                            )
+                        });
+                    let thumb_box = div()
+                        .flex_shrink_0()
+                        .w(px(76.0))
+                        .h(px(46.0))
+                        .rounded_lg()
+                        .overflow_hidden()
+                        .bg(rgb(0x181818))
+                        .border_1()
+                        .border_color(rgb(0x262626))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if let Some(thumb_img) = thumb {
+                            img(thumb_img)
+                                .w(px(76.0))
+                                .h(px(46.0))
+                                .object_fit(ObjectFit::Cover)
+                                .into_any_element()
+                        } else {
+                            svg_icon(
+                                if is_audio { ICON_MUSIC } else { ICON_DOWNLOADS },
+                                18.0,
+                                rgb(0x6e6e6e),
+                            )
+                            .into_any_element()
+                        });
+
+                    card.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(thumb_box)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xf2f2f2))
+                                            .truncate()
+                                            .child(item.file_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font)
+                                            .text_xs()
+                                            .text_color(rgb(0x8a8a8a))
+                                            .child(subtitle),
+                                    ),
+                            )
+                            .child(if is_confirming_delete {
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .id(("dl-confirm-delete", idx))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .bg(rgb(0x3a1518))
+                                            .border_1()
+                                            .border_color(rgb(0x7f1d1d))
+                                            .hover(|s| s.bg(rgb(0x4c1a1e)))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xfca5a5))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.confirm_delete(confirm_path.clone(), cx);
+                                            }))
+                                            .child("Confirmar"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("dl-cancel-delete", idx))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .bg(rgb(0x181818))
+                                            .border_1()
+                                            .border_color(rgb(0x282828))
+                                            .hover(|s| s.bg(rgb(0x262626)))
+                                            .text_xs()
+                                            .text_color(rgb(0xd4d4d4))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_delete_path = None;
+                                                cx.notify();
+                                            }))
+                                            .child("Cancelar"),
+                                    )
+                            } else {
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .id(("dl-open", idx))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .bg(rgb(0x181818))
+                                            .border_1()
+                                            .border_color(rgb(0x282828))
+                                            .hover(|s| s.bg(rgb(0x262626)))
+                                            .text_xs()
+                                            .text_color(rgb(0xe5e5e5))
+                                            .on_click(cx.listener(move |_, _, _, _| {
+                                                open_downloaded_file(&open_path);
+                                            }))
+                                            .child("Abrir"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("dl-rename", idx))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .bg(rgb(0x181818))
+                                            .border_1()
+                                            .border_color(rgb(0x282828))
+                                            .hover(|s| s.bg(rgb(0x262626)))
+                                            .text_xs()
+                                            .text_color(rgb(0xd4d4d4))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.begin_rename(
+                                                    rename_path.clone(),
+                                                    rename_name.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Renombrar"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("dl-delete", idx))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .bg(rgb(0x181818))
+                                            .border_1()
+                                            .border_color(rgb(0x282828))
+                                            .hover(|s| s.bg(rgb(0x2a1517)))
+                                            .text_xs()
+                                            .text_color(rgb(0xd4d4d4))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.confirm_delete_path =
+                                                    Some(delete_path.clone());
+                                                this.renaming_path = None;
+                                                cx.notify();
+                                            }))
+                                            .child("Borrar"),
+                                    )
+                            }),
+                    )
+                    .into_any_element()
+                }
+            })
+            .collect();
+
+        div()
+            .id("downloads-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .px_8()
+            .py_7()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(640.0))
+                    .mx_auto()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .font_family(mono_font)
+                                            .text_lg()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xf2f2f2))
+                                            .child("Descargas"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(rgb(0x181818))
+                                            .border_1()
+                                            .border_color(rgb(0x282828))
+                                            .font_family(mono_font)
+                                            .text_xs()
+                                            .text_color(rgb(0xa8a8a8))
+                                            .child(format!("{total_count}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        pill_action_btn(
+                                            "downloads-open-folder",
+                                            "Abrir carpeta".to_string(),
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_downloads_folder(cx);
+                                        })),
+                                    )
+                                    .child(
+                                        pill_action_btn(
+                                            "downloads-refresh",
+                                            "Actualizar".to_string(),
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_downloads(cx);
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .when_some(feedback, |col, (is_ok, msg)| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_3p5()
+                                .py_2p5()
+                                .rounded_xl()
+                                .bg(if is_ok { rgb(0x0b1f14) } else { rgb(0x231012) })
+                                .border_1()
+                                .border_color(if is_ok { rgb(0x1e4d32) } else { rgb(0x522126) })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(if is_ok {
+                                            rgb(0x86efac)
+                                        } else {
+                                            rgb(0xfca5a5)
+                                        })
+                                        .child(msg),
+                                )
+                                .child(
+                                    div()
+                                        .id("downloads-dismiss-feedback")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(0xffffff14)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.downloads_feedback = None;
+                                            cx.notify();
+                                        }))
+                                        .child(svg_icon(
+                                            ICON_X,
+                                            13.0,
+                                            if is_ok { rgb(0x86efac) } else { rgb(0xfca5a5) },
+                                        )),
+                                ),
+                        )
+                    })
+                    .child(if cards.is_empty() {
+                        section_card()
+                            .items_center()
+                            .py_8()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xe5e5e5))
+                                    .child("Todavía no hay descargas registradas."),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x8a8a8a))
+                                    .child("Los archivos que descargues con Download Any van a aparecer acá."),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .children(cards)
+                            .into_any_element()
+                    }),
+            )
+    }
+
     fn render_about_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(windows)]
         let mono_font = "Consolas";
@@ -2865,6 +3516,7 @@ impl Render for DownloadAnyApp {
                     .bg(rgb(0x000000))
                     .child(match self.active_view {
                         ActiveView::Save => self.render_save_view(cx).into_any_element(),
+                        ActiveView::Downloads => self.render_downloads_view(cx).into_any_element(),
                         ActiveView::Settings => self.render_settings_view(cx).into_any_element(),
                         ActiveView::Updates => self.render_updates_view(cx).into_any_element(),
                         ActiveView::About => self.render_about_view(cx).into_any_element(),

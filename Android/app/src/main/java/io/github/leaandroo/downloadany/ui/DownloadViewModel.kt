@@ -3,13 +3,18 @@ package io.github.leaandroo.downloadany.ui
 import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import io.github.leaandroo.downloadany.core.ConfigStore
 import io.github.leaandroo.downloadany.core.DownloadConfig
+import io.github.leaandroo.downloadany.core.DownloadHistoryItem
+import io.github.leaandroo.downloadany.core.DownloadHistoryStore
 import io.github.leaandroo.downloadany.service.DownloadEngine
 import io.github.leaandroo.downloadany.service.DownloadEngineState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 class DownloadViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -24,7 +29,17 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val _downloadYoutubePlaylist = MutableStateFlow(false)
     val downloadYoutubePlaylist: StateFlow<Boolean> = _downloadYoutubePlaylist.asStateFlow()
 
+    private val _downloads = MutableStateFlow<List<DownloadHistoryItem>>(emptyList())
+    val downloads: StateFlow<List<DownloadHistoryItem>> = _downloads.asStateFlow()
+
+    private val _downloadsFeedback = MutableStateFlow<Pair<Boolean, String>?>(null)
+    val downloadsFeedback: StateFlow<Pair<Boolean, String>?> = _downloadsFeedback.asStateFlow()
+
     val engineState: StateFlow<DownloadEngineState> = DownloadEngine.state
+
+    init {
+        refreshDownloads()
+    }
 
     fun setUrl(value: String) {
         _url.value = value
@@ -73,5 +88,45 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun dismissUpdateStatus() {
         DownloadEngine.dismissUpdateStatus()
+    }
+
+    fun dismissDownloadStatus() {
+        DownloadEngine.dismissDownloadStatus()
+    }
+
+    fun refreshDownloads() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _downloads.value = DownloadHistoryStore.loadExisting(getApplication())
+        }
+    }
+
+    fun renameDownload(item: DownloadHistoryItem, newName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = DownloadHistoryStore.rename(getApplication(), item, newName)
+            _downloads.value = DownloadHistoryStore.loadExisting(getApplication())
+            _downloadsFeedback.value = result.fold(
+                onSuccess = { true to "Archivo renombrado." },
+                onFailure = { err ->
+                    false to (err.message?.takeIf { it.isNotBlank() } ?: "No se pudo renombrar el archivo.")
+                },
+            )
+        }
+    }
+
+    fun deleteDownload(item: DownloadHistoryItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = DownloadHistoryStore.delete(getApplication(), item)
+            _downloads.value = DownloadHistoryStore.loadExisting(getApplication())
+            _downloadsFeedback.value = result.fold(
+                onSuccess = { true to "Archivo borrado." },
+                onFailure = { err ->
+                    false to (err.message?.takeIf { it.isNotBlank() } ?: "No se pudo borrar el archivo.")
+                },
+            )
+        }
+    }
+
+    fun dismissDownloadsFeedback() {
+        _downloadsFeedback.value = null
     }
 }

@@ -12,7 +12,9 @@ import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import io.github.leaandroo.downloadany.BuildConfig
 import io.github.leaandroo.downloadany.core.CookiesManager
+import io.github.leaandroo.downloadany.core.DetectedPlatform
 import io.github.leaandroo.downloadany.core.DownloadConfig
+import io.github.leaandroo.downloadany.core.DownloadHistoryStore
 import io.github.leaandroo.downloadany.core.YtDlpConfigBuilder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -36,10 +38,19 @@ sealed class RuntimeState {
     data class Failed(val message: String) : RuntimeState()
 }
 
+data class SavedFileRef(
+    val uriString: String,
+    val fileName: String,
+    val mimeType: String,
+)
+
 sealed class DownloadStatus {
     data object Idle : DownloadStatus()
     data object Running : DownloadStatus()
-    data class Success(val message: String) : DownloadStatus()
+    data class Success(
+        val message: String,
+        val savedFiles: List<SavedFileRef> = emptyList(),
+    ) : DownloadStatus()
     data class Error(val message: String) : DownloadStatus()
 }
 
@@ -253,18 +264,27 @@ object DownloadEngine {
                     return@launch
                 }
 
-                val savedCount = exportDownloadedFiles(appContext, producedFiles, effectiveConfig)
-                val successMsg = if (savedCount == 1) {
+                val platformLabel = DetectedPlatform.detect(normalizedUrl).label
+                val savedFiles = exportDownloadedFiles(
+                    context = appContext,
+                    files = producedFiles,
+                    config = effectiveConfig,
+                    platformLabel = platformLabel,
+                )
+                val successMsg = if (savedFiles.size == 1) {
                     "¡Descarga completada!"
                 } else {
-                    "¡Descarga completada! ($savedCount archivos guardados)"
+                    "¡Descarga completada! (${savedFiles.size} archivos guardados)"
                 }
 
                 _state.update {
                     it.copy(
                         progressPercent = 100f,
                         progressEtaSeconds = 0L,
-                        downloadStatus = DownloadStatus.Success(successMsg),
+                        downloadStatus = DownloadStatus.Success(
+                            message = successMsg,
+                            savedFiles = savedFiles,
+                        ),
                     )
                 }
             } catch (_: YoutubeDL.CanceledException) {
@@ -411,6 +431,16 @@ object DownloadEngine {
         _state.update { it.copy(updateStatus = UpdateStatus.Idle) }
     }
 
+    fun dismissDownloadStatus() {
+        _state.update {
+            if (it.downloadStatus is DownloadStatus.Success) {
+                it.copy(downloadStatus = DownloadStatus.Idle)
+            } else {
+                it
+            }
+        }
+    }
+
     private fun appendLog(existing: List<String>, line: String): List<String> {
         val next = existing + line
         return if (next.size > MAX_LOG_LINES) {
@@ -448,8 +478,9 @@ object DownloadEngine {
         context: Context,
         files: List<File>,
         config: DownloadConfig,
-    ): Int {
-        var savedCount = 0
+        platformLabel: String,
+    ): List<SavedFileRef> {
+        val saved = mutableListOf<SavedFileRef>()
         val treeUriRaw = config.outputTreeUri.trim()
 
         if (treeUriRaw.isNotEmpty()) {
@@ -467,9 +498,19 @@ object DownloadEngine {
                         input.copyTo(out)
                     }
                 } ?: throw IOException("No se pudo escribir el archivo ${file.name}.")
-                savedCount++
+                val finalName = targetDoc.name?.takeIf { it.isNotBlank() } ?: file.name
+                val uriStr = targetDoc.uri.toString()
+                DownloadHistoryStore.record(
+                    context = context,
+                    uriString = uriStr,
+                    fileName = finalName,
+                    sizeBytes = file.length(),
+                    mimeType = mimeType,
+                    platform = platformLabel,
+                )
+                saved.add(SavedFileRef(uriStr, finalName, mimeType))
             }
-            return savedCount
+            return saved
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -500,13 +541,22 @@ object DownloadEngine {
                         put(MediaStore.MediaColumns.IS_PENDING, 0)
                     }
                     resolver.update(itemUri, publishValues, null, null)
-                    savedCount++
+                    val uriStr = itemUri.toString()
+                    DownloadHistoryStore.record(
+                        context = context,
+                        uriString = uriStr,
+                        fileName = file.name,
+                        sizeBytes = file.length(),
+                        mimeType = mimeType,
+                        platform = platformLabel,
+                    )
+                    saved.add(SavedFileRef(uriStr, file.name, mimeType))
                 } catch (e: Exception) {
                     runCatching { resolver.delete(itemUri, null, null) }
                     throw e
                 }
             }
-            return savedCount
+            return saved
         }
 
         @Suppress("DEPRECATION")
@@ -519,15 +569,25 @@ object DownloadEngine {
         }
 
         for (file in files) {
+            val mimeType = guessMimeType(file)
             val destFile = resolveUniqueFile(targetDir, file.name)
             file.inputStream().use { input ->
                 destFile.outputStream().use { out ->
                     input.copyTo(out)
                 }
             }
-            savedCount++
+            val uriStr = Uri.fromFile(destFile).toString()
+            DownloadHistoryStore.record(
+                context = context,
+                uriString = uriStr,
+                fileName = destFile.name,
+                sizeBytes = destFile.length(),
+                mimeType = mimeType,
+                platform = platformLabel,
+            )
+            saved.add(SavedFileRef(uriStr, destFile.name, mimeType))
         }
-        return savedCount
+        return saved
     }
 
     private fun resolveUniqueFile(dir: File, fileName: String): File {
