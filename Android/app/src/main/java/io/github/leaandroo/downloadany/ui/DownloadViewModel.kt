@@ -4,6 +4,8 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.leaandroo.downloadany.core.ChangelogParser
+import io.github.leaandroo.downloadany.core.ChangelogRelease
 import io.github.leaandroo.downloadany.core.ConfigStore
 import io.github.leaandroo.downloadany.core.DownloadConfig
 import io.github.leaandroo.downloadany.core.DownloadHistoryItem
@@ -35,9 +37,19 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val _downloadsFeedback = MutableStateFlow<Pair<Boolean, String>?>(null)
     val downloadsFeedback: StateFlow<Pair<Boolean, String>?> = _downloadsFeedback.asStateFlow()
 
+    private val _whatsNewRelease = MutableStateFlow<ChangelogRelease?>(null)
+    val whatsNewRelease: StateFlow<ChangelogRelease?> = _whatsNewRelease.asStateFlow()
+
     val engineState: StateFlow<DownloadEngineState> = DownloadEngine.state
 
     init {
+        val initialConfig = _config.value
+        val latestRelease = ChangelogParser.loadLatestFromAssets(application)
+        if (latestRelease != null &&
+            initialConfig.lastSeenChangelogVersion.trim() != latestRelease.version
+        ) {
+            _whatsNewRelease.value = latestRelease
+        }
         refreshDownloads()
     }
 
@@ -50,9 +62,26 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun updateConfig(transform: (DownloadConfig) -> DownloadConfig) {
-        val updated = transform(_config.value)
+        val previous = _config.value
+        val updated = transform(previous)
         _config.value = updated
         configStore.save(updated)
+        if (updated.autoDeleteAfter != previous.autoDeleteAfter &&
+            updated.autoDeleteAfter.maxAgeMillis != null
+        ) {
+            refreshDownloads()
+        }
+    }
+
+    fun dismissWhatsNew() {
+        val release = _whatsNewRelease.value ?: return
+        _whatsNewRelease.value = null
+        updateConfig { it.copy(lastSeenChangelogVersion = release.version) }
+    }
+
+    fun showWhatsNewPreview() {
+        val latestRelease = ChangelogParser.loadLatestFromAssets(getApplication()) ?: return
+        _whatsNewRelease.value = latestRelease
     }
 
     fun setOutputFolder(uri: Uri, label: String) {
@@ -96,6 +125,10 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshDownloads() {
         viewModelScope.launch(Dispatchers.IO) {
+            val maxAge = _config.value.autoDeleteAfter.maxAgeMillis
+            if (maxAge != null) {
+                DownloadHistoryStore.cleanupExpired(getApplication(), maxAge)
+            }
             _downloads.value = DownloadHistoryStore.loadExisting(getApplication())
         }
     }

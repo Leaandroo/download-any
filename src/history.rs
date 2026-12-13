@@ -354,6 +354,71 @@ pub fn delete_download(path: &Path) -> Result<()> {
     delete_download_in(history_path.as_deref(), thumbs_dir.as_deref(), path)
 }
 
+fn cleanup_expired_downloads_in(
+    history_path: &Path,
+    thumbs_dir: Option<&Path>,
+    max_age_secs: u64,
+    now_unix: u64,
+) -> usize {
+    let records = load_records_from(history_path);
+    if records.is_empty() {
+        return 0;
+    }
+
+    let mut kept = Vec::with_capacity(records.len());
+    let mut deleted_count = 0usize;
+
+    for rec in records {
+        let path = PathBuf::from(&rec.path);
+        let timestamp = if rec.downloaded_at_unix > 0 {
+            rec.downloaded_at_unix
+        } else {
+            fs::metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(now_unix)
+        };
+
+        if now_unix.saturating_sub(timestamp) >= max_age_secs {
+            let removed_or_missing = match fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+            if removed_or_missing {
+                if let Some(td) = thumbs_dir {
+                    let _ = fs::remove_file(thumbnail_cache_path_in(td, &path));
+                }
+                deleted_count += 1;
+                continue;
+            }
+        }
+
+        kept.push(rec);
+    }
+
+    if deleted_count > 0 {
+        save_records_to(history_path, &kept);
+    }
+
+    deleted_count
+}
+
+/// Removes files tracked by the app that are older than `max_age_secs`.
+pub fn cleanup_expired_downloads(max_age_secs: u64) -> usize {
+    let Some(history_path) = history_file_path() else {
+        return 0;
+    };
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let thumbs_dir = thumbnail_cache_dir();
+    cleanup_expired_downloads_in(&history_path, thumbs_dir.as_deref(), max_age_secs, now_unix)
+}
+
 pub fn open_downloaded_file(path: &Path) {
     #[cfg(target_os = "linux")]
     {
@@ -517,6 +582,54 @@ mod tests {
 
         delete_download_in(Some(&history_path), Some(&thumbs_dir), &renamed).unwrap();
         assert!(!new_thumb.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_expired_removes_only_old_downloads_and_thumbs() {
+        let dir = make_temp_dir("auto-delete");
+        let history_path = dir.join("downloads.json");
+        let thumbs_dir = dir.join("thumbs");
+        fs::create_dir_all(&thumbs_dir).unwrap();
+
+        let old_file = dir.join("old.mp4");
+        let fresh_file = dir.join("fresh.mp4");
+        fs::write(&old_file, b"old-data").unwrap();
+        fs::write(&fresh_file, b"fresh-data").unwrap();
+
+        let old_thumb = thumbnail_cache_path_in(&thumbs_dir, &old_file);
+        let fresh_thumb = thumbnail_cache_path_in(&thumbs_dir, &fresh_file);
+        fs::write(&old_thumb, vec![1u8; 256]).unwrap();
+        fs::write(&fresh_thumb, vec![2u8; 256]).unwrap();
+
+        let now = 10_000_000u64;
+        let records = vec![
+            DownloadRecord {
+                path: old_file.to_string_lossy().to_string(),
+                url: "https://youtu.be/old".to_string(),
+                platform: "YouTube".to_string(),
+                downloaded_at_unix: now - 90_000, // older than 1 day (86400s)
+            },
+            DownloadRecord {
+                path: fresh_file.to_string_lossy().to_string(),
+                url: "https://youtu.be/fresh".to_string(),
+                platform: "YouTube".to_string(),
+                downloaded_at_unix: now - 3_600, // 1 hour old
+            },
+        ];
+        save_records_to(&history_path, &records);
+
+        let removed = cleanup_expired_downloads_in(&history_path, Some(&thumbs_dir), 86_400, now);
+        assert_eq!(removed, 1);
+        assert!(!old_file.exists());
+        assert!(!old_thumb.exists());
+        assert!(fresh_file.is_file());
+        assert!(fresh_thumb.is_file());
+
+        let remaining = load_existing_from(&history_path);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].path, fresh_file);
 
         let _ = fs::remove_dir_all(&dir);
     }

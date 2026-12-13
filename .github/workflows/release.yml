@@ -182,6 +182,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -194,6 +197,43 @@ jobs:
           chmod +x download-any-linux-x86_64
           sha256sum download-any-linux-x86_64 download-any-windows-x86_64.exe download-any-android.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          python3 - "${GITHUB_REF_NAME}" <<'PY' > release-notes.md
+          import pathlib, sys
+
+          tag_ver = sys.argv[1].strip().lstrip("vV")
+          changelog = pathlib.Path("CHANGELOG.md")
+          if not changelog.is_file():
+              sys.exit(0)
+
+          sections = []
+          current_ver = None
+          current_lines = []
+
+          for raw in changelog.read_text(encoding="utf-8").splitlines():
+              stripped = raw.strip()
+              if stripped.startswith("## "):
+                  if current_ver is not None and any(l.strip() for l in current_lines):
+                      sections.append((current_ver, "\n".join(current_lines).strip()))
+                  current_ver = stripped[3:].strip().lstrip("vV").strip()
+                  current_lines = []
+              elif current_ver is not None:
+                  current_lines.append(raw)
+
+          if current_ver is not None and any(l.strip() for l in current_lines):
+              sections.append((current_ver, "\n".join(current_lines).strip()))
+
+          selected = next((body for ver, body in sections if ver == tag_ver), None)
+          if selected is None and sections:
+              selected = sections[0][1]
+
+          if selected:
+              print("## Novedades\n")
+              print(selected)
+          PY
+          cat release-notes.md
 
       - name: Create or update GitHub Release
         env:
@@ -208,6 +248,17 @@ jobs:
               release-assets/download-any-android.apk \
               release-assets/SHA256SUMS.txt \
               --clobber
+            if [ -s release-notes.md ]; then
+              gh release edit "${TAG}" --notes-file release-notes.md
+            fi
+          elif [ -s release-notes.md ]; then
+            gh release create "${TAG}" \
+              release-assets/download-any-linux-x86_64 \
+              release-assets/download-any-windows-x86_64.exe \
+              release-assets/download-any-android.apk \
+              release-assets/SHA256SUMS.txt \
+              --title "Download Any ${TAG}" \
+              --notes-file release-notes.md
           else
             gh release create "${TAG}" \
               release-assets/download-any-linux-x86_64 \

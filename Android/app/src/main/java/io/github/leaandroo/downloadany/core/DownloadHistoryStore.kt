@@ -246,6 +246,34 @@ object DownloadHistoryStore {
         }
     }
 
+    fun filterExpiredItems(
+        items: List<DownloadHistoryItem>,
+        maxAgeMillis: Long,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): List<DownloadHistoryItem> {
+        if (maxAgeMillis <= 0L) return emptyList()
+        return items.filter { item ->
+            item.downloadedAtMillis > 0L && (nowMillis - item.downloadedAtMillis) >= maxAgeMillis
+        }
+    }
+
+    fun cleanupExpired(
+        context: Context,
+        maxAgeMillis: Long,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Int {
+        val expired = synchronized(lock) {
+            filterExpiredItems(readRaw(context), maxAgeMillis, nowMillis)
+        }
+        var deletedCount = 0
+        for (item in expired) {
+            if (delete(context, item).isSuccess) {
+                deletedCount += 1
+            }
+        }
+        return deletedCount
+    }
+
     private fun resolveLiveItem(
         context: Context,
         item: DownloadHistoryItem,

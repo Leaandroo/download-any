@@ -41,6 +41,14 @@ class ConfigStore(context: Context) {
             ),
             rateLimit = prefs.getString(KEY_RATE_LIMIT, defaults.rateLimit) ?: defaults.rateLimit,
             extraArgs = prefs.getString(KEY_EXTRA_ARGS, defaults.extraArgs) ?: defaults.extraArgs,
+            autoDeleteAfter = parseEnum(
+                prefs.getString(KEY_AUTO_DELETE_AFTER, null),
+                defaults.autoDeleteAfter,
+            ),
+            lastSeenChangelogVersion = prefs.getString(
+                KEY_LAST_SEEN_CHANGELOG_VERSION,
+                defaults.lastSeenChangelogVersion,
+            ) ?: defaults.lastSeenChangelogVersion,
         )
     }
 
@@ -62,6 +70,8 @@ class ConfigStore(context: Context) {
             putBoolean(KEY_SPONSORBLOCK_REMOVE, config.sponsorblockRemove)
             putString(KEY_RATE_LIMIT, config.rateLimit)
             putString(KEY_EXTRA_ARGS, config.extraArgs)
+            putString(KEY_AUTO_DELETE_AFTER, config.autoDeleteAfter.name)
+            putString(KEY_LAST_SEEN_CHANGELOG_VERSION, config.lastSeenChangelogVersion)
         }.apply()
     }
 
@@ -92,5 +102,7 @@ class ConfigStore(context: Context) {
         private const val KEY_SPONSORBLOCK_REMOVE = "sponsorblock_remove"
         private const val KEY_RATE_LIMIT = "rate_limit"
         private const val KEY_EXTRA_ARGS = "extra_args"
+        private const val KEY_AUTO_DELETE_AFTER = "auto_delete_after"
+        private const val KEY_LAST_SEEN_CHANGELOG_VERSION = "last_seen_changelog_version"
     }
 }

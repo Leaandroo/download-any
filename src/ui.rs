@@ -1,10 +1,12 @@
 use crate::bundled::BundledRuntime;
+use crate::changelog::{ChangelogRelease, latest_embedded_release};
 use crate::config::{
-    AudioFormat, CookiesBrowser, DownloadConfig, DownloadMode, VideoContainer, VideoQuality,
+    AudioFormat, AutoDeleteAfter, CookiesBrowser, DownloadConfig, DownloadMode, VideoContainer,
+    VideoQuality,
 };
 use crate::history::{
-    DownloadItem, delete_download, format_file_size, load_existing, open_downloaded_file,
-    rename_download,
+    DownloadItem, cleanup_expired_downloads, delete_download, format_file_size, load_existing,
+    open_downloaded_file, rename_download,
 };
 use crate::ytdlp::{
     CancelHandle, DetectedPlatform, DownloadEvent, UpdateEvent, start_download, start_update,
@@ -138,6 +140,9 @@ pub struct DownloadAnyApp {
     confirm_delete_path: Option<PathBuf>,
     downloads_feedback: Option<(bool, String)>,
 
+    // First-launch changelog modal
+    whats_new_modal: Option<ChangelogRelease>,
+
     _subscriptions: Vec<Subscription>,
 }
 
@@ -218,7 +223,13 @@ impl DownloadAnyApp {
             }
         });
 
+        if let Some(max_age) = config.auto_delete_after.max_age_secs() {
+            let _ = cleanup_expired_downloads(max_age);
+        }
         let downloads = load_existing();
+
+        let whats_new_modal = latest_embedded_release()
+            .filter(|rel| config.last_seen_changelog_version.trim() != rel.version);
 
         // Prepare bundled runtime asynchronously so the window opens immediately.
         let (tx, rx) = mpsc::channel::<Result<BundledRuntime, String>>();
@@ -288,7 +299,22 @@ impl DownloadAnyApp {
             rename_input,
             confirm_delete_path: None,
             downloads_feedback: None,
+            whats_new_modal,
             _subscriptions: vec![url_sub, tpl_sub, rename_sub],
+        }
+    }
+
+    fn dismiss_whats_new(&mut self, cx: &mut Context<Self>) {
+        if let Some(release) = self.whats_new_modal.take() {
+            self.config.last_seen_changelog_version = release.version;
+            self.config.save();
+            cx.notify();
+        }
+    }
+
+    fn run_auto_delete_if_enabled(&mut self) {
+        if let Some(max_age) = self.config.auto_delete_after.max_age_secs() {
+            let _ = cleanup_expired_downloads(max_age);
         }
     }
 
@@ -306,6 +332,7 @@ impl DownloadAnyApp {
             self.sync_inputs_to_config(cx);
         }
         if view == ActiveView::Downloads {
+            self.run_auto_delete_if_enabled();
             self.downloads = load_existing();
             self.renaming_path = None;
             self.confirm_delete_path = None;
@@ -2147,110 +2174,143 @@ impl DownloadAnyApp {
                     ("%(uploader)s", "Nombre del canal o autor (opcional)"),
                 ];
 
-                div().flex().flex_col().gap_4().child(
-                    section_card()
-                        .child(section_label("CARPETA DE DESTINO"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(styled_input_box(&self.output_dir_input)),
-                                )
-                                .child(
-                                    div()
-                                        .id("choose-dir-btn")
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_lg()
-                                        .cursor_pointer()
-                                        .bg(rgb(0xf2f2f2))
-                                        .hover(|s| s.bg(rgb(0xffffff)))
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0x0a0a0a))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.choose_download_dir(window, cx);
-                                        }))
-                                        .child(svg_icon(ICON_FOLDER, 14.0, rgb(0x0a0a0a)))
-                                        .child("Elegir carpeta"),
-                                ),
+                let auto_delete_row = div().flex().flex_wrap().gap_1p5().children(
+                    AutoDeleteAfter::ALL.iter().copied().map(|period| {
+                        let selected = self.config.auto_delete_after == period;
+                        pill_option_btn(
+                            SharedString::from(format!("auto-delete-{period:?}")),
+                            period.label(),
+                            selected,
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .pt_2()
-                                .child(section_label("NOMBRE DEL ARCHIVO"))
-                                .child(styled_input_box(&self.output_template_input))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1p5()
-                                        .p_3()
-                                        .rounded_lg()
-                                        .bg(rgb(0x0a0a0a))
-                                        .border_1()
-                                        .border_color(rgb(0x202020))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .text_xs()
-                                                .child(
-                                                    div()
-                                                        .text_color(rgb(0x7c7c7c))
-                                                        .child("Ejemplo:"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .font_family(mono_font)
-                                                        .text_color(rgb(0xe5e5e5))
-                                                        .child(preview_name),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .pt_1p5()
-                                                .border_t_1()
-                                                .border_color(rgb(0x1b1b1b))
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1()
-                                                .children(legend_items.into_iter().map(
-                                                    |(token, desc)| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.config.auto_delete_after = period;
+                            this.config.save();
+                            this.run_auto_delete_if_enabled();
+                            this.downloads = load_existing();
+                            cx.notify();
+                        }))
+                    }),
+                );
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        section_card()
+                            .child(section_label("CARPETA DE DESTINO"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(styled_input_box(&self.output_dir_input)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("choose-dir-btn")
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .bg(rgb(0xf2f2f2))
+                                            .hover(|s| s.bg(rgb(0xffffff)))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x0a0a0a))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.choose_download_dir(window, cx);
+                                            }))
+                                            .child(svg_icon(ICON_FOLDER, 14.0, rgb(0x0a0a0a)))
+                                            .child("Elegir carpeta"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .pt_2()
+                                    .child(section_label("NOMBRE DEL ARCHIVO"))
+                                    .child(styled_input_box(&self.output_template_input))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .p_3()
+                                            .rounded_lg()
+                                            .bg(rgb(0x0a0a0a))
+                                            .border_1()
+                                            .border_color(rgb(0x202020))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .text_xs()
+                                                    .child(
                                                         div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap_2()
-                                                            .text_xs()
-                                                            .child(
-                                                                div()
-                                                                    .w(px(110.0))
-                                                                    .font_family(mono_font)
-                                                                    .text_color(rgb(0xc8c8c8))
-                                                                    .child(token),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_color(rgb(0x888888))
-                                                                    .child(desc),
-                                                            )
-                                                    },
-                                                )),
-                                        ),
-                                ),
-                        ),
-                )
+                                                            .text_color(rgb(0x7c7c7c))
+                                                            .child("Ejemplo:"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(mono_font)
+                                                            .text_color(rgb(0xe5e5e5))
+                                                            .child(preview_name),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .pt_1p5()
+                                                    .border_t_1()
+                                                    .border_color(rgb(0x1b1b1b))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .children(legend_items.into_iter().map(
+                                                        |(token, desc)| {
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .text_xs()
+                                                                .child(
+                                                                    div()
+                                                                        .w(px(110.0))
+                                                                        .font_family(mono_font)
+                                                                        .text_color(rgb(0xc8c8c8))
+                                                                        .child(token),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(rgb(0x888888))
+                                                                        .child(desc),
+                                                                )
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        section_card()
+                            .child(section_label("LIMPIEZA AUTOMÁTICA"))
+                            .child(auto_delete_row)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x7c7c7c))
+                                    .child("Borra automáticamente los archivos descargados por la app cuando superan el tiempo elegido."),
+                            ),
+                    )
             }
             SettingsTab::Network => {
                 let cookies_row = div().flex().flex_wrap().gap_1p5().children(
@@ -3427,6 +3487,163 @@ impl DownloadAnyApp {
                     ),
             )
     }
+    fn render_whats_new_modal(
+        &self,
+        release: &ChangelogRelease,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        #[cfg(windows)]
+        let mono_font = "Consolas";
+        #[cfg(not(windows))]
+        let mono_font = "monospace";
+
+        let version_badge = format!("v{}", release.version);
+        let items = release.items.clone();
+
+        div()
+            .id("whats-new-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x000000cc))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dismiss_whats_new(cx);
+            }))
+            .child(
+                div()
+                    .id("whats-new-card")
+                    .w_full()
+                    .max_w(px(520.0))
+                    .rounded_2xl()
+                    .bg(rgb(0x111111))
+                    .border_1()
+                    .border_color(rgb(0x2a2a2a))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3p5()
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_family(mono_font)
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xf5f5f5))
+                                            .child("Qué hay de nuevo"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(rgb(0x1f1f1f))
+                                            .border_1()
+                                            .border_color(rgb(0x323232))
+                                            .font_family(mono_font)
+                                            .text_xs()
+                                            .text_color(rgb(0xd4d4d4))
+                                            .child(version_badge),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("whats-new-close-x")
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded_lg()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0x222222)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_whats_new(cx);
+                                    }))
+                                    .child(svg_icon(ICON_X, 14.0, rgb(0x9a9a9a))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("whats-new-scroll")
+                            .w_full()
+                            .max_h(px(320.0))
+                            .overflow_y_scroll()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .pr_2()
+                                    .children(items.into_iter().map(|entry| {
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_start()
+                                            .gap_2p5()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_sm()
+                                                    .text_color(rgb(0xa0a0a0))
+                                                    .child("•"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_sm()
+                                                    .text_color(rgb(0xd4d4d4))
+                                                    .child(entry),
+                                            )
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("whats-new-ok-btn")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .cursor_pointer()
+                                    .bg(rgb(0xf2f2f2))
+                                    .hover(|s| s.bg(rgb(0xffffff)))
+                                    .font_family(mono_font)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0a0a0a))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_whats_new(cx);
+                                    }))
+                                    .child("Entendido"),
+                            ),
+                    ),
+            )
+    }
 }
 
 fn svg_icon(data: &'static [u8], size_px: f32, color: Rgba) -> impl IntoElement {
@@ -3534,7 +3751,10 @@ fn section_label(text: &'static str) -> impl IntoElement {
 
 impl Render for DownloadAnyApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let whats_new = self.whats_new_modal.clone();
+
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_row()
@@ -3554,5 +3774,8 @@ impl Render for DownloadAnyApp {
                         ActiveView::About => self.render_about_view(cx).into_any_element(),
                     }),
             )
+            .when_some(whats_new, |root, release| {
+                root.child(self.render_whats_new_modal(&release, cx))
+            })
     }
 }

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bundled;
+mod changelog;
 mod config;
 mod cookies;
 mod history;

@@ -27,9 +27,20 @@ val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
     ?: keystoreProps.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
 val releaseKeystoreFile = releaseKeystorePath?.let { rootProject.file(it) }
 
+val syncChangelogAsset by tasks.registering(Copy::class) {
+    from(rootProject.file("../CHANGELOG.md"))
+    into(layout.buildDirectory.dir("generated/changelogAssets"))
+}
+
 android {
     namespace = "io.github.leaandroo.downloadany"
     compileSdk = 35
+
+    sourceSets {
+        getByName("main") {
+            assets.srcDir(layout.buildDirectory.dir("generated/changelogAssets"))
+        }
+    }
 
     defaultConfig {
         applicationId = "io.github.leaandroo.downloadany"
@@ -92,6 +103,12 @@ android {
         jniLibs {
             useLegacyPackaging = true
         }
+    }
+}
+
+tasks.configureEach {
+    if (name == "preBuild" || name.endsWith("Assets") || name.contains("Lint")) {
+        dependsOn(syncChangelogAsset)
     }
 }
 

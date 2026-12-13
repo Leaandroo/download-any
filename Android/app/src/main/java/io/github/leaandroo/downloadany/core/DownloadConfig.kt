@@ -31,6 +31,13 @@ enum class AudioFormat(val label: String, val ytdlpValue: String) {
     Wav("WAV", "wav"),
 }
 
+enum class AutoDeleteAfter(val label: String, val maxAgeMillis: Long?) {
+    Never("Nunca", null),
+    OneDay("1 día", 86_400_000L),
+    OneWeek("1 semana", 7L * 86_400_000L),
+    OneMonth("1 mes", 30L * 86_400_000L),
+}
+
 data class DownloadConfig(
     val mode: DownloadMode = DownloadMode.VideoAndAudio,
     val quality: VideoQuality = VideoQuality.P1080,
@@ -48,4 +55,6 @@ data class DownloadConfig(
     val sponsorblockRemove: Boolean = false,
     val rateLimit: String = "",
     val extraArgs: String = "",
+    val autoDeleteAfter: AutoDeleteAfter = AutoDeleteAfter.Never,
+    val lastSeenChangelogVersion: String = "",
 )

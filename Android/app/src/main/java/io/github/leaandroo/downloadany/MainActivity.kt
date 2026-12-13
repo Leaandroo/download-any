@@ -16,15 +16,20 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderCopy
@@ -120,6 +125,9 @@ class MainActivity : ComponentActivity() {
 
         requestRuntimePermissionsIfNeeded()
         handleShareIntent(intent)
+        if (intent?.getBooleanExtra("show_whats_new", false) == true) {
+            viewModel.showWhatsNewPreview()
+        }
 
         setContent {
             DownloadAnyTheme {
@@ -129,6 +137,7 @@ class MainActivity : ComponentActivity() {
                 val engineState by viewModel.engineState.collectAsStateWithLifecycle()
                 val downloads by viewModel.downloads.collectAsStateWithLifecycle()
                 val downloadsFeedback by viewModel.downloadsFeedback.collectAsStateWithLifecycle()
+                val whatsNewRelease by viewModel.whatsNewRelease.collectAsStateWithLifecycle()
 
                 LaunchedEffect(engineState.downloadStatus) {
                     if (engineState.downloadStatus is DownloadStatus.Success) {
@@ -268,6 +277,82 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                val releaseNotes = whatsNewRelease
+                if (releaseNotes != null) {
+                    AlertDialog(
+                        onDismissRequest = { viewModel.dismissWhatsNew() },
+                        containerColor = CardDark,
+                        shape = RoundedCornerShape(16.dp),
+                        title = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "Qué hay de nuevo",
+                                    color = TextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 18.sp,
+                                )
+                                Text(
+                                    text = "v${releaseNotes.version}",
+                                    color = TextMuted,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                        },
+                        text = {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 320.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                releaseNotes.items.forEach { entry ->
+                                    Row(
+                                        verticalAlignment = Alignment.Top,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .padding(top = 6.dp)
+                                                .size(5.dp)
+                                                .clip(CircleShape)
+                                                .background(TextPrimary),
+                                        )
+                                        Text(
+                                            text = entry,
+                                            color = Color(0xFFD4D4D4),
+                                            fontSize = 13.sp,
+                                            lineHeight = 18.sp,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = { viewModel.dismissWhatsNew() },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PillWhite,
+                                    contentColor = OnPillWhite,
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text(
+                                    text = "Entendido",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                )
+                            }
+                        },
+                    )
+                }
+
                 val errorStatus = engineState.downloadStatus as? DownloadStatus.Error
                 if (errorStatus != null && !errorStatus.isCancelled) {
                     val bodyText = if (errorStatus.errorLogSaved) {
@@ -321,6 +406,9 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleShareIntent(intent)
+        if (intent.getBooleanExtra("show_whats_new", false)) {
+            viewModel.showWhatsNewPreview()
+        }
     }
 
     private fun requestRuntimePermissionsIfNeeded() {

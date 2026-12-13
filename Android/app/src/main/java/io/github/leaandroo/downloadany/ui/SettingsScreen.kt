@@ -56,6 +56,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.leaandroo.downloadany.core.AudioFormat
+import io.github.leaandroo.downloadany.core.AutoDeleteAfter
 import io.github.leaandroo.downloadany.core.CookiesManager
 import io.github.leaandroo.downloadany.core.DownloadConfig
 import io.github.leaandroo.downloadany.core.DownloadMode
@@ -447,6 +448,32 @@ fun SettingsScreen(
                             }
                         }
                     }
+                }
+
+                SettingsCard {
+                    SectionLabel("LIMPIEZA AUTOMÁTICA")
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AutoDeleteAfter.entries.forEach { period ->
+                            PillOptionButton(
+                                label = period.label,
+                                selected = config.autoDeleteAfter == period,
+                                onClick = {
+                                    onUpdateConfig { it.copy(autoDeleteAfter = period) }
+                                },
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Borra automáticamente los archivos descargados por la app cuando superan el tiempo elegido.",
+                        color = TextMuted,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
                 }
             }
 

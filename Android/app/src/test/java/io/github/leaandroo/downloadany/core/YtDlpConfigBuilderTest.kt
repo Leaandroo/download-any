@@ -329,4 +329,47 @@ class YtDlpConfigBuilderTest {
             ).getOrThrow(),
         )
     }
+
+    @Test
+    fun parsesLatestChangelogSectionAndFiltersExpiredDownloads() {
+        val sample = """
+            # Novedades
+
+            ## v0.4.0
+            - Cambio uno.
+            * Cambio dos.
+
+            ## 0.3.1
+            - Cambio viejo.
+        """.trimIndent()
+        val parsed = ChangelogParser.parseLatestRelease(sample)
+        assertEquals("0.4.0", parsed?.version)
+        assertEquals(listOf("Cambio uno.", "Cambio dos."), parsed?.items)
+
+        val now = 10_000_000_000L
+        val oldItem = DownloadHistoryItem(
+            id = "old",
+            uriString = "file:///tmp/old.mp4",
+            fileName = "old.mp4",
+            sizeBytes = 100L,
+            mimeType = "video/mp4",
+            platform = "YouTube",
+            downloadedAtMillis = now - 90_000_000L,
+        )
+        val freshItem = DownloadHistoryItem(
+            id = "fresh",
+            uriString = "file:///tmp/fresh.mp4",
+            fileName = "fresh.mp4",
+            sizeBytes = 100L,
+            mimeType = "video/mp4",
+            platform = "YouTube",
+            downloadedAtMillis = now - 3_600_000L,
+        )
+        val expired = DownloadHistoryStore.filterExpiredItems(
+            items = listOf(oldItem, freshItem),
+            maxAgeMillis = AutoDeleteAfter.OneDay.maxAgeMillis!!,
+            nowMillis = now,
+        )
+        assertEquals(listOf(oldItem), expired)
+    }
 }

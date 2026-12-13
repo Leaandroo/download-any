@@ -174,6 +174,37 @@ impl CookiesBrowser {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AutoDeleteAfter {
+    #[default]
+    Never,
+    OneDay,
+    OneWeek,
+    OneMonth,
+}
+
+impl AutoDeleteAfter {
+    pub const ALL: &'static [Self] = &[Self::Never, Self::OneDay, Self::OneWeek, Self::OneMonth];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Never => "Nunca",
+            Self::OneDay => "1 día",
+            Self::OneWeek => "1 semana",
+            Self::OneMonth => "1 mes",
+        }
+    }
+
+    pub fn max_age_secs(self) -> Option<u64> {
+        match self {
+            Self::Never => None,
+            Self::OneDay => Some(86_400),
+            Self::OneWeek => Some(7 * 86_400),
+            Self::OneMonth => Some(30 * 86_400),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadConfig {
     pub mode: DownloadMode,
@@ -194,6 +225,10 @@ pub struct DownloadConfig {
     pub cookies_file: String,
     pub rate_limit: String,
     pub extra_args: String,
+    #[serde(default)]
+    pub auto_delete_after: AutoDeleteAfter,
+    #[serde(default)]
+    pub last_seen_changelog_version: String,
 }
 
 impl Default for DownloadConfig {
@@ -220,6 +255,8 @@ impl Default for DownloadConfig {
             cookies_file: String::new(),
             rate_limit: String::new(),
             extra_args: String::new(),
+            auto_delete_after: AutoDeleteAfter::Never,
+            last_seen_changelog_version: String::new(),
         }
     }
 }

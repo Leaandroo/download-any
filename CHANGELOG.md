@@ -1,0 +1,15 @@
+# Novedades
+
+## 0.4.0
+- Nueva pestaña Descargas.
+- Soporte para descargar GIFs
+- Opción de borrado automático de descargas pasados 1 día, 1 semana o 1 mes.
+- Ventana de novedades al abrir la aplicación por primera vez tras una actualización.
+
+## 0.3.1
+- Inicio de sesión integrado y mejoras en el manejo de cookies para contenido privado.
+- Mensajes de error traducidos y más claros.
+
+## 0.3.0
+- Lanzamiento de la versión nativa para Android.
+- Actualizador integrado para la aplicación y el motor interno.
