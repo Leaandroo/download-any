@@ -156,7 +156,7 @@ fun AboutScreen(
                         )
                     }
                     Text(
-                        text = "v0.3.1",
+                        text = "v0.4.0",
                         color = TextMuted,
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,

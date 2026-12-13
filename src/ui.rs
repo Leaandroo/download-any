@@ -3369,7 +3369,7 @@ impl DownloadAnyApp {
                                             .font_family(mono_font)
                                             .text_xs()
                                             .text_color(rgb(0x7c7c7c))
-                                            .child("v0.3.1"),
+                                            .child("v0.4.0"),
                                     ),
                             )
                             .child(

@@ -1,6 +1,6 @@
 [package]
 name = "download-any"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 description = "Self-contained local GPUI desktop wrapper for yt-dlp with bundled yt-dlp and ffmpeg"
 
