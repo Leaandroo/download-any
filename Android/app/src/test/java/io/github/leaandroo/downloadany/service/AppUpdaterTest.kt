@@ -71,4 +71,30 @@ class AppUpdaterTest {
 
         assertNull(parseSha256ForAsset(sums, "download-any-android.apk"))
     }
+
+    @Test
+    fun parseDotVersion_handlesYtDlpAndMultiSegmentFormats() {
+        assertEquals(listOf(2026, 3, 13), parseDotVersion("2026.03.13"))
+        assertEquals(listOf(2026, 3, 13, 1), parseDotVersion("2026.03.13.1"))
+        assertEquals(listOf(2026, 2, 4), parseDotVersion("v2026.02.04"))
+        assertEquals(listOf(2026, 3, 13), parseDotVersion("2026.03.13-nightly"))
+        assertNull(parseDotVersion(""))
+        assertNull(parseDotVersion("2026"))
+        assertNull(parseDotVersion("2026.xx.13"))
+    }
+
+    @Test
+    fun isNewerYtDlpVersion_comparesProperly() {
+        assertTrue(isNewerYtDlpVersion("2026.02.04", "2026.03.13"))
+        assertTrue(isNewerYtDlpVersion("2025.12.08", "2026.01.01"))
+        assertTrue(isNewerYtDlpVersion("2026.03.13", "2026.03.13.1"))
+        assertTrue(isNewerYtDlpVersion("2026.03.13", "2026.03.14"))
+
+        assertFalse(isNewerYtDlpVersion("2026.03.13", "2026.03.13"))
+        assertFalse(isNewerYtDlpVersion("2026.03.13", "2026.3.13"))
+        assertFalse(isNewerYtDlpVersion("2026.03.14", "2026.03.13"))
+        assertFalse(isNewerYtDlpVersion("2026.03.13.1", "2026.03.13"))
+        assertFalse(isNewerYtDlpVersion("", "2026.03.13"))
+        assertFalse(isNewerYtDlpVersion("2026.03.13", "invalid"))
+    }
 }

@@ -193,6 +193,7 @@ pub fn build_ytdlp_args(
 ) -> Vec<String> {
     let mut args = vec![
         "--newline".to_string(),
+        "--no-quiet".to_string(),
         "--progress".to_string(),
         "--progress-template".to_string(),
         "download:PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress._total_bytes_estimate_str)s".to_string(),
@@ -402,11 +403,37 @@ pub fn split_shell_args(input: &str) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadStage {
+    pub title: String,
+    pub detail: String,
+    pub is_determinate: bool,
+}
+
+impl DownloadStage {
+    pub fn new(
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        is_determinate: bool,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            detail: detail.into(),
+            is_determinate,
+        }
+    }
+
+    pub fn preparing() -> Self {
+        Self::new("Preparando descarga", "Iniciando el proceso...", false)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DownloadEvent {
     Started {
         command_preview: String,
     },
+    Stage(DownloadStage),
     Progress {
         percent: f32,
         speed: String,
@@ -419,6 +446,280 @@ pub enum DownloadEvent {
         success: bool,
         message: String,
     },
+}
+
+/// Maps raw yt-dlp stdout/stderr status lines into clear Rioplatense Spanish download stages.
+pub fn parse_download_stage(line: &str, is_audio_only: bool) -> Option<DownloadStage> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    if trimmed.starts_with("[Merger]") {
+        return Some(DownloadStage::new(
+            "Uniendo archivos",
+            "Uniendo video y audio...",
+            false,
+        ));
+    }
+
+    if trimmed.starts_with("[VideoRemuxer]") {
+        return Some(DownloadStage::new(
+            "Empaquetando video",
+            "Ajustando el formato del video...",
+            false,
+        ));
+    }
+
+    if trimmed.starts_with("[VideoConvertor]") {
+        if lower.contains("gif") {
+            return Some(DownloadStage::new(
+                "Convirtiendo a GIF",
+                "Generando animación GIF...",
+                false,
+            ));
+        }
+        return Some(DownloadStage::new(
+            "Convirtiendo video",
+            "Convirtiendo formato de video...",
+            false,
+        ));
+    }
+
+    if trimmed.starts_with("[ExtractAudio]") {
+        return Some(DownloadStage::new(
+            "Convirtiendo audio",
+            "Extrayendo y convirtiendo el audio...",
+            false,
+        ));
+    }
+
+    if trimmed.starts_with("[SponsorBlock]") || trimmed.starts_with("[ModifyChapters]") {
+        return Some(DownloadStage::new(
+            "Quitando segmentos",
+            "Eliminando segmentos patrocinados...",
+            false,
+        ));
+    }
+
+    if trimmed.starts_with("[EmbedSubtitle]") {
+        return Some(DownloadStage::new(
+            "Incrustando subtítulos",
+            "Agregando subtítulos al video...",
+            false,
+        ));
+    }
+
+    if trimmed.starts_with("[ThumbnailsConvertor]") || trimmed.starts_with("[EmbedThumbnail]") {
+        return Some(DownloadStage::new(
+            "Incrustando portada",
+            "Agregando imagen de portada...",
+            false,
+        ));
+    }
+
+    if trimmed.starts_with("[Metadata]") {
+        return Some(DownloadStage::new(
+            "Guardando metadatos",
+            "Agregando información del archivo...",
+            false,
+        ));
+    }
+
+    if trimmed.starts_with("[Fixup") {
+        return Some(DownloadStage::new(
+            "Ajustando archivo",
+            "Corrigiendo el contenedor final...",
+            false,
+        ));
+    }
+
+    if trimmed.starts_with("[MoveFiles]") {
+        return Some(DownloadStage::new(
+            "Guardando archivo",
+            "Guardando en la carpeta de descargas...",
+            false,
+        ));
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("[download]") {
+        let rest = rest.trim();
+        if let Some(dest) = rest.strip_prefix("Destination:") {
+            let dest_path = dest.trim();
+            let dest_lower = dest_path.to_ascii_lowercase();
+            let ext = Path::new(dest_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            if matches!(ext.as_deref(), Some("vtt" | "srt" | "ass" | "lrc")) {
+                return Some(DownloadStage::new(
+                    "Descargando subtítulos",
+                    "Descargando subtítulos...",
+                    false,
+                ));
+            }
+            if matches!(ext.as_deref(), Some("jpg" | "jpeg" | "png" | "webp")) {
+                return Some(DownloadStage::new(
+                    "Descargando portada",
+                    "Descargando miniatura...",
+                    false,
+                ));
+            }
+            let is_audio_ext = matches!(
+                ext.as_deref(),
+                Some("m4a" | "mp3" | "opus" | "ogg" | "wav" | "flac" | "aac" | "weba")
+            );
+            let is_known_yt_audio_fmt = [
+                ".f233.mp4",
+                ".f234.mp4",
+                ".f249.webm",
+                ".f250.webm",
+                ".f251.webm",
+                ".f139.m4a",
+                ".f140.m4a",
+                ".f141.m4a",
+                ".f256.m4a",
+                ".f258.m4a",
+                ".f599.m4a",
+                ".f600.webm",
+            ]
+            .iter()
+            .any(|suffix| dest_lower.ends_with(suffix));
+
+            if is_audio_only || is_audio_ext || is_known_yt_audio_fmt {
+                return Some(DownloadStage::new(
+                    "Descargando audio",
+                    "Descargando pista de audio...",
+                    true,
+                ));
+            }
+            return Some(DownloadStage::new(
+                "Descargando video",
+                "Descargando video...",
+                true,
+            ));
+        }
+
+        if let Some(item_rest) = rest.strip_prefix("Downloading item ") {
+            let parts: Vec<&str> = item_rest.split_whitespace().collect();
+            if parts.len() >= 3 && parts[1].eq_ignore_ascii_case("of") {
+                return Some(DownloadStage::new(
+                    "Descargando playlist",
+                    format!("Elemento {} de {}", parts[0], parts[2]),
+                    false,
+                ));
+            }
+        }
+
+        if lower.contains("has already been downloaded") {
+            return Some(DownloadStage::new(
+                "Verificando archivo",
+                "El archivo ya estaba descargado",
+                false,
+            ));
+        }
+
+        return None;
+    }
+
+    if trimmed.starts_with("[info]") {
+        if lower.contains("thumbnail") {
+            return Some(DownloadStage::new(
+                "Descargando portada",
+                "Descargando miniatura...",
+                false,
+            ));
+        }
+        if lower.contains("subtitle") {
+            return Some(DownloadStage::new(
+                "Descargando subtítulos",
+                "Descargando subtítulos...",
+                false,
+            ));
+        }
+        if lower.contains("testing format") {
+            return Some(DownloadStage::new(
+                "Preparando descarga",
+                "Verificando formatos disponibles...",
+                false,
+            ));
+        }
+        if lower.contains("downloading") {
+            return Some(DownloadStage::new(
+                "Preparando descarga",
+                "Seleccionando la mejor calidad...",
+                false,
+            ));
+        }
+        return None;
+    }
+
+    if trimmed.starts_with("[hlsnative]") {
+        return Some(DownloadStage::new(
+            "Preparando transmisión",
+            "Obteniendo segmentos del video...",
+            false,
+        ));
+    }
+
+    if lower.contains("solving js challenges") {
+        return Some(DownloadStage::new(
+            "Verificando enlace",
+            "Resolviendo verificación de YouTube...",
+            false,
+        ));
+    }
+
+    if let Some(after_open) = trimmed.strip_prefix('[')
+        && let Some(close_idx) = after_open.find(']')
+    {
+        let tag = after_open[..close_idx].to_ascii_lowercase();
+        let body = after_open[close_idx + 1..].to_ascii_lowercase();
+        let is_known_extractor = [
+            "youtube",
+            "twitter",
+            "instagram",
+            "generic",
+            "tiktok",
+            "facebook",
+            "reddit",
+            "twitch",
+            "vimeo",
+            "soundcloud",
+            "threads",
+            "bluesky",
+        ]
+        .iter()
+        .any(|name| tag == *name || tag.starts_with(&format!("{name}:")));
+
+        let is_generic_analysis = !tag.is_empty()
+            && !matches!(tag.as_str(), "download" | "info" | "debug")
+            && [
+                "extracting url",
+                "downloading webpage",
+                "downloading api",
+                "downloading player",
+                "downloading tv client",
+                "downloading m3u8",
+                "downloading json",
+            ]
+            .iter()
+            .any(|needle| body.contains(needle));
+
+        if is_known_extractor || is_generic_analysis {
+            if tag == "twitter" && body.contains("playlist") {
+                return None;
+            }
+            return Some(DownloadStage::new(
+                "Analizando enlace",
+                "Obteniendo información del video...",
+                false,
+            ));
+        }
+    }
+
+    None
 }
 
 /// Parses a `PROG|percent|speed|eta|total` line emitted by our `--progress-template`.
@@ -542,6 +843,76 @@ impl CancelHandle {
     }
 }
 
+/// Extracts `(base_status_url, media_index)` from a Twitter URL pointing to `/status/<id>/video/<N>`.
+pub fn extract_twitter_media_index(url: &str) -> Option<(String, u32)> {
+    if DetectedPlatform::detect(url) != DetectedPlatform::Twitter {
+        return None;
+    }
+    let parsed = Url::parse(url).ok()?;
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segments.len() < 4 {
+        return None;
+    }
+    let status_pos = segments
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case("status") || s.eq_ignore_ascii_case("statuses"))?;
+    if status_pos + 3 >= segments.len() {
+        return None;
+    }
+    let status_id = segments[status_pos + 1];
+    if !status_id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if !segments[status_pos + 2].eq_ignore_ascii_case("video") {
+        return None;
+    }
+    let idx: u32 = segments[status_pos + 3].parse().ok()?;
+    if idx == 0 {
+        return None;
+    }
+    let mut base = parsed.clone();
+    base.set_query(None);
+    base.set_fragment(None);
+    let new_path = format!("/{}", segments[..=status_pos + 1].join("/"));
+    base.set_path(&new_path);
+    Some((base.to_string(), idx))
+}
+
+/// Returns `Some((stripped_url, media_index))` when yt-dlp's `--no-playlist` + `/video/<N>` path
+/// falsely rejects a multi-GIF/multi-media Twitter post with `"Media #<N> is not a video"`.
+pub fn should_retry_twitter_media_index(
+    platform: DetectedPlatform,
+    url: &str,
+    logs: &[String],
+) -> Option<(String, u32)> {
+    if platform != DetectedPlatform::Twitter {
+        return None;
+    }
+    let combined = logs.join("\n").to_ascii_lowercase();
+    if !combined.contains("is not a video") {
+        return None;
+    }
+    extract_twitter_media_index(url)
+}
+
+/// Returns true when a YouTube download failed with a transient HTTP 403 Forbidden
+/// (and not an auth/age/private error) and should be automatically retried once with fresh extraction.
+pub fn should_retry_youtube_403(platform: DetectedPlatform, logs: &[String]) -> bool {
+    if platform != DetectedPlatform::YouTube {
+        return false;
+    }
+    let combined = logs.join("\n").to_ascii_lowercase();
+    if !combined.contains("http error 403") {
+        return false;
+    }
+    let is_auth_or_restricted = combined.contains("sign in")
+        || combined.contains("age-restricted")
+        || combined.contains("private video")
+        || combined.contains("members-only")
+        || combined.contains("login required");
+    !is_auth_or_restricted
+}
+
 /// Translates raw yt-dlp error logs into clear, human-friendly Rioplatense Spanish messages.
 pub fn classify_download_error(logs: &[String]) -> String {
     let combined = logs.join("\n").to_ascii_lowercase();
@@ -608,6 +979,7 @@ pub fn classify_download_error(logs: &[String]) -> String {
     if combined.contains("unsupported url")
         || combined.contains("no video formats found")
         || combined.contains("there is no video in this tweet")
+        || combined.contains("is not a video")
     {
         return "No se encontró ningún video descargable en ese enlace.".to_string();
     }
@@ -762,6 +1134,8 @@ pub fn start_download(
     let cancelled = cancel_handle.cancelled.clone();
 
     std::thread::spawn(move || {
+        let _ = tx.send(DownloadEvent::Stage(DownloadStage::preparing()));
+
         let url = match normalize_url(&raw_url) {
             Ok(u) => u,
             Err(err) => {
@@ -790,6 +1164,13 @@ pub fn start_download(
         }
 
         // Handle direct `.gif` URLs and Tenor/Giphy pages directly (yt-dlp rejects `image/gif`).
+        if is_direct_gif_url(&url) || is_gif_page_host(&url) {
+            let _ = tx.send(DownloadEvent::Stage(DownloadStage::new(
+                "Analizando enlace",
+                "Buscando animación GIF...",
+                false,
+            )));
+        }
         if let Some(direct_gif_url) = resolve_direct_gif_url(&url) {
             let preview = format!("curl -fsSL {direct_gif_url}");
             let _ = tx.send(DownloadEvent::Started {
@@ -805,6 +1186,11 @@ pub fn start_download(
             }
 
             let dest_path = build_unique_gif_path(&target_dir, &direct_gif_url);
+            let _ = tx.send(DownloadEvent::Stage(DownloadStage::new(
+                "Descargando GIF",
+                "Descargando animación...",
+                false,
+            )));
             let _ = tx.send(DownloadEvent::Log(format!(
                 "Descargando GIF directo en {}...",
                 dest_path.display()
@@ -887,188 +1273,304 @@ pub fn start_download(
             command_preview: preview.clone(),
         });
 
-        if cancelled.load(Ordering::SeqCst) {
-            let _ = tx.send(DownloadEvent::Finished {
-                success: false,
-                message: "Descarga cancelada.".to_string(),
-            });
-            return;
-        }
+        let platform = DetectedPlatform::detect(&url);
+        let platform_label = platform.label();
+        let is_audio_only = effective_config.mode == DownloadMode::AudioOnly;
+        let mut current_args = args;
 
-        let mut cmd = hidden_command(&runtime.ytdlp_path);
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(err) => {
+        for attempt in 0..2u8 {
+            if cancelled.load(Ordering::SeqCst) {
                 let _ = tx.send(DownloadEvent::Finished {
                     success: false,
-                    message: format!("No se pudo ejecutar yt-dlp empaquetado: {err}"),
+                    message: "Descarga cancelada.".to_string(),
                 });
                 return;
             }
-        };
 
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+            let mut cmd = hidden_command(&runtime.ytdlp_path);
+            cmd.args(&current_args)
+                .env("PYTHONUNBUFFERED", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
 
-        {
-            if let Ok(mut guard) = child_slot.lock() {
-                if cancelled.load(Ordering::SeqCst) {
-                    #[cfg(windows)]
-                    {
-                        let pid = child.id().to_string();
-                        let _ = hidden_command(Path::new("taskkill"))
-                            .args(["/PID", &pid, "/T", "/F"])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = tx.send(DownloadEvent::Finished {
+                        success: false,
+                        message: format!("No se pudo ejecutar yt-dlp empaquetado: {err}"),
+                    });
+                    return;
+                }
+            };
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+
+            {
+                if let Ok(mut guard) = child_slot.lock() {
+                    if cancelled.load(Ordering::SeqCst) {
+                        #[cfg(windows)]
+                        {
+                            let pid = child.id().to_string();
+                            let _ = hidden_command(Path::new("taskkill"))
+                                .args(["/PID", &pid, "/T", "/F"])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = tx.send(DownloadEvent::Finished {
+                            success: false,
+                            message: "Descarga cancelada.".to_string(),
+                        });
+                        return;
                     }
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    *guard = Some(child);
+                }
+            }
+
+            // Read stderr in a helper thread so pipes never deadlock
+            let tx_err = tx.clone();
+            let err_thread = std::thread::spawn(move || -> Vec<String> {
+                let mut lines = Vec::new();
+                if let Some(stderr) = stderr {
+                    for_each_line_lossy(stderr, |line| {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            if let Some(stage) = parse_download_stage(trimmed, is_audio_only) {
+                                let _ = tx_err.send(DownloadEvent::Stage(stage));
+                            }
+                            let s = trimmed.to_string();
+                            let _ = tx_err.send(DownloadEvent::Log(s.clone()));
+                            lines.push(s);
+                        }
+                    });
+                }
+                lines
+            });
+
+            let mut collected_logs = Vec::new();
+            let mut detected_twitter_gif = false;
+            let mut deferred_gif_files: Vec<PathBuf> = Vec::new();
+            if let Some(stdout) = stdout {
+                for_each_line_lossy(stdout, |line| {
+                    if let Some(is_gif) = parse_media_url_is_twitter_gif(line) {
+                        if is_gif {
+                            detected_twitter_gif = true;
+                        }
+                    } else if let Some(saved_path) = parse_saved_file_line(line) {
+                        if detected_twitter_gif {
+                            deferred_gif_files.push(saved_path);
+                        } else {
+                            crate::history::record_download(&saved_path, &url, platform_label);
+                            let _ = tx.send(DownloadEvent::FileSaved(saved_path));
+                        }
+                    } else if let Some((percent, speed, eta, total)) = parse_progress_line(line) {
+                        let _ = tx.send(DownloadEvent::Progress {
+                            percent,
+                            speed,
+                            eta,
+                            total,
+                        });
+                    } else {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            if let Some(stage) = parse_download_stage(trimmed, is_audio_only) {
+                                let _ = tx.send(DownloadEvent::Stage(stage));
+                            }
+                            let s = trimmed.to_string();
+                            let _ = tx.send(DownloadEvent::Log(s.clone()));
+                            collected_logs.push(s);
+                        }
+                    }
+                });
+            }
+
+            if let Ok(err_lines) = err_thread.join() {
+                collected_logs.extend(err_lines);
+            }
+
+            let exit_status = child_slot
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take())
+                .and_then(|mut c| c.wait().ok());
+
+            if cancelled.load(Ordering::SeqCst) {
+                let _ = tx.send(DownloadEvent::Finished {
+                    success: false,
+                    message: "Descarga cancelada.".to_string(),
+                });
+                return;
+            }
+
+            match exit_status {
+                Some(status) if status.success() => {
+                    for saved_path in deferred_gif_files {
+                        let already_gif = saved_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("gif"))
+                            .unwrap_or(false);
+                        let final_path = if already_gif {
+                            saved_path
+                        } else {
+                            let _ = tx.send(DownloadEvent::Stage(DownloadStage::new(
+                                "Convirtiendo a GIF",
+                                "Generando animación GIF...",
+                                false,
+                            )));
+                            let _ = tx.send(DownloadEvent::Log(
+                                "GIF de Twitter detectado: convirtiendo automáticamente a .gif..."
+                                    .to_string(),
+                            ));
+                            match convert_video_to_gif(&runtime.ffmpeg_dir, &saved_path) {
+                                Ok(gif_path) => gif_path,
+                                Err(err) => {
+                                    let _ = tx.send(DownloadEvent::Log(format!(
+                                        "Aviso: no se pudo convertir a GIF ({err}), se conserva el archivo original."
+                                    )));
+                                    saved_path
+                                }
+                            }
+                        };
+                        crate::history::record_download(&final_path, &url, platform_label);
+                        let _ = tx.send(DownloadEvent::FileSaved(final_path));
+                    }
+                    let _ = tx.send(DownloadEvent::Finished {
+                        success: true,
+                        message: "¡Descarga completada!".to_string(),
+                    });
+                    return;
+                }
+                Some(status) => {
+                    if attempt == 0 && should_retry_youtube_403(platform, &collected_logs) {
+                        let _ = tx.send(DownloadEvent::Stage(DownloadStage::new(
+                            "Reintentando descarga",
+                            "YouTube rechazó la conexión, reintentando automáticamente...",
+                            false,
+                        )));
+                        let _ = tx.send(DownloadEvent::Log(
+                            "YouTube devolvió HTTP 403; reintentando automáticamente con una extracción nueva..."
+                                .to_string(),
+                        ));
+                        for _ in 0..15 {
+                            if cancelled.load(Ordering::SeqCst) {
+                                let _ = tx.send(DownloadEvent::Finished {
+                                    success: false,
+                                    message: "Descarga cancelada.".to_string(),
+                                });
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        let insert_pos = current_args.len().saturating_sub(1);
+                        current_args.insert(insert_pos, "--no-cache-dir".to_string());
+                        continue;
+                    }
+                    if attempt == 0
+                        && let Some((stripped_url, media_index)) =
+                            should_retry_twitter_media_index(platform, &url, &collected_logs)
+                    {
+                        let _ = tx.send(DownloadEvent::Stage(DownloadStage::new(
+                            "Reintentando descarga",
+                            format!("Obteniendo el archivo #{media_index} de la publicación..."),
+                            false,
+                        )));
+                        let _ = tx.send(DownloadEvent::Log(format!(
+                            "Reintentando publicación múltiple de Twitter seleccionando el elemento #{media_index}..."
+                        )));
+                        let mut retry_cfg = effective_config.clone();
+                        retry_cfg.no_playlist = false;
+                        let mut retry_args = build_ytdlp_args(
+                            &stripped_url,
+                            &retry_cfg,
+                            &runtime.ffmpeg_dir,
+                            runtime.qjs_path.as_deref(),
+                        );
+                        let insert_pos = retry_args.len().saturating_sub(1);
+                        retry_args.insert(insert_pos, "--playlist-items".to_string());
+                        retry_args.insert(insert_pos + 1, media_index.to_string());
+                        current_args = retry_args;
+                        continue;
+                    }
+                    let msg = if status.code().is_some() {
+                        let attempt_preview = format!("yt-dlp {}", current_args.join(" "));
+                        let log_body = format!(
+                            "Download Any - Registro de error\nURL: {url}\nComando: $ {attempt_preview}\n----------------------------------------\n{}\n",
+                            collected_logs.join("\n")
+                        );
+                        let _ = std::fs::write(target_dir.join("error-log.txt"), log_body);
+                        classify_download_error(&collected_logs)
+                    } else {
+                        "Descarga cancelada.".to_string()
+                    };
+                    let _ = tx.send(DownloadEvent::Finished {
+                        success: false,
+                        message: msg,
+                    });
+                    return;
+                }
+                None => {
                     let _ = tx.send(DownloadEvent::Finished {
                         success: false,
                         message: "Descarga cancelada.".to_string(),
                     });
                     return;
                 }
-                *guard = Some(child);
-            }
-        }
-
-        // Read stderr in a helper thread so pipes never deadlock
-        let tx_err = tx.clone();
-        let err_thread = std::thread::spawn(move || -> Vec<String> {
-            let mut lines = Vec::new();
-            if let Some(stderr) = stderr {
-                for_each_line_lossy(stderr, |line| {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        let s = trimmed.to_string();
-                        let _ = tx_err.send(DownloadEvent::Log(s.clone()));
-                        lines.push(s);
-                    }
-                });
-            }
-            lines
-        });
-
-        let platform_label = DetectedPlatform::detect(&url).label();
-        let mut collected_logs = Vec::new();
-        let mut detected_twitter_gif = false;
-        let mut deferred_gif_files: Vec<PathBuf> = Vec::new();
-        if let Some(stdout) = stdout {
-            for_each_line_lossy(stdout, |line| {
-                if let Some(is_gif) = parse_media_url_is_twitter_gif(line) {
-                    if is_gif {
-                        detected_twitter_gif = true;
-                    }
-                } else if let Some(saved_path) = parse_saved_file_line(line) {
-                    if detected_twitter_gif {
-                        deferred_gif_files.push(saved_path);
-                    } else {
-                        crate::history::record_download(&saved_path, &url, platform_label);
-                        let _ = tx.send(DownloadEvent::FileSaved(saved_path));
-                    }
-                } else if let Some((percent, speed, eta, total)) = parse_progress_line(line) {
-                    let _ = tx.send(DownloadEvent::Progress {
-                        percent,
-                        speed,
-                        eta,
-                        total,
-                    });
-                } else {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        let s = trimmed.to_string();
-                        let _ = tx.send(DownloadEvent::Log(s.clone()));
-                        collected_logs.push(s);
-                    }
-                }
-            });
-        }
-
-        if let Ok(err_lines) = err_thread.join() {
-            collected_logs.extend(err_lines);
-        }
-
-        let exit_status = child_slot
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
-            .and_then(|mut c| c.wait().ok());
-
-        if cancelled.load(Ordering::SeqCst) {
-            let _ = tx.send(DownloadEvent::Finished {
-                success: false,
-                message: "Descarga cancelada.".to_string(),
-            });
-            return;
-        }
-
-        match exit_status {
-            Some(status) if status.success() => {
-                for saved_path in deferred_gif_files {
-                    let already_gif = saved_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("gif"))
-                        .unwrap_or(false);
-                    let final_path = if already_gif {
-                        saved_path
-                    } else {
-                        let _ = tx.send(DownloadEvent::Log(
-                            "GIF de Twitter detectado: convirtiendo automáticamente a .gif..."
-                                .to_string(),
-                        ));
-                        match convert_video_to_gif(&runtime.ffmpeg_dir, &saved_path) {
-                            Ok(gif_path) => gif_path,
-                            Err(err) => {
-                                let _ = tx.send(DownloadEvent::Log(format!(
-                                    "Aviso: no se pudo convertir a GIF ({err}), se conserva el archivo original."
-                                )));
-                                saved_path
-                            }
-                        }
-                    };
-                    crate::history::record_download(&final_path, &url, platform_label);
-                    let _ = tx.send(DownloadEvent::FileSaved(final_path));
-                }
-                let _ = tx.send(DownloadEvent::Finished {
-                    success: true,
-                    message: "¡Descarga completada!".to_string(),
-                });
-            }
-            Some(status) => {
-                let msg = if status.code().is_some() {
-                    let log_body = format!(
-                        "Download Any - Registro de error\nURL: {url}\nComando: $ {preview}\n----------------------------------------\n{}\n",
-                        collected_logs.join("\n")
-                    );
-                    let _ = std::fs::write(target_dir.join("error-log.txt"), log_body);
-                    classify_download_error(&collected_logs)
-                } else {
-                    "Descarga cancelada.".to_string()
-                };
-                let _ = tx.send(DownloadEvent::Finished {
-                    success: false,
-                    message: msg,
-                });
-            }
-            None => {
-                let _ = tx.send(DownloadEvent::Finished {
-                    success: false,
-                    message: "Descarga cancelada.".to_string(),
-                });
             }
         }
     });
 
     cancel_handle
+}
+
+const YTDLP_LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+
+/// Parses a dot-separated numeric yt-dlp version string (e.g. `2026.03.13` or `2026.03.13.1`).
+pub fn parse_ytdlp_version(raw: &str) -> Option<Vec<u32>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+
+    let mut segments = Vec::new();
+    for part in without_v.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        segments.push(part.parse::<u32>().ok()?);
+    }
+
+    if segments.len() < 2 {
+        return None;
+    }
+    Some(segments)
+}
+
+/// Returns true when `remote` yt-dlp version is strictly newer than `current`.
+pub fn is_newer_ytdlp_version(current: &str, remote: &str) -> bool {
+    let (Some(cur), Some(rem)) = (parse_ytdlp_version(current), parse_ytdlp_version(remote)) else {
+        return false;
+    };
+    let len = cur.len().max(rem.len());
+    for i in 0..len {
+        let c = cur.get(i).copied().unwrap_or(0);
+        let r = rem.get(i).copied().unwrap_or(0);
+        if r != c {
+            return r > c;
+        }
+    }
+    false
 }
 
 /// Queries the bundled yt-dlp version string (runs completely locally).
@@ -1083,6 +1585,18 @@ pub fn query_bundled_version(runtime: &BundledRuntime) -> String {
             (!s.is_empty()).then_some(s)
         })
         .unwrap_or_else(|| "desconocida".to_string())
+}
+
+/// Lightweight, read-only startup check for whether a newer yt-dlp release exists on GitHub.
+/// Never modifies any binary, and silently returns `None` on any error.
+pub fn check_ytdlp_update_available(runtime: &BundledRuntime) -> Option<String> {
+    let current = query_bundled_version(runtime);
+    let latest = crate::updater::fetch_latest_github_tag(YTDLP_LATEST_RELEASE_API)?;
+    if is_newer_ytdlp_version(&current, &latest) {
+        Some(latest)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1329,6 +1843,7 @@ mod tests {
         let ffmpeg_dir = PathBuf::from("/tmp/bundled-runtime/bin");
         let qjs = PathBuf::from("/tmp/bundled-runtime/qjs");
         let args = build_ytdlp_args("https://youtu.be/abc", &cfg, &ffmpeg_dir, Some(&qjs));
+        assert!(args.contains(&"--no-quiet".to_string()));
         assert!(args.contains(&"--ffmpeg-location".to_string()));
         assert!(args.contains(&"/tmp/bundled-runtime/bin".to_string()));
         assert!(args.contains(&"--no-js-runtimes".to_string()));
@@ -1567,5 +2082,305 @@ mod tests {
 
         let yt_args = build_ytdlp_args("https://youtu.be/abc", &cfg, &ffmpeg_dir, None);
         assert!(!yt_args.iter().any(|a| a.starts_with("before_dl:MEDIA_URL|")));
+    }
+
+    #[test]
+    fn compares_ytdlp_versions_correctly() {
+        assert!(is_newer_ytdlp_version("2026.02.04", "2026.03.13"));
+        assert!(is_newer_ytdlp_version("2026.03.13", "2026.03.13.1"));
+        assert!(is_newer_ytdlp_version("2025.12.08", "2026.01.01"));
+        assert!(is_newer_ytdlp_version("2026.02.04", "2026.2.10"));
+
+        assert!(!is_newer_ytdlp_version("2026.03.13", "2026.03.13"));
+        assert!(!is_newer_ytdlp_version("2026.03.13", "2026.3.13"));
+        assert!(!is_newer_ytdlp_version("2026.03.13", "2026.03.13.0"));
+        assert!(!is_newer_ytdlp_version("2026.03.13", "2026.02.04"));
+        assert!(!is_newer_ytdlp_version("desconocida", "2026.03.13"));
+        assert!(!is_newer_ytdlp_version("2026.03.13", ""));
+        assert!(!is_newer_ytdlp_version("2026.03.13", "invalid"));
+    }
+
+    #[test]
+    fn parses_download_stages_in_friendly_spanish() {
+        assert_eq!(
+            parse_download_stage("[youtube] dQw4w9WgXcQ: Downloading webpage", false),
+            Some(DownloadStage::new(
+                "Analizando enlace",
+                "Obteniendo información del video...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[Instagram] Cxyz12345: Downloading webpage", false),
+            Some(DownloadStage::new(
+                "Analizando enlace",
+                "Obteniendo información del video...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[twitter] 12345: Downloading GraphQL JSON", false),
+            Some(DownloadStage::new(
+                "Analizando enlace",
+                "Obteniendo información del video...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[reddit] abc123: Downloading JSON metadata", false),
+            Some(DownloadStage::new(
+                "Analizando enlace",
+                "Obteniendo información del video...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[dailymotion] x9abc: Downloading webpage", false),
+            Some(DownloadStage::new(
+                "Analizando enlace",
+                "Obteniendo información del video...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[info] Downloading video thumbnail 41 ...", false),
+            Some(DownloadStage::new(
+                "Descargando portada",
+                "Descargando miniatura...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[info] Writing video subtitles to: clip.es.vtt", false),
+            Some(DownloadStage::new(
+                "Descargando subtítulos",
+                "Descargando subtítulos...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[info] dQw4w9WgXcQ: Downloading 1 format(s): 248+251", false),
+            Some(DownloadStage::new(
+                "Preparando descarga",
+                "Seleccionando la mejor calidad...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[download] Downloading item 2 of 8", false),
+            Some(DownloadStage::new(
+                "Descargando playlist",
+                "Elemento 2 de 8",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[download] Destination: /tmp/video.f137.mp4", false),
+            Some(DownloadStage::new(
+                "Descargando video",
+                "Descargando video...",
+                true
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[download] Destination: /tmp/audio.f140.m4a", false),
+            Some(DownloadStage::new(
+                "Descargando audio",
+                "Descargando pista de audio...",
+                true
+            ))
+        );
+        // YouTube opus audio stream in .webm container should be classified as audio even in video+audio mode
+        assert_eq!(
+            parse_download_stage("[download] Destination: /tmp/video.f251.webm", false),
+            Some(DownloadStage::new(
+                "Descargando audio",
+                "Descargando pista de audio...",
+                true
+            ))
+        );
+        // Audio-only mode classifies generic container downloads as audio while preserving subtitles/thumbnails
+        assert_eq!(
+            parse_download_stage("[download] Destination: /tmp/track.webm", true),
+            Some(DownloadStage::new(
+                "Descargando audio",
+                "Descargando pista de audio...",
+                true
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[download] Destination: /tmp/subs.es.vtt", true),
+            Some(DownloadStage::new(
+                "Descargando subtítulos",
+                "Descargando subtítulos...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[download] Destination: /tmp/thumb.webp", true),
+            Some(DownloadStage::new(
+                "Descargando portada",
+                "Descargando miniatura...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[download] clip.mp4 has already been downloaded", false),
+            Some(DownloadStage::new(
+                "Verificando archivo",
+                "El archivo ya estaba descargado",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[Merger] Merging formats into \"video.mp4\"", false),
+            Some(DownloadStage::new(
+                "Uniendo archivos",
+                "Uniendo video y audio...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[VideoRemuxer] Remuxing video from webm to mp4", false),
+            Some(DownloadStage::new(
+                "Empaquetando video",
+                "Ajustando el formato del video...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[VideoConvertor] Converting video from mp4 to gif", false),
+            Some(DownloadStage::new(
+                "Convirtiendo a GIF",
+                "Generando animación GIF...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[VideoConvertor] Converting video from webm to mkv", false),
+            Some(DownloadStage::new(
+                "Convirtiendo video",
+                "Convirtiendo formato de video...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[ExtractAudio] Destination: song.mp3", true),
+            Some(DownloadStage::new(
+                "Convirtiendo audio",
+                "Extrayendo y convirtiendo el audio...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[SponsorBlock] Fetching SponsorBlock segments", false),
+            Some(DownloadStage::new(
+                "Quitando segmentos",
+                "Eliminando segmentos patrocinados...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[EmbedSubtitle] Embedding subtitles in \"video.mkv\"", false),
+            Some(DownloadStage::new(
+                "Incrustando subtítulos",
+                "Agregando subtítulos al video...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[EmbedThumbnail] ffmpeg: Adding thumbnail to \"song.mp3\"", true),
+            Some(DownloadStage::new(
+                "Incrustando portada",
+                "Agregando imagen de portada...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[Metadata] Adding metadata to \"video.mp4\"", false),
+            Some(DownloadStage::new(
+                "Guardando metadatos",
+                "Agregando información del archivo...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[FixupM4a] Correcting container of \"audio.m4a\"", false),
+            Some(DownloadStage::new(
+                "Ajustando archivo",
+                "Corrigiendo el contenedor final...",
+                false
+            ))
+        );
+        assert_eq!(
+            parse_download_stage("[MoveFiles] Moving file \"a.mp4\" to \"b.mp4\"", false),
+            Some(DownloadStage::new(
+                "Guardando archivo",
+                "Guardando en la carpeta de descargas...",
+                false
+            ))
+        );
+        // Errors / warnings should not trigger stage changes
+        assert_eq!(parse_download_stage("ERROR: [youtube] abc: Video unavailable", false), None);
+        assert_eq!(parse_download_stage("WARNING: [youtube] Some warning", false), None);
+        assert_eq!(parse_download_stage("", false), None);
+    }
+
+    #[test]
+    fn retries_only_transient_youtube_http_403() {
+        assert!(should_retry_youtube_403(
+            DetectedPlatform::YouTube,
+            &["ERROR: unable to download video data: HTTP Error 403: Forbidden".to_string()]
+        ));
+        assert!(!should_retry_youtube_403(
+            DetectedPlatform::Twitter,
+            &["ERROR: HTTP Error 403: Forbidden".to_string()]
+        ));
+        assert!(!should_retry_youtube_403(
+            DetectedPlatform::YouTube,
+            &[
+                "ERROR: Sign in to confirm your age".to_string(),
+                "HTTP Error 403".to_string()
+            ]
+        ));
+        assert!(!should_retry_youtube_403(
+            DetectedPlatform::YouTube,
+            &["ERROR: Video unavailable".to_string()]
+        ));
+    }
+
+    #[test]
+    fn extracts_and_retries_twitter_video_index_urls() {
+        let url = "https://x.com/vishalvinjapuri/status/2132360215660220769/video/2";
+        assert_eq!(
+            extract_twitter_media_index(url),
+            Some((
+                "https://x.com/vishalvinjapuri/status/2132360215660220769".to_string(),
+                2
+            ))
+        );
+        assert_eq!(
+            should_retry_twitter_media_index(
+                DetectedPlatform::Twitter,
+                url,
+                &["ERROR: [twitter] 2132360215660220769: Media #2 is not a video".to_string()]
+            ),
+            Some((
+                "https://x.com/vishalvinjapuri/status/2132360215660220769".to_string(),
+                2
+            ))
+        );
+        assert_eq!(
+            extract_twitter_media_index("https://x.com/user/status/12345"),
+            None
+        );
+        assert_eq!(
+            parse_download_stage("[youtube] [jsc:quickjs] Solving JS challenges using quickjs", false),
+            Some(DownloadStage::new(
+                "Verificando enlace",
+                "Resolviendo verificación de YouTube...",
+                false
+            ))
+        );
     }
 }

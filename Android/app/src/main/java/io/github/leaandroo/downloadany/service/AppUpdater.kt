@@ -3,6 +3,8 @@ package io.github.leaandroo.downloadany.service
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -54,6 +56,48 @@ fun isNewerVersion(current: String, remote: String): Boolean {
     return remoteSemver.third > currentSemver.third
 }
 
+fun parseDotVersion(raw: String): List<Int>? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+
+    val withoutPrefix = if (trimmed.startsWith('v', ignoreCase = true)) {
+        trimmed.substring(1)
+    } else {
+        trimmed
+    }
+
+    val core = withoutPrefix
+        .substringBefore('-')
+        .substringBefore('+')
+        .trim()
+    if (core.isEmpty()) return null
+
+    val parts = core.split('.')
+    if (parts.size < 2) return null
+
+    val parsed = ArrayList<Int>(parts.size)
+    for (part in parts) {
+        val number = part.toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        parsed.add(number)
+    }
+    return parsed
+}
+
+fun isNewerYtDlpVersion(current: String, remote: String): Boolean {
+    val currentParts = parseDotVersion(current) ?: return false
+    val remoteParts = parseDotVersion(remote) ?: return false
+
+    val maxLen = maxOf(currentParts.size, remoteParts.size)
+    for (i in 0 until maxLen) {
+        val cur = currentParts.getOrElse(i) { 0 }
+        val rem = remoteParts.getOrElse(i) { 0 }
+        if (rem != cur) {
+            return rem > cur
+        }
+    }
+    return false
+}
+
 fun parseSha256ForAsset(sumsText: String, assetName: String): String? {
     val target = assetName.trim()
     if (target.isEmpty()) return null
@@ -98,11 +142,31 @@ object AppUpdater {
     private const val USER_AGENT = "download-any-android"
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 60_000
+    private const val CHECK_CONNECT_TIMEOUT_MS = 8_000
+    private const val CHECK_READ_TIMEOUT_MS = 8_000
 
     private data class ReleaseAsset(
         val name: String,
         val downloadUrl: String,
     )
+
+    suspend fun checkForAppUpdate(currentVersion: String): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val tagName = fetchLatestReleaseTag(LATEST_RELEASE_URL) ?: return@runCatching null
+            if (isNewerVersion(currentVersion, tagName)) tagName else null
+        }.getOrNull()
+    }
+
+    internal fun fetchLatestReleaseTag(urlString: String): String? {
+        val responseText = fetchText(
+            urlString = urlString,
+            acceptHeader = "application/vnd.github+json",
+            connectTimeoutMs = CHECK_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = CHECK_READ_TIMEOUT_MS,
+        )
+        val releaseJson = JSONObject(responseText)
+        return releaseJson.optString("tag_name").trim().ifEmpty { null }
+    }
 
     fun checkAndDownloadApk(
         context: Context,
@@ -217,11 +281,16 @@ object AppUpdater {
         }
     }
 
-    private fun openConnection(urlString: String, acceptHeader: String?): HttpURLConnection {
+    private fun openConnection(
+        urlString: String,
+        acceptHeader: String?,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): HttpURLConnection {
         val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
             instanceFollowRedirects = true
             setRequestProperty("User-Agent", USER_AGENT)
             if (acceptHeader != null) {
@@ -231,8 +300,13 @@ object AppUpdater {
         return conn
     }
 
-    private fun fetchText(urlString: String, acceptHeader: String?): String {
-        val conn = openConnection(urlString, acceptHeader)
+    private fun fetchText(
+        urlString: String,
+        acceptHeader: String?,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): String {
+        val conn = openConnection(urlString, acceptHeader, connectTimeoutMs, readTimeoutMs)
         try {
             val code = conn.responseCode
             if (code !in 200..299) {

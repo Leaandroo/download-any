@@ -141,14 +141,19 @@ pub fn expected_asset_name() -> Option<&'static str> {
     }
 }
 
-fn fetch_text_with_curl(url: &str, accept_github_json: bool) -> Result<String> {
+fn fetch_text_with_curl_timeout(
+    url: &str,
+    accept_github_json: bool,
+    connect_timeout_secs: &str,
+    max_time_secs: &str,
+) -> Result<String> {
     let mut cmd = curl_command();
     cmd.args([
         "-fsSL",
         "--connect-timeout",
-        "15",
+        connect_timeout_secs,
         "--max-time",
-        "180",
+        max_time_secs,
         "-H",
         "User-Agent: download-any",
     ]);
@@ -171,6 +176,34 @@ fn fetch_text_with_curl(url: &str, accept_github_json: bool) -> Result<String> {
     }
 
     String::from_utf8(output.stdout).context("La respuesta recibida no es UTF-8 válido")
+}
+
+fn fetch_text_with_curl(url: &str, accept_github_json: bool) -> Result<String> {
+    fetch_text_with_curl_timeout(url, accept_github_json, "15", "180")
+}
+
+/// Fetches the `tag_name` from a GitHub Releases `latest` API endpoint with a short timeout.
+/// Read-only and fails silently (`None`) on any network, HTTP, or JSON error.
+pub fn fetch_latest_github_tag(api_url: &str) -> Option<String> {
+    let raw_json = fetch_text_with_curl_timeout(api_url, true, "5", "8").ok()?;
+    let release: Value = serde_json::from_str(&raw_json).ok()?;
+    release
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Lightweight, read-only check for whether a newer Download Any release exists on GitHub.
+/// Never downloads or modifies any binary, and silently returns `None` on errors.
+pub fn check_app_update_available() -> Option<String> {
+    let tag = fetch_latest_github_tag(GITHUB_LATEST_RELEASE_API)?;
+    if is_newer_version(env!("CARGO_PKG_VERSION"), &tag) {
+        Some(tag)
+    } else {
+        None
+    }
 }
 
 fn download_file_with_curl(url: &str, dest: &Path) -> Result<()> {

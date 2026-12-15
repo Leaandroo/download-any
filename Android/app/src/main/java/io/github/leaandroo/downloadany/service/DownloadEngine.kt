@@ -15,20 +15,24 @@ import io.github.leaandroo.downloadany.BuildConfig
 import io.github.leaandroo.downloadany.core.CookiesManager
 import io.github.leaandroo.downloadany.core.DetectedPlatform
 import io.github.leaandroo.downloadany.core.DownloadConfig
-import io.github.leaandroo.downloadany.core.DownloadHistoryStore
 import io.github.leaandroo.downloadany.core.DownloadMode
 import io.github.leaandroo.downloadany.core.VideoContainer
+import io.github.leaandroo.downloadany.core.VideoQuality
 import io.github.leaandroo.downloadany.core.YtDlpConfigBuilder
+import io.github.leaandroo.downloadany.stickers.StickerConverter
+import io.github.leaandroo.downloadany.stickers.StickerPackStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -56,6 +60,12 @@ sealed class DownloadStatus {
     data class Success(
         val message: String,
         val savedFiles: List<SavedFileRef> = emptyList(),
+        val stickerCreated: Boolean = false,
+        val stickerHasAudio: Boolean = false,
+    ) : DownloadStatus()
+    data class PendingStickerTrim(
+        val sourceFilePath: String,
+        val durationMs: Long,
     ) : DownloadStatus()
     data class Error(
         val message: String,
@@ -75,6 +85,261 @@ sealed class UpdateStatus {
     data class Error(val message: String) : UpdateStatus()
 }
 
+data class DownloadStage(
+    val title: String,
+    val detail: String = "",
+    val isDeterminate: Boolean = false,
+)
+
+private val AUDIO_EXTENSIONS = setOf("m4a", "mp3", "opus", "ogg", "wav", "flac", "aac", "weba")
+private val SUBTITLE_EXTENSIONS = setOf("vtt", "srt", "ass", "lrc")
+private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")
+private val YOUTUBE_AUDIO_SUFFIXES = listOf(
+    ".f249.webm",
+    ".f250.webm",
+    ".f251.webm",
+    ".f600.webm",
+    ".f139.m4a",
+    ".f140.m4a",
+    ".f141.m4a",
+    ".f256.m4a",
+    ".f258.m4a",
+    ".f599.m4a",
+)
+private val PLAYLIST_ITEM_REGEX = Regex(
+    """^\[download]\s+Downloading item\s+(\d+)\s+of\s+(\d+)""",
+    RegexOption.IGNORE_CASE,
+)
+private val TAG_PREFIX_REGEX = Regex("""^\[([A-Za-z0-9:_.-]+)]\s*(.*)$""")
+private val KNOWN_EXTRACTOR_PREFIXES = listOf(
+    "youtube",
+    "twitter",
+    "instagram",
+    "generic",
+    "tiktok",
+    "facebook",
+    "reddit",
+    "twitch",
+    "vimeo",
+    "soundcloud",
+    "threads",
+    "bluesky",
+)
+
+internal fun isDestinationLine(line: String): Boolean {
+    return line.trim().startsWith("[download] Destination:", ignoreCase = true)
+}
+
+internal fun parseDownloadStage(
+    line: String,
+    currentStage: DownloadStage,
+    isAudioOnly: Boolean = false,
+): DownloadStage? {
+    val trimmed = line.trim()
+    if (trimmed.isEmpty()) return null
+
+    PLAYLIST_ITEM_REGEX.find(trimmed)?.let { match ->
+        val current = match.groupValues[1]
+        val total = match.groupValues[2]
+        return DownloadStage(
+            title = "Descargando playlist",
+            detail = "Elemento $current de $total",
+            isDeterminate = false,
+        )
+    }
+
+    if (trimmed.startsWith("[download] Destination:", ignoreCase = true)) {
+        val rawPath = trimmed.substringAfter(':').trim()
+        val fileName = rawPath.substringAfterLast('/').substringAfterLast('\\')
+        val lowerFileName = fileName.lowercase(Locale.ROOT)
+        val ext = lowerFileName.substringAfterLast('.', "")
+        return when {
+            ext in SUBTITLE_EXTENSIONS -> DownloadStage(
+                title = "Descargando subtítulos",
+                detail = "Descargando subtítulos...",
+                isDeterminate = false,
+            )
+
+            ext in IMAGE_EXTENSIONS -> DownloadStage(
+                title = "Descargando portada",
+                detail = "Descargando miniatura...",
+                isDeterminate = false,
+            )
+
+            ext in AUDIO_EXTENSIONS ||
+                isAudioOnly ||
+                YOUTUBE_AUDIO_SUFFIXES.any { lowerFileName.endsWith(it) } -> DownloadStage(
+                title = "Descargando audio",
+                detail = "Descargando pista de audio...",
+                isDeterminate = true,
+            )
+
+            else -> DownloadStage(
+                title = "Descargando video",
+                detail = "Descargando video...",
+                isDeterminate = true,
+            )
+        }
+    }
+
+    if (
+        trimmed.startsWith("[download]", ignoreCase = true) &&
+        trimmed.contains("has already been downloaded", ignoreCase = true)
+    ) {
+        return DownloadStage(
+            title = "Verificando archivo",
+            detail = "El archivo ya estaba descargado",
+            isDeterminate = false,
+        )
+    }
+
+    if (trimmed.startsWith("[info]", ignoreCase = true)) {
+        return when {
+            trimmed.contains("thumbnail", ignoreCase = true) -> DownloadStage(
+                title = "Descargando portada",
+                detail = "Descargando miniatura...",
+                isDeterminate = false,
+            )
+
+            trimmed.contains("subtitle", ignoreCase = true) -> DownloadStage(
+                title = "Descargando subtítulos",
+                detail = "Descargando subtítulos...",
+                isDeterminate = false,
+            )
+
+            trimmed.contains("Downloading 1 format", ignoreCase = true) ||
+                trimmed.contains("Downloading", ignoreCase = true) -> DownloadStage(
+                title = "Preparando descarga",
+                detail = "Seleccionando la mejor calidad...",
+                isDeterminate = false,
+            )
+
+            else -> null
+        }
+    }
+
+    val tagMatch = TAG_PREFIX_REGEX.matchEntire(trimmed) ?: return null
+    val rawTag = tagMatch.groupValues[1]
+    val tagLower = rawTag.lowercase(Locale.ROOT)
+    val rest = tagMatch.groupValues[2]
+
+    return when {
+        tagLower == "merger" -> DownloadStage(
+            title = "Uniendo archivos",
+            detail = "Uniendo video y audio...",
+            isDeterminate = false,
+        )
+
+        tagLower == "videoremuxer" -> DownloadStage(
+            title = "Empaquetando video",
+            detail = "Ajustando el formato del video...",
+            isDeterminate = false,
+        )
+
+        tagLower == "videoconvertor" -> if (trimmed.contains("gif", ignoreCase = true)) {
+            DownloadStage(
+                title = "Convirtiendo a GIF",
+                detail = "Generando animación GIF...",
+                isDeterminate = false,
+            )
+        } else {
+            DownloadStage(
+                title = "Convirtiendo video",
+                detail = "Convirtiendo formato de video...",
+                isDeterminate = false,
+            )
+        }
+
+        tagLower == "extractaudio" -> DownloadStage(
+            title = "Convirtiendo audio",
+            detail = "Extrayendo y convirtiendo el audio...",
+            isDeterminate = false,
+        )
+
+        tagLower == "sponsorblock" || tagLower == "modifychapters" -> DownloadStage(
+            title = "Quitando segmentos",
+            detail = "Eliminando segmentos patrocinados...",
+            isDeterminate = false,
+        )
+
+        tagLower == "embedsubtitle" -> DownloadStage(
+            title = "Incrustando subtítulos",
+            detail = "Agregando subtítulos al video...",
+            isDeterminate = false,
+        )
+
+        tagLower == "thumbnailsconvertor" || tagLower == "embedthumbnail" -> DownloadStage(
+            title = "Incrustando portada",
+            detail = "Agregando imagen de portada...",
+            isDeterminate = false,
+        )
+
+        tagLower == "metadata" -> DownloadStage(
+            title = "Guardando metadatos",
+            detail = "Agregando información del archivo...",
+            isDeterminate = false,
+        )
+
+        tagLower.startsWith("fixup") -> DownloadStage(
+            title = "Ajustando archivo",
+            detail = "Corrigiendo el contenedor final...",
+            isDeterminate = false,
+        )
+
+        tagLower == "movefiles" -> DownloadStage(
+            title = "Guardando archivo",
+            detail = "Finalizando archivo...",
+            isDeterminate = false,
+        )
+
+        tagLower == "download" || tagLower == "debug" -> null
+
+        tagLower == "hlsnative" -> DownloadStage(
+            title = "Preparando transmisión",
+            detail = "Obteniendo segmentos del video...",
+            isDeterminate = false,
+        )
+
+        trimmed.contains("solving js challenges", ignoreCase = true) -> DownloadStage(
+            title = "Verificando enlace",
+            detail = "Resolviendo verificación de YouTube...",
+            isDeterminate = false,
+        )
+
+        KNOWN_EXTRACTOR_PREFIXES.any { prefix ->
+            tagLower == prefix || tagLower.startsWith("$prefix:")
+        } || rest.contains("webpage", ignoreCase = true) ||
+            rest.contains("player", ignoreCase = true) ||
+            rest.contains("api", ignoreCase = true) ||
+            rest.contains("extracting", ignoreCase = true) ||
+            rest.contains("json", ignoreCase = true) ||
+            rest.contains("m3u8", ignoreCase = true) -> {
+            if (currentStage.title == "Analizando enlace") {
+                currentStage
+            } else {
+                DownloadStage(
+                    title = "Analizando enlace",
+                    detail = "Obteniendo información del video...",
+                    isDeterminate = false,
+                )
+            }
+        }
+
+        else -> null
+    }
+}
+
+internal fun formatEta(seconds: Long): String {
+    val safe = seconds.coerceAtLeast(0L)
+    val mins = safe / 60
+    val secs = safe % 60
+    return if (mins > 0) {
+        String.format(Locale.US, "%d:%02d", mins, secs)
+    } else {
+        "${secs}s"
+    }
+}
+
 data class DownloadEngineState(
     val runtimeState: RuntimeState = RuntimeState.Preparing,
     val downloadStatus: DownloadStatus = DownloadStatus.Idle,
@@ -82,6 +347,8 @@ data class DownloadEngineState(
     val progressPercent: Float = 0f,
     val progressEtaSeconds: Long = -1L,
     val progressLine: String = "",
+    val currentStage: DownloadStage = DownloadStage("Preparando descarga", "Iniciando..."),
+    val isStickerConversion: Boolean = false,
     val logs: List<String> = emptyList(),
 )
 
@@ -89,6 +356,8 @@ object DownloadEngine {
 
     private const val MAX_LOG_LINES = 400
     private const val DOWNLOADS_SUBFOLDER = "DownloadAny"
+    private const val YTDLP_LATEST_RELEASE_URL =
+        "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow(DownloadEngineState())
@@ -138,6 +407,7 @@ object DownloadEngine {
         rawUrl: String,
         config: DownloadConfig,
         downloadYoutubePlaylist: Boolean,
+        asWhatsAppSticker: Boolean = false,
     ) {
         if (_state.value.downloadStatus is DownloadStatus.Running) return
 
@@ -145,6 +415,7 @@ object DownloadEngine {
             is RuntimeState.Preparing -> {
                 _state.update {
                     it.copy(
+                        logs = emptyList(),
                         downloadStatus = DownloadStatus.Error(
                             "El motor de descargas todavía se está preparando. Esperá unos segundos.",
                         ),
@@ -155,7 +426,10 @@ object DownloadEngine {
 
             is RuntimeState.Failed -> {
                 _state.update {
-                    it.copy(downloadStatus = DownloadStatus.Error(runtime.message))
+                    it.copy(
+                        logs = emptyList(),
+                        downloadStatus = DownloadStatus.Error(runtime.message),
+                    )
                 }
                 return
             }
@@ -166,6 +440,7 @@ object DownloadEngine {
         val normalizedUrl = YtDlpConfigBuilder.normalizeUrl(rawUrl).getOrElse { err ->
             _state.update {
                 it.copy(
+                    logs = emptyList(),
                     downloadStatus = DownloadStatus.Error(
                         err.message ?: "La URL no es válida.",
                     ),
@@ -175,7 +450,20 @@ object DownloadEngine {
         }
 
         val appContext = context.applicationContext
-        val effectiveConfig = config.copy(noPlaylist = !downloadYoutubePlaylist)
+        val effectiveConfig = if (asWhatsAppSticker) {
+            config.copy(
+                mode = DownloadMode.VideoAndAudio,
+                quality = VideoQuality.P720,
+                videoContainer = VideoContainer.Mp4,
+                downloadSubtitles = false,
+                embedSubtitles = false,
+                embedThumbnail = false,
+                embedMetadata = false,
+                noPlaylist = true,
+            )
+        } else {
+            config.copy(noPlaylist = !downloadYoutubePlaylist)
+        }
         val processId = "dl-${UUID.randomUUID()}"
 
         cancelled.set(false)
@@ -187,6 +475,12 @@ object DownloadEngine {
                 progressPercent = 0f,
                 progressEtaSeconds = -1L,
                 progressLine = "Iniciando descarga...",
+                currentStage = DownloadStage(
+                    title = "Preparando descarga",
+                    detail = "Iniciando...",
+                    isDeterminate = false,
+                ),
+                isStickerConversion = false,
                 logs = emptyList(),
             )
         }
@@ -200,13 +494,27 @@ object DownloadEngine {
                     throw IOException("No se pudo crear la carpeta temporal de descarga.")
                 }
 
+                _state.update {
+                    it.copy(
+                        currentStage = DownloadStage(
+                            title = "Analizando enlace",
+                            detail = "Verificando tipo de contenido...",
+                            isDeterminate = false,
+                        ),
+                        progressPercent = 0f,
+                        progressEtaSeconds = -1L,
+                    )
+                }
+
                 // Direct `.gif` URLs and Tenor/Giphy pages bypass yt-dlp (which rejects `image/gif`).
                 val directGifUrl = resolveDirectGifUrl(normalizedUrl)
                 if (directGifUrl != null) {
+                    if (cancelled.get()) throw CancellationException("Descarga cancelada.")
                     downloadDirectGifIntoWorkDir(directGifUrl, workDir)
                 } else {
                     val cookiesPath = CookiesManager.cookiesFilePath(appContext)
-                    val shouldAutoGif = effectiveConfig.mode != DownloadMode.AudioOnly &&
+                    val shouldAutoGif = !asWhatsAppSticker &&
+                        effectiveConfig.mode != DownloadMode.AudioOnly &&
                         effectiveConfig.videoContainer != VideoContainer.Gif &&
                         (
                             YtDlpConfigBuilder.isTwitterGifUrl(normalizedUrl) ||
@@ -229,6 +537,8 @@ object DownloadEngine {
                         effectiveConfig
                     }
 
+                    if (cancelled.get()) throw CancellationException("Descarga cancelada.")
+
                     val request = YtDlpConfigBuilder.buildYoutubeDLRequest(
                         url = normalizedUrl,
                         config = downloadConfig,
@@ -236,25 +546,89 @@ object DownloadEngine {
                         cookiesFilePath = cookiesPath,
                     )
 
-                    val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
-                        val trimmedLine = line.trim()
-                        _state.update { current ->
-                            val updatedLogs = if (trimmedLine.isNotEmpty()) {
-                                appendLog(current.logs, trimmedLine)
-                            } else {
-                                current.logs
+                    val isAudioOnlyDownload = downloadConfig.mode == DownloadMode.AudioOnly
+                    val detectedPlatform = DetectedPlatform.detect(normalizedUrl)
+                    val isYouTube = detectedPlatform == DetectedPlatform.YouTube
+                    val response = try {
+                        YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
+                            handleYtDlpProgressLine(progress, etaInSeconds, line, isAudioOnlyDownload)
+                        }
+                    } catch (firstErr: Throwable) {
+                        val combinedLogs = _state.value.logs.joinToString("\n").lowercase()
+                        val errText = (firstErr.message.orEmpty() + "\n" + combinedLogs).lowercase()
+                        val isAuthErr = errText.contains("sign in") ||
+                            errText.contains("age-restricted") ||
+                            errText.contains("private video") ||
+                            errText.contains("members-only") ||
+                            errText.contains("login required")
+                        val twitterMediaRetry = if (
+                            !cancelled.get() &&
+                            detectedPlatform == DetectedPlatform.Twitter &&
+                            errText.contains("is not a video")
+                        ) {
+                            extractTwitterMediaIndex(normalizedUrl)
+                        } else {
+                            null
+                        }
+                        if (!cancelled.get() && isYouTube && errText.contains("http error 403") && !isAuthErr) {
+                            _state.update { current ->
+                                current.copy(
+                                    progressPercent = 0f,
+                                    progressEtaSeconds = -1L,
+                                    currentStage = DownloadStage(
+                                        title = "Reintentando descarga",
+                                        detail = "YouTube rechazó la conexión, reintentando automáticamente...",
+                                        isDeterminate = false,
+                                    ),
+                                    logs = appendLog(
+                                        current.logs,
+                                        "YouTube devolvió HTTP 403; reintentando automáticamente con una extracción nueva...",
+                                    ),
+                                )
                             }
-                            val nextProgress = if (progress >= 0f) {
-                                progress.coerceIn(0f, 100f)
-                            } else {
-                                current.progressPercent
+                            delay(1_500L)
+                            if (cancelled.get()) throw CancellationException("Descarga cancelada.")
+                            val retryRequest = YtDlpConfigBuilder.buildYoutubeDLRequest(
+                                url = normalizedUrl,
+                                config = downloadConfig,
+                                workDirPath = workDir.absolutePath,
+                                cookiesFilePath = cookiesPath,
+                            ).apply {
+                                addOption("--no-cache-dir")
                             }
-                            current.copy(
-                                progressPercent = nextProgress,
-                                progressEtaSeconds = etaInSeconds,
-                                progressLine = if (trimmedLine.isNotEmpty()) trimmedLine else current.progressLine,
-                                logs = updatedLogs,
-                            )
+                            YoutubeDL.getInstance().execute(retryRequest, processId) { progress, etaInSeconds, line ->
+                                handleYtDlpProgressLine(progress, etaInSeconds, line, isAudioOnlyDownload)
+                            }
+                        } else if (twitterMediaRetry != null) {
+                            val (strippedUrl, mediaIdx) = twitterMediaRetry
+                            _state.update { current ->
+                                current.copy(
+                                    progressPercent = 0f,
+                                    progressEtaSeconds = -1L,
+                                    currentStage = DownloadStage(
+                                        title = "Reintentando descarga",
+                                        detail = "Obteniendo el archivo #$mediaIdx de la publicación...",
+                                        isDeterminate = false,
+                                    ),
+                                    logs = appendLog(
+                                        current.logs,
+                                        "Reintentando publicación múltiple de Twitter seleccionando el elemento #$mediaIdx...",
+                                    ),
+                                )
+                            }
+                            val retryRequest = YtDlpConfigBuilder.buildYoutubeDLRequest(
+                                url = strippedUrl,
+                                config = downloadConfig.copy(noPlaylist = false),
+                                workDirPath = workDir.absolutePath,
+                                cookiesFilePath = cookiesPath,
+                            ).apply {
+                                addOption("--playlist-items", mediaIdx.toString())
+                            }
+                            YoutubeDL.getInstance().execute(retryRequest, processId) { progress, etaInSeconds, line ->
+                                handleYtDlpProgressLine(progress, etaInSeconds, line, isAudioOnlyDownload)
+                            }
+                        } else {
+                            throw firstErr
                         }
                     }
 
@@ -335,12 +709,152 @@ object DownloadEngine {
                     return@launch
                 }
 
-                val platformLabel = DetectedPlatform.detect(normalizedUrl).label
+                if (asWhatsAppSticker) {
+                    val sourceFile = producedFiles.first()
+                    _state.update {
+                        it.copy(
+                            progressPercent = 0f,
+                            progressEtaSeconds = -1L,
+                            currentStage = DownloadStage(
+                                title = "Creando sticker",
+                                detail = "Analizando duración del video...",
+                                isDeterminate = false,
+                            ),
+                        )
+                    }
+                    val durationMs = StickerConverter.probeDurationMs(sourceFile)
+                    if (durationMs > StickerConverter.TRIM_THRESHOLD_MS) {
+                        val stagingDir = File(appContext.cacheDir, "sticker-pending/${UUID.randomUUID()}")
+                        stagingDir.mkdirs()
+                        val stagedFile = File(stagingDir, sourceFile.name)
+                        sourceFile.copyTo(stagedFile, overwrite = true)
+                        _state.update {
+                            it.copy(
+                                progressPercent = 0f,
+                                progressEtaSeconds = -1L,
+                                progressLine = "Elegí el tramo de hasta 10 segundos para el sticker.",
+                                currentStage = DownloadStage(
+                                    title = "Creando sticker",
+                                    detail = "Elegí el tramo de hasta 10 segundos para el sticker.",
+                                    isDeterminate = false,
+                                ),
+                                downloadStatus = DownloadStatus.PendingStickerTrim(
+                                    sourceFilePath = stagedFile.absolutePath,
+                                    durationMs = durationMs,
+                                ),
+                            )
+                        }
+                        return@launch
+                    }
+
+                    _state.update {
+                        it.copy(
+                            progressPercent = 0f,
+                            progressEtaSeconds = -1L,
+                            progressLine = "Optimizando animación y audio para WhatsApp...",
+                            currentStage = DownloadStage(
+                                title = "Creando sticker",
+                                detail = "Optimizando animación y audio para WhatsApp...",
+                                isDeterminate = false,
+                            ),
+                            isStickerConversion = true,
+                        )
+                    }
+                    val converted = StickerConverter.convertFile(
+                        context = appContext,
+                        inputFile = sourceFile,
+                        workDir = workDir,
+                    ) { logLine ->
+                        _state.update { current ->
+                            current.copy(
+                                progressLine = logLine,
+                                currentStage = DownloadStage(
+                                    title = "Creando sticker",
+                                    detail = logLine,
+                                    isDeterminate = false,
+                                ),
+                                logs = appendLog(current.logs, logLine),
+                            )
+                        }
+                    }.getOrElse { err ->
+                        val msg = err.message?.takeIf { it.isNotBlank() }
+                            ?: "No se pudo convertir el video en sticker para WhatsApp."
+                        val finalLogs = appendLog(_state.value.logs, msg)
+                        val savedLog = writeErrorLogFile(
+                            context = appContext,
+                            config = effectiveConfig,
+                            url = normalizedUrl,
+                            logs = finalLogs,
+                        )
+                        _state.update {
+                            it.copy(
+                                isStickerConversion = false,
+                                logs = finalLogs,
+                                downloadStatus = DownloadStatus.Error(
+                                    message = msg,
+                                    errorLogSaved = savedLog,
+                                ),
+                            )
+                        }
+                        return@launch
+                    }
+
+                    val addedEntry = StickerPackStore.addSticker(
+                        context = appContext,
+                        webpTempFile = converted.webpFile,
+                        opusTempFile = converted.opusFile,
+                        fps = converted.fps,
+                        internalSizePx = converted.internalSizePx,
+                        durationSeconds = converted.durationSeconds,
+                        webpQuality = converted.webpQuality,
+                    ).getOrElse { err ->
+                        val msg = err.message?.takeIf { it.isNotBlank() }
+                            ?: "No se pudo guardar el sticker en el paquete."
+                        _state.update {
+                            it.copy(
+                                isStickerConversion = false,
+                                downloadStatus = DownloadStatus.Error(message = msg),
+                            )
+                        }
+                        return@launch
+                    }
+
+                    val hasAudio = addedEntry.soundFileName != null
+                    _state.update {
+                        it.copy(
+                            progressPercent = 100f,
+                            progressEtaSeconds = -1L,
+                            isStickerConversion = false,
+                            downloadStatus = DownloadStatus.Success(
+                                message = if (hasAudio) {
+                                    "Se agregó a tu paquete de WhatsApp (con audio)."
+                                } else {
+                                    "Se agregó a tu paquete de WhatsApp (sin audio)."
+                                },
+                                stickerCreated = true,
+                                stickerHasAudio = hasAudio,
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+
+                _state.update {
+                    it.copy(
+                        currentStage = DownloadStage(
+                            title = "Guardando archivo",
+                            detail = "Guardando en tu dispositivo...",
+                            isDeterminate = false,
+                        ),
+                        progressPercent = 0f,
+                        progressEtaSeconds = -1L,
+                    )
+                }
+
                 val savedFiles = exportDownloadedFiles(
                     context = appContext,
                     files = producedFiles,
                     config = effectiveConfig,
-                    platformLabel = platformLabel,
                 )
                 val successMsg = if (savedFiles.size == 1) {
                     "¡Descarga completada!"
@@ -429,6 +943,137 @@ object DownloadEngine {
             runCatching { YoutubeDL.getInstance().destroyProcessById(id) }
         }
         currentDownloadJob?.cancel()
+    }
+
+    fun finalizePendingStickerTrim(
+        context: Context,
+        sourceFilePath: String,
+        startSeconds: Float,
+        durationSeconds: Float,
+    ) {
+        val appContext = context.applicationContext
+        val sourceFile = File(sourceFilePath)
+        _state.update {
+            it.copy(
+                downloadStatus = DownloadStatus.Running,
+                progressPercent = 0f,
+                progressEtaSeconds = -1L,
+                progressLine = "Optimizando animación y audio para WhatsApp...",
+                currentStage = DownloadStage(
+                    title = "Creando sticker",
+                    detail = "Optimizando animación y audio para WhatsApp...",
+                    isDeterminate = false,
+                ),
+                isStickerConversion = true,
+            )
+        }
+        scope.launch {
+            val workDir = File(appContext.cacheDir, "sticker-trim-work/${UUID.randomUUID()}")
+            try {
+                workDir.mkdirs()
+                val converted = StickerConverter.convertFile(
+                    context = appContext,
+                    inputFile = sourceFile,
+                    workDir = workDir,
+                    startSeconds = startSeconds,
+                    requestedDurationSeconds = durationSeconds,
+                ) { logLine ->
+                    _state.update { current ->
+                        current.copy(
+                            progressLine = logLine,
+                            currentStage = DownloadStage(
+                                title = "Creando sticker",
+                                detail = logLine,
+                                isDeterminate = false,
+                            ),
+                            logs = appendLog(current.logs, logLine),
+                        )
+                    }
+                }.getOrElse { err ->
+                    val msg = err.message?.takeIf { it.isNotBlank() }
+                        ?: "No se pudo convertir el tramo elegido a sticker."
+                    _state.update {
+                        it.copy(
+                            isStickerConversion = false,
+                            downloadStatus = DownloadStatus.Error(message = msg),
+                        )
+                    }
+                    return@launch
+                }
+
+                val addedEntry = StickerPackStore.addSticker(
+                    context = appContext,
+                    webpTempFile = converted.webpFile,
+                    opusTempFile = converted.opusFile,
+                    fps = converted.fps,
+                    internalSizePx = converted.internalSizePx,
+                    durationSeconds = converted.durationSeconds,
+                    webpQuality = converted.webpQuality,
+                ).getOrElse { err ->
+                    val msg = err.message?.takeIf { it.isNotBlank() }
+                        ?: "No se pudo guardar el sticker en el paquete."
+                    _state.update {
+                        it.copy(
+                            isStickerConversion = false,
+                            downloadStatus = DownloadStatus.Error(message = msg),
+                        )
+                    }
+                    return@launch
+                }
+
+                val hasAudio = addedEntry.soundFileName != null
+                _state.update {
+                    it.copy(
+                        progressPercent = 100f,
+                        progressEtaSeconds = -1L,
+                        isStickerConversion = false,
+                        downloadStatus = DownloadStatus.Success(
+                            message = if (hasAudio) {
+                                "Se agregó a tu paquete de WhatsApp (con audio)."
+                            } else {
+                                "Se agregó a tu paquete de WhatsApp (sin audio)."
+                            },
+                            stickerCreated = true,
+                            stickerHasAudio = hasAudio,
+                        ),
+                    )
+                }
+            } finally {
+                workDir.deleteRecursively()
+                runCatching { sourceFile.parentFile?.deleteRecursively() }
+            }
+        }
+    }
+
+    fun cancelPendingStickerTrim(sourceFilePath: String) {
+        val sourceFile = File(sourceFilePath)
+        runCatching { sourceFile.parentFile?.deleteRecursively() }
+        _state.update {
+            if (it.downloadStatus is DownloadStatus.PendingStickerTrim) {
+                it.copy(
+                    downloadStatus = DownloadStatus.Idle,
+                    progressPercent = 0f,
+                    progressEtaSeconds = -1L,
+                    isStickerConversion = false,
+                    currentStage = DownloadStage("Preparando descarga", "Iniciando..."),
+                )
+            } else {
+                it
+            }
+        }
+    }
+
+    suspend fun checkForYtDlpUpdate(context: Context): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val installedVersion = YoutubeDL.getInstance()
+                .version(context.applicationContext)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: return@runCatching null
+            val remoteTag = AppUpdater.fetchLatestReleaseTag(YTDLP_LATEST_RELEASE_URL)
+                ?: return@runCatching null
+            if (isNewerYtDlpVersion(installedVersion, remoteTag)) remoteTag else null
+        }.getOrNull()
     }
 
     fun startUpdate(context: Context) {
@@ -534,7 +1179,13 @@ object DownloadEngine {
             if (it.downloadStatus is DownloadStatus.Success ||
                 it.downloadStatus is DownloadStatus.Error
             ) {
-                it.copy(downloadStatus = DownloadStatus.Idle)
+                it.copy(
+                    downloadStatus = DownloadStatus.Idle,
+                    progressPercent = 0f,
+                    progressEtaSeconds = -1L,
+                    isStickerConversion = false,
+                    currentStage = DownloadStage("Preparando descarga", "Iniciando..."),
+                )
             } else {
                 it
             }
@@ -571,7 +1222,7 @@ object DownloadEngine {
             appendLine("Fecha (ms): ${System.currentTimeMillis()}")
             appendLine("----------------------------------------")
             if (logs.isEmpty()) {
-                appendLine("(Sin salida técnica registrada)")
+                appendLine("(Sin salida registrada)")
             } else {
                 for (line in logs) {
                     appendLine(line)
@@ -682,11 +1333,22 @@ object DownloadEngine {
             }
     }
 
+    fun exportFileToDownloads(
+        context: Context,
+        file: File,
+        config: DownloadConfig,
+    ): SavedFileRef {
+        return exportDownloadedFiles(
+            context = context.applicationContext,
+            files = listOf(file),
+            config = config,
+        ).first()
+    }
+
     private fun exportDownloadedFiles(
         context: Context,
         files: List<File>,
         config: DownloadConfig,
-        platformLabel: String,
     ): List<SavedFileRef> {
         val saved = mutableListOf<SavedFileRef>()
         val treeUriRaw = config.outputTreeUri.trim()
@@ -708,14 +1370,6 @@ object DownloadEngine {
                 } ?: throw IOException("No se pudo escribir el archivo ${file.name}.")
                 val finalName = targetDoc.name?.takeIf { it.isNotBlank() } ?: file.name
                 val uriStr = targetDoc.uri.toString()
-                DownloadHistoryStore.record(
-                    context = context,
-                    uriString = uriStr,
-                    fileName = finalName,
-                    sizeBytes = file.length(),
-                    mimeType = mimeType,
-                    platform = platformLabel,
-                )
                 saved.add(SavedFileRef(uriStr, finalName, mimeType))
             }
             return saved
@@ -749,16 +1403,7 @@ object DownloadEngine {
                         put(MediaStore.MediaColumns.IS_PENDING, 0)
                     }
                     resolver.update(itemUri, publishValues, null, null)
-                    val uriStr = itemUri.toString()
-                    DownloadHistoryStore.record(
-                        context = context,
-                        uriString = uriStr,
-                        fileName = file.name,
-                        sizeBytes = file.length(),
-                        mimeType = mimeType,
-                        platform = platformLabel,
-                    )
-                    saved.add(SavedFileRef(uriStr, file.name, mimeType))
+                    saved.add(SavedFileRef(itemUri.toString(), file.name, mimeType))
                 } catch (e: Exception) {
                     runCatching { resolver.delete(itemUri, null, null) }
                     throw e
@@ -784,16 +1429,7 @@ object DownloadEngine {
                     input.copyTo(out)
                 }
             }
-            val uriStr = Uri.fromFile(destFile).toString()
-            DownloadHistoryStore.record(
-                context = context,
-                uriString = uriStr,
-                fileName = destFile.name,
-                sizeBytes = destFile.length(),
-                mimeType = mimeType,
-                platform = platformLabel,
-            )
-            saved.add(SavedFileRef(uriStr, destFile.name, mimeType))
+            saved.add(SavedFileRef(Uri.fromFile(destFile).toString(), destFile.name, mimeType))
         }
         return saved
     }
@@ -847,6 +1483,18 @@ object DownloadEngine {
                 throw IOException("HTTP Error $code al descargar el GIF directo.")
             }
             val totalBytes = conn.contentLengthLong
+            _state.update {
+                it.copy(
+                    currentStage = DownloadStage(
+                        title = "Descargando GIF",
+                        detail = "Descargando animación...",
+                        isDeterminate = totalBytes > 0L,
+                    ),
+                    progressPercent = 0f,
+                    progressEtaSeconds = -1L,
+                    progressLine = "Descargando GIF...",
+                )
+            }
             var downloaded = 0L
             conn.inputStream.use { input ->
                 destFile.outputStream().use { out ->
@@ -872,6 +1520,86 @@ object DownloadEngine {
         } finally {
             conn.disconnect()
         }
+    }
+
+    private fun handleYtDlpProgressLine(
+        progress: Float,
+        etaInSeconds: Long,
+        line: String,
+        isAudioOnlyDownload: Boolean,
+    ) {
+        val trimmedLine = line.trim()
+        _state.update { current ->
+            val updatedLogs = if (trimmedLine.isNotEmpty()) {
+                appendLog(current.logs, trimmedLine)
+            } else {
+                current.logs
+            }
+            val parsedStage = if (trimmedLine.isNotEmpty()) {
+                parseDownloadStage(
+                    line = trimmedLine,
+                    currentStage = current.currentStage,
+                    isAudioOnly = isAudioOnlyDownload,
+                )
+            } else {
+                null
+            }
+            val newDestination = isDestinationLine(trimmedLine)
+            var nextStage = parsedStage ?: current.currentStage
+            var nextProgress = when {
+                newDestination -> 0f
+                parsedStage != null && !parsedStage.isDeterminate -> 0f
+                progress >= 0f && nextStage.isDeterminate -> progress.coerceIn(0f, 100f)
+                else -> current.progressPercent
+            }
+            var nextEta = when {
+                newDestination -> -1L
+                parsedStage != null && !parsedStage.isDeterminate -> -1L
+                nextStage.isDeterminate -> etaInSeconds
+                else -> -1L
+            }
+
+            if (
+                parsedStage == null &&
+                progress >= 0f &&
+                !nextStage.isDeterminate &&
+                (nextStage.title == "Preparando descarga" || nextStage.title == "Analizando enlace")
+            ) {
+                nextStage = DownloadStage(
+                    title = "Descargando archivo",
+                    detail = "Descargando...",
+                    isDeterminate = true,
+                )
+                nextProgress = progress.coerceIn(0f, 100f)
+                nextEta = etaInSeconds
+            }
+
+            current.copy(
+                progressPercent = nextProgress,
+                progressEtaSeconds = nextEta,
+                progressLine = if (trimmedLine.isNotEmpty()) trimmedLine else current.progressLine,
+                currentStage = nextStage,
+                logs = updatedLogs,
+            )
+        }
+    }
+
+    private fun extractTwitterMediaIndex(url: String): Pair<String, Int>? {
+        val parsed = runCatching { URI(url) }.getOrNull() ?: return null
+        val path = parsed.path ?: return null
+        val segments = path.split('/').filter { it.isNotEmpty() }
+        val statusIdx = segments.indexOfFirst {
+            it.equals("status", ignoreCase = true) || it.equals("statuses", ignoreCase = true)
+        }
+        if (statusIdx < 0 || statusIdx + 3 >= segments.size) return null
+        val statusId = segments[statusIdx + 1]
+        if (!statusId.all { it.isDigit() }) return null
+        if (!segments[statusIdx + 2].equals("video", ignoreCase = true)) return null
+        val mediaNum = segments[statusIdx + 3].toIntOrNull() ?: return null
+        if (mediaNum <= 0) return null
+        val basePath = "/" + segments.subList(0, statusIdx + 2).joinToString("/")
+        val baseUri = URI(parsed.scheme, parsed.authority, basePath, null, null).toString()
+        return baseUri to mediaNum
     }
 
     private fun resolveUniqueFile(dir: File, fileName: String): File {

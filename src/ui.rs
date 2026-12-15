@@ -9,8 +9,8 @@ use crate::history::{
     open_downloaded_file, rename_download,
 };
 use crate::ytdlp::{
-    CancelHandle, DetectedPlatform, DownloadEvent, UpdateEvent, start_download, start_update,
-    supports_thumbnail_embedding,
+    CancelHandle, DetectedPlatform, DownloadEvent, DownloadStage, UpdateEvent, start_download,
+    start_update, supports_thumbnail_embedding,
 };
 use gpui::prelude::*;
 use gpui::*;
@@ -67,6 +67,12 @@ enum UpdateStatus {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AvailableUpdatesInfo {
+    app_latest_version: Option<String>,
+    yt_dlp_latest_version: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
     Save,
@@ -95,6 +101,34 @@ impl SettingsTab {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrimDragMode {
+    Start,
+    End,
+    Window,
+}
+
+struct VideoTrimState {
+    path: PathBuf,
+    file_name: String,
+    platform: String,
+    total_secs: f64,
+    start_secs: f64,
+    end_secs: f64,
+    preview_image: Option<Arc<gpui::Image>>,
+    preview_seq: u64,
+    drag_mode: Option<TrimDragMode>,
+    drag_origin_x: f32,
+    drag_orig_start: f64,
+    drag_orig_end: f64,
+    busy: bool,
+    error: Option<String>,
+}
+
+const TRIM_BAR_WIDTH: f32 = 460.0;
+const TRIM_HANDLE_WIDTH: f32 = 14.0;
+const TRIM_USABLE_WIDTH: f32 = TRIM_BAR_WIDTH - TRIM_HANDLE_WIDTH * 2.0;
+
 pub struct DownloadAnyApp {
     runtime: RuntimeStatus,
     config: DownloadConfig,
@@ -116,15 +150,23 @@ pub struct DownloadAnyApp {
     // Active download & updater state
     status: DownloadStatus,
     update_status: UpdateStatus,
+    download_modal_open: bool,
+    download_run_id: u64,
+    current_stage: DownloadStage,
     progress_percent: f32,
     progress_speed: String,
     progress_eta: String,
     progress_total: String,
+    last_saved_files: Vec<PathBuf>,
     logs: Vec<String>,
     cancel_handle: Option<CancelHandle>,
     show_logs: bool,
     logs_copied: bool,
     download_youtube_playlist: bool,
+
+    // Startup update availability modal
+    update_available_modal: Option<AvailableUpdatesInfo>,
+    update_modal_dismissed: bool,
 
     // Zero-extension browser login assistant state
     login_session: Option<Arc<crate::cookies::LoginSession>>,
@@ -142,6 +184,9 @@ pub struct DownloadAnyApp {
 
     // First-launch changelog modal
     whats_new_modal: Option<ChangelogRelease>,
+
+    // Video trim modal
+    trim_modal: Option<VideoTrimState>,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -233,9 +278,23 @@ impl DownloadAnyApp {
 
         // Prepare bundled runtime asynchronously so the window opens immediately.
         let (tx, rx) = mpsc::channel::<Result<BundledRuntime, String>>();
+        let (upd_tx, upd_rx) = mpsc::channel::<AvailableUpdatesInfo>();
         std::thread::spawn(move || {
             let res = BundledRuntime::prepare().map_err(|e| format!("{e:#}"));
+            let runtime_for_check = res.as_ref().ok().cloned();
             let _ = tx.send(res);
+
+            // Lightweight, read-only startup check for app and engine updates.
+            let app_latest_version = crate::updater::check_app_update_available();
+            let yt_dlp_latest_version = runtime_for_check
+                .as_ref()
+                .and_then(crate::ytdlp::check_ytdlp_update_available);
+            if app_latest_version.is_some() || yt_dlp_latest_version.is_some() {
+                let _ = upd_tx.send(AvailableUpdatesInfo {
+                    app_latest_version,
+                    yt_dlp_latest_version,
+                });
+            }
         });
 
         cx.spawn(async move |this, cx| {
@@ -260,6 +319,31 @@ impl DownloadAnyApp {
         })
         .detach();
 
+        cx.spawn(async move |this, cx| {
+            loop {
+                match upd_rx.try_recv() {
+                    Ok(info) => {
+                        let _ = this.update(cx, |app, cx| {
+                            if !app.update_modal_dismissed
+                                && app.update_status == UpdateStatus::Idle
+                            {
+                                app.update_available_modal = Some(info);
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(120))
+                            .await;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        })
+        .detach();
+
         let app_icon = Arc::new(gpui::Image::from_bytes(
             gpui::ImageFormat::Png,
             crate::APP_ICON_UI_PNG.to_vec(),
@@ -280,15 +364,21 @@ impl DownloadAnyApp {
             extra_args_input,
             status: DownloadStatus::Idle,
             update_status: UpdateStatus::Idle,
+            download_modal_open: false,
+            download_run_id: 0,
+            current_stage: DownloadStage::preparing(),
             progress_percent: 0.0,
             progress_speed: String::new(),
             progress_eta: String::new(),
             progress_total: String::new(),
+            last_saved_files: Vec::new(),
             logs: Vec::new(),
             cancel_handle: None,
             show_logs: false,
             logs_copied: false,
             download_youtube_playlist: false,
+            update_available_modal: None,
+            update_modal_dismissed: false,
             login_session: None,
             login_capturing: false,
             login_status: None,
@@ -300,6 +390,7 @@ impl DownloadAnyApp {
             confirm_delete_path: None,
             downloads_feedback: None,
             whats_new_modal,
+            trim_modal: None,
             _subscriptions: vec![url_sub, tpl_sub, rename_sub],
         }
     }
@@ -312,10 +403,269 @@ impl DownloadAnyApp {
         }
     }
 
+    fn dismiss_update_available_modal(&mut self, cx: &mut Context<Self>) {
+        self.update_available_modal = None;
+        self.update_modal_dismissed = true;
+        cx.notify();
+    }
+
+    fn close_download_modal(&mut self, cx: &mut Context<Self>) {
+        if self.status == DownloadStatus::Running {
+            return;
+        }
+        self.download_modal_open = false;
+        self.status = DownloadStatus::Idle;
+        self.show_logs = false;
+        cx.notify();
+    }
+
     fn run_auto_delete_if_enabled(&mut self) {
         if let Some(max_age) = self.config.auto_delete_after.max_age_secs() {
             let _ = cleanup_expired_downloads(max_age);
         }
+    }
+
+    fn begin_trim_video(
+        &mut self,
+        path: PathBuf,
+        file_name: String,
+        platform: String,
+        cx: &mut Context<Self>,
+    ) {
+        let RuntimeStatus::Ready(rt) = &self.runtime else {
+            self.downloads_feedback = Some((
+                false,
+                "El motor todavía se está preparando. Esperá unos segundos.".to_string(),
+            ));
+            cx.notify();
+            return;
+        };
+
+        let ffmpeg_dir = rt.ffmpeg_dir.clone();
+        let ffmpeg_path = rt.ffmpeg_path.clone();
+        let probe_path = path.clone();
+
+        let (tx, rx) = mpsc::channel::<Result<(f64, Option<Vec<u8>>), String>>();
+        std::thread::spawn(move || {
+            let res = crate::trimmer::probe_duration_secs(&ffmpeg_dir, &probe_path)
+                .map_err(|e| format!("{e}"))
+                .and_then(|dur| {
+                    if dur < 1.5 {
+                        Err("Este archivo es demasiado corto para recortar.".to_string())
+                    } else {
+                        let frame = crate::trimmer::extract_preview_frame_png(
+                            &ffmpeg_path,
+                            &probe_path,
+                            0.0,
+                        );
+                        Ok((dur, frame))
+                    }
+                });
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        let _ = this.update(cx, |app, cx| {
+                            match res {
+                                Ok((total_secs, frame_png)) => {
+                                    let preview_image = frame_png.map(|bytes| {
+                                        Arc::new(gpui::Image::from_bytes(
+                                            gpui::ImageFormat::Png,
+                                            bytes,
+                                        ))
+                                    });
+                                    app.trim_modal = Some(VideoTrimState {
+                                        path,
+                                        file_name,
+                                        platform,
+                                        total_secs,
+                                        start_secs: 0.0,
+                                        end_secs: total_secs,
+                                        preview_image,
+                                        preview_seq: 1,
+                                        drag_mode: None,
+                                        drag_origin_x: 0.0,
+                                        drag_orig_start: 0.0,
+                                        drag_orig_end: total_secs,
+                                        busy: false,
+                                        error: None,
+                                    });
+                                }
+                                Err(err) => {
+                                    app.downloads_feedback = Some((false, err));
+                                }
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(40))
+                            .await;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn request_trim_preview_frame(&mut self, timestamp_secs: f64, cx: &mut Context<Self>) {
+        let RuntimeStatus::Ready(rt) = &self.runtime else {
+            return;
+        };
+        let Some(trim) = self.trim_modal.as_mut() else {
+            return;
+        };
+        trim.preview_seq = trim.preview_seq.wrapping_add(1);
+        let seq = trim.preview_seq;
+        let ffmpeg_path = rt.ffmpeg_path.clone();
+        let path = trim.path.clone();
+
+        let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>();
+        std::thread::spawn(move || {
+            let png = crate::trimmer::extract_preview_frame_png(&ffmpeg_path, &path, timestamp_secs);
+            let _ = tx.send(png);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(maybe_png) => {
+                        let _ = this.update(cx, |app, cx| {
+                            if let Some(trim) = app.trim_modal.as_mut()
+                                && trim.preview_seq == seq
+                                && let Some(bytes) = maybe_png
+                            {
+                                trim.preview_image = Some(Arc::new(gpui::Image::from_bytes(
+                                    gpui::ImageFormat::Png,
+                                    bytes,
+                                )));
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(35))
+                            .await;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn nudge_trim_start(&mut self, delta: f64, cx: &mut Context<Self>) {
+        let ts = {
+            let Some(trim) = self.trim_modal.as_mut() else {
+                return;
+            };
+            if trim.busy {
+                return;
+            }
+            let min_span = 1.0_f64.min(trim.total_secs);
+            trim.start_secs = (trim.start_secs + delta).clamp(0.0, (trim.end_secs - min_span).max(0.0));
+            trim.start_secs
+        };
+        cx.notify();
+        self.request_trim_preview_frame(ts, cx);
+    }
+
+    fn nudge_trim_end(&mut self, delta: f64, cx: &mut Context<Self>) {
+        let ts = {
+            let Some(trim) = self.trim_modal.as_mut() else {
+                return;
+            };
+            if trim.busy {
+                return;
+            }
+            let min_span = 1.0_f64.min(trim.total_secs);
+            trim.end_secs = (trim.end_secs + delta).clamp((trim.start_secs + min_span).min(trim.total_secs), trim.total_secs);
+            trim.end_secs
+        };
+        cx.notify();
+        self.request_trim_preview_frame(ts, cx);
+    }
+
+    fn commit_trim_video(&mut self, cx: &mut Context<Self>) {
+        let RuntimeStatus::Ready(rt) = &self.runtime else {
+            return;
+        };
+        let ffmpeg_path = rt.ffmpeg_path.clone();
+        let (path, platform, start_secs, dur_secs) = {
+            let Some(trim) = self.trim_modal.as_mut() else {
+                return;
+            };
+            if trim.busy {
+                return;
+            }
+            trim.busy = true;
+            trim.error = None;
+            (
+                trim.path.clone(),
+                trim.platform.clone(),
+                trim.start_secs,
+                (trim.end_secs - trim.start_secs).max(0.5),
+            )
+        };
+        cx.notify();
+
+        let (tx, rx) = mpsc::channel::<Result<PathBuf, String>>();
+        std::thread::spawn(move || {
+            let res = crate::trimmer::trim_video(&ffmpeg_path, &path, start_secs, dur_secs)
+                .map_err(|e| format!("{e}"));
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        let _ = this.update(cx, |app, cx| {
+                            match res {
+                                Ok(out_path) => {
+                                    let saved_name = out_path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("video recortado")
+                                        .to_string();
+                                    crate::history::record_download(&out_path, "", &platform);
+                                    app.trim_modal = None;
+                                    app.downloads = load_existing();
+                                    app.ensure_download_thumbnails(cx);
+                                    app.downloads_feedback = Some((
+                                        true,
+                                        format!("Video recortado guardado: {saved_name}"),
+                                    ));
+                                }
+                                Err(err) => {
+                                    if let Some(trim) = app.trim_modal.as_mut() {
+                                        trim.busy = false;
+                                        trim.error = Some(err);
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(60))
+                            .await;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        })
+        .detach();
     }
 
     fn sync_inputs_to_config(&mut self, cx: &App) {
@@ -553,9 +903,13 @@ impl DownloadAnyApp {
         }
 
         if self.update_status == UpdateStatus::Updating {
+            self.logs.clear();
+            self.show_logs = false;
+            self.logs_copied = false;
             self.status = DownloadStatus::Error(
                 "Esperá a que termine la actualización antes de descargar.".to_string(),
             );
+            self.download_modal_open = true;
             cx.notify();
             return;
         }
@@ -563,14 +917,22 @@ impl DownloadAnyApp {
         let runtime = match &self.runtime {
             RuntimeStatus::Ready(runtime) => runtime.clone(),
             RuntimeStatus::Preparing => {
+                self.logs.clear();
+                self.show_logs = false;
+                self.logs_copied = false;
                 self.status = DownloadStatus::Error(
                     "Esperá un momento, la aplicación se está iniciando...".to_string(),
                 );
+                self.download_modal_open = true;
                 cx.notify();
                 return;
             }
             RuntimeStatus::Failed(err) => {
+                self.logs.clear();
+                self.show_logs = false;
+                self.logs_copied = false;
                 self.status = DownloadStatus::Error(err.clone());
+                self.download_modal_open = true;
                 cx.notify();
                 return;
             }
@@ -579,19 +941,28 @@ impl DownloadAnyApp {
         self.sync_inputs_to_config(cx);
         let raw_url = self.url_input.read(cx).value().to_string();
         if raw_url.trim().is_empty() {
+            self.logs.clear();
+            self.show_logs = false;
+            self.logs_copied = false;
             self.status = DownloadStatus::Error(
                 "Pegá un enlace antes de descargar.".to_string(),
             );
+            self.download_modal_open = true;
             cx.notify();
             return;
         }
 
         self.show_services = false;
+        self.download_run_id = self.download_run_id.wrapping_add(1);
+        let run_id = self.download_run_id;
+        self.download_modal_open = true;
+        self.current_stage = DownloadStage::preparing();
         self.status = DownloadStatus::Running;
         self.progress_percent = 0.0;
         self.progress_speed.clear();
         self.progress_eta.clear();
         self.progress_total.clear();
+        self.last_saved_files.clear();
         self.logs.clear();
         self.show_logs = false;
         self.logs_copied = false;
@@ -622,10 +993,25 @@ impl DownloadAnyApp {
 
                 if !batch.is_empty() {
                     let update_res = this.update(cx, |app, cx| {
+                        if app.download_run_id != run_id {
+                            finished = true;
+                            return;
+                        }
                         for ev in batch {
                             match ev {
                                 DownloadEvent::Started { command_preview } => {
                                     app.push_log(format!("$ {command_preview}"));
+                                }
+                                DownloadEvent::Stage(stage) => {
+                                    let should_reset_progress =
+                                        app.current_stage != stage || stage.is_determinate;
+                                    app.current_stage = stage;
+                                    if should_reset_progress {
+                                        app.progress_percent = 0.0;
+                                        app.progress_speed.clear();
+                                        app.progress_eta.clear();
+                                        app.progress_total.clear();
+                                    }
                                 }
                                 DownloadEvent::Progress {
                                     percent,
@@ -633,6 +1019,18 @@ impl DownloadAnyApp {
                                     eta,
                                     total,
                                 } => {
+                                    if !app.current_stage.is_determinate
+                                        && matches!(
+                                            app.current_stage.title.as_str(),
+                                            "Preparando descarga" | "Analizando enlace"
+                                        )
+                                    {
+                                        app.current_stage = DownloadStage::new(
+                                            "Descargando archivo",
+                                            "Descargando...",
+                                            true,
+                                        );
+                                    }
                                     app.progress_percent = percent;
                                     app.progress_speed = speed;
                                     app.progress_eta = eta;
@@ -641,7 +1039,8 @@ impl DownloadAnyApp {
                                 DownloadEvent::Log(line) => {
                                     app.push_log(line);
                                 }
-                                DownloadEvent::FileSaved(_path) => {
+                                DownloadEvent::FileSaved(path) => {
+                                    app.last_saved_files.push(path);
                                     app.downloads = load_existing();
                                     app.ensure_download_thumbnails(cx);
                                 }
@@ -666,7 +1065,7 @@ impl DownloadAnyApp {
 
                 if !finished {
                     cx.background_executor()
-                        .timer(Duration::from_millis(50))
+                        .timer(Duration::from_millis(25))
                         .await;
                 }
             }
@@ -684,6 +1083,8 @@ impl DownloadAnyApp {
             _ => return,
         };
 
+        self.update_available_modal = None;
+        self.update_modal_dismissed = true;
         self.update_status = UpdateStatus::Updating;
         self.logs.clear();
         self.show_logs = false;
@@ -769,11 +1170,19 @@ impl DownloadAnyApp {
     }
 
     fn cancel_download(&mut self, cx: &mut Context<Self>) {
+        self.download_run_id = self.download_run_id.wrapping_add(1);
         if let Some(handle) = self.cancel_handle.take() {
             handle.cancel();
-            self.push_log("Cancelando descarga...".to_string());
-            cx.notify();
         }
+        self.download_modal_open = false;
+        self.status = DownloadStatus::Idle;
+        self.progress_percent = 0.0;
+        self.progress_speed.clear();
+        self.progress_eta.clear();
+        self.progress_total.clear();
+        self.current_stage = DownloadStage::preparing();
+        self.show_logs = false;
+        cx.notify();
     }
 
     fn push_log(&mut self, line: String) {
@@ -1638,97 +2047,6 @@ impl DownloadAnyApp {
                     .into_any_element()
             });
 
-        // Subtle status/progress area only shown when active or after a download
-        let status_section = match &self.status {
-            DownloadStatus::Idle => None,
-            DownloadStatus::Running => Some(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .px_3p5()
-                    .py_2p5()
-                    .rounded_xl()
-                    .bg(rgb(0x111111))
-                    .border_1()
-                    .border_color(rgb(0x262626))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(
-                                div()
-                                    .font_family(mono_font)
-                                    .text_color(rgb(0xe5e5e5))
-                                    .child(format!("Descargando · {:.1}%", self.progress_percent)),
-                            )
-                            .child(
-                                div()
-                                    .font_family(mono_font)
-                                    .text_color(rgb(0x8a8a8a))
-                                    .child(format!(
-                                        "{}{}{}",
-                                        self.progress_speed,
-                                        if self.progress_eta.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(" · ETA {}", self.progress_eta)
-                                        },
-                                        if self.progress_total.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(" · {}", self.progress_total)
-                                        },
-                                    )),
-                            ),
-                    )
-                    .child(Progress::new("download-progress").value(self.progress_percent)),
-            ),
-            DownloadStatus::Success(msg) => Some(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3p5()
-                    .py_2()
-                    .rounded_xl()
-                    .bg(rgb(0x0e1f16))
-                    .border_1()
-                    .border_color(rgb(0x1d4d34))
-                    .text_xs()
-                    .text_color(rgb(0x6ee7a8))
-                    .child(msg.clone())
-                    .child(
-                        div()
-                            .id("open-folder-after-ok")
-                            .cursor_pointer()
-                            .text_color(rgb(0xb8f5d4))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_downloads_folder(cx);
-                            }))
-                            .child("Abrir carpeta"),
-                    ),
-            ),
-            DownloadStatus::Error(msg) => Some(
-                div()
-                    .w_full()
-                    .px_3p5()
-                    .py_2()
-                    .rounded_xl()
-                    .bg(rgb(0x241013))
-                    .border_1()
-                    .border_color(rgb(0x5c2028))
-                    .text_xs()
-                    .text_color(rgb(0xff8c97))
-                    .child(msg.clone()),
-            ),
-        };
-
         let runtime_footer_text = match &self.runtime {
             RuntimeStatus::Preparing => ("Iniciando...", 0xf5b942),
             RuntimeStatus::Ready(_) => ("Listo", 0x4ade80),
@@ -1847,11 +2165,7 @@ impl DownloadAnyApp {
                                             }),
                                     )
                                     .child(div().flex_shrink_0().child(paste_button)),
-                            )
-                            .children(status_section)
-                            .when(matches!(self.status, DownloadStatus::Error(_)), |col| {
-                                col.children(self.render_logs_drawer(cx))
-                            }),
+                            ),
                     ),
             )
             .child(
@@ -2938,6 +3252,9 @@ impl DownloadAnyApp {
                     .into_any_element()
                 } else {
                     let open_path = item.path.clone();
+                    let trim_path = item.path.clone();
+                    let trim_name = item.file_name.clone();
+                    let trim_platform = item.platform.clone();
                     let rename_path = item.path.clone();
                     let rename_name = item.file_name.clone();
                     let delete_path = item.path.clone();
@@ -3080,6 +3397,31 @@ impl DownloadAnyApp {
                                             }))
                                             .child("Abrir"),
                                     )
+                                    .when(!is_audio, |row| {
+                                        row.child(
+                                            div()
+                                                .id(("dl-trim", idx))
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded_lg()
+                                                .cursor_pointer()
+                                                .bg(rgb(0x181818))
+                                                .border_1()
+                                                .border_color(rgb(0x282828))
+                                                .hover(|s| s.bg(rgb(0x262626)))
+                                                .text_xs()
+                                                .text_color(rgb(0xe5e5e5))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.begin_trim_video(
+                                                        trim_path.clone(),
+                                                        trim_name.clone(),
+                                                        trim_platform.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("Recortar"),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id(("dl-rename", idx))
@@ -3369,7 +3711,7 @@ impl DownloadAnyApp {
                                             .font_family(mono_font)
                                             .text_xs()
                                             .text_color(rgb(0x7c7c7c))
-                                            .child("v0.4.0"),
+                                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                                     ),
                             )
                             .child(
@@ -3487,6 +3829,1162 @@ impl DownloadAnyApp {
                     ),
             )
     }
+    fn render_trim_modal(&self, trim: &VideoTrimState, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        let mono_font = "Consolas";
+        #[cfg(not(windows))]
+        let mono_font = "monospace";
+
+        let total = trim.total_secs.max(1.0);
+        let start_frac = (trim.start_secs / total).clamp(0.0, 1.0) as f32;
+        let end_frac = (trim.end_secs / total).clamp(start_frac as f64, 1.0) as f32;
+        let left_x = start_frac * TRIM_USABLE_WIDTH;
+        let right_x = TRIM_HANDLE_WIDTH + end_frac * TRIM_USABLE_WIDTH;
+        let sel_width = (right_x - left_x + TRIM_HANDLE_WIDTH).max(TRIM_HANDLE_WIDTH * 2.0);
+        let selected_dur = (trim.end_secs - trim.start_secs).max(0.0);
+        let busy = trim.busy;
+        let range_text = format!(
+            "{} → {}",
+            crate::trimmer::format_mm_ss(trim.start_secs),
+            crate::trimmer::format_mm_ss(trim.end_secs)
+        );
+        let dur_badge = format!("{selected_dur:.1}s");
+        let total_text = format!("Total {}", crate::trimmer::format_mm_ss(total));
+        let preview = trim.preview_image.clone();
+        let file_name = trim.file_name.clone();
+        let err_msg = trim.error.clone();
+
+        let step_btn = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(0x181818))
+                .border_1()
+                .border_color(rgb(0x2a2a2a))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0x242424)))
+                .font_family(mono_font)
+                .text_xs()
+                .text_color(rgb(0xd4d4d4))
+                .child(label)
+        };
+
+        div()
+            .id("trim-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x000000cc))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_5()
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                let Some(trim) = this.trim_modal.as_mut() else {
+                    return;
+                };
+                if trim.busy {
+                    return;
+                }
+                let Some(mode) = trim.drag_mode else {
+                    return;
+                };
+                let dx_px: f32 = f32::from(event.position.x) - trim.drag_origin_x;
+                let delta_secs = (dx_px as f64 / TRIM_USABLE_WIDTH as f64) * trim.total_secs;
+                let min_span = 1.0_f64.min(trim.total_secs);
+
+                match mode {
+                    TrimDragMode::Start => {
+                        let max_s = (trim.drag_orig_end - min_span).max(0.0);
+                        trim.start_secs = (trim.drag_orig_start + delta_secs).clamp(0.0, max_s);
+                    }
+                    TrimDragMode::End => {
+                        let min_e = (trim.drag_orig_start + min_span).min(trim.total_secs);
+                        trim.end_secs = (trim.drag_orig_end + delta_secs).clamp(min_e, trim.total_secs);
+                    }
+                    TrimDragMode::Window => {
+                        let span = (trim.drag_orig_end - trim.drag_orig_start).max(min_span);
+                        let max_s = (trim.total_secs - span).max(0.0);
+                        let next_s = (trim.drag_orig_start + delta_secs).clamp(0.0, max_s);
+                        trim.start_secs = next_s;
+                        trim.end_secs = (next_s + span).min(trim.total_secs);
+                    }
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    let focus_ts = {
+                        let Some(trim) = this.trim_modal.as_mut() else {
+                            return;
+                        };
+                        let mode = trim.drag_mode.take();
+                        match mode {
+                            Some(TrimDragMode::Start) | Some(TrimDragMode::Window) => {
+                                Some(trim.start_secs)
+                            }
+                            Some(TrimDragMode::End) => Some(trim.end_secs),
+                            None => None,
+                        }
+                    };
+                    if let Some(ts) = focus_ts {
+                        this.request_trim_preview_frame(ts, cx);
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .id("trim-modal-card")
+                    .w(px(500.0))
+                    .rounded_2xl()
+                    .bg(rgb(0x111111))
+                    .border_1()
+                    .border_color(rgb(0x2a2a2a))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .font_family(mono_font)
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xf5f5f5))
+                                            .child("Recortar video"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x888888))
+                                            .truncate()
+                                            .child(file_name),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("trim-close-x")
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded_lg()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(!busy, |el| {
+                                        el.cursor_pointer()
+                                            .hover(|s| s.bg(rgb(0x222222)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.trim_modal = None;
+                                                cx.notify();
+                                            }))
+                                    })
+                                    .child(svg_icon(ICON_X, 14.0, rgb(0x9a9a9a))),
+                            ),
+                    )
+                    .child(
+                        // Frame preview box
+                        div()
+                            .w(px(TRIM_BAR_WIDTH))
+                            .h(px(200.0))
+                            .rounded_xl()
+                            .overflow_hidden()
+                            .bg(rgb(0x070707))
+                            .border_1()
+                            .border_color(rgb(0x222222))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if let Some(frame_img) = preview {
+                                img(frame_img)
+                                    .max_w(px(TRIM_BAR_WIDTH))
+                                    .max_h(px(200.0))
+                                    .object_fit(ObjectFit::Contain)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x6e6e6e))
+                                    .child("Cargando vista previa...")
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(
+                        // Range readout + total duration
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_family(mono_font)
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xf2f2f2))
+                                            .child(range_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(rgb(0x181818))
+                                            .border_1()
+                                            .border_color(rgb(0x2a2a2a))
+                                            .font_family(mono_font)
+                                            .text_xs()
+                                            .text_color(rgb(0x6ee7a8))
+                                            .child(dur_badge),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font)
+                                    .text_xs()
+                                    .text_color(rgb(0x888888))
+                                    .child(total_text),
+                            ),
+                    )
+                    .child(
+                        // Interactive dual-handle timeline trimmer
+                        div()
+                            .relative()
+                            .w(px(TRIM_BAR_WIDTH))
+                            .h(px(44.0))
+                            .flex()
+                            .items_center()
+                            .child(
+                                // Background track
+                                div()
+                                    .w_full()
+                                    .h(px(36.0))
+                                    .rounded_lg()
+                                    .bg(rgb(0x090909))
+                                    .border_1()
+                                    .border_color(rgb(0x262626)),
+                            )
+                            .child(
+                                // Active selected window + left/right drag handles
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left(px(left_x))
+                                    .w(px(sel_width))
+                                    .h(px(44.0))
+                                    .rounded_lg()
+                                    .bg(rgba(0xffffff26))
+                                    .border_2()
+                                    .border_color(rgb(0xf2f2f2))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .id("trim-handle-start")
+                                            .w(px(TRIM_HANDLE_WIDTH))
+                                            .h_full()
+                                            .bg(rgb(0xf2f2f2))
+                                            .cursor_ew_resize()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                                    if let Some(trim) = this.trim_modal.as_mut()
+                                                        && !trim.busy
+                                                    {
+                                                        trim.drag_mode = Some(TrimDragMode::Start);
+                                                        trim.drag_origin_x = f32::from(event.position.x);
+                                                        trim.drag_orig_start = trim.start_secs;
+                                                        trim.drag_orig_end = trim.end_secs;
+                                                        cx.stop_propagation();
+                                                    }
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(2.0))
+                                                    .h(px(16.0))
+                                                    .rounded_sm()
+                                                    .bg(rgb(0x0a0a0a)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("trim-window-body")
+                                            .flex_1()
+                                            .h_full()
+                                            .cursor_grab()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                                    if let Some(trim) = this.trim_modal.as_mut()
+                                                        && !trim.busy
+                                                    {
+                                                        trim.drag_mode = Some(TrimDragMode::Window);
+                                                        trim.drag_origin_x = f32::from(event.position.x);
+                                                        trim.drag_orig_start = trim.start_secs;
+                                                        trim.drag_orig_end = trim.end_secs;
+                                                        cx.stop_propagation();
+                                                    }
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("trim-handle-end")
+                                            .w(px(TRIM_HANDLE_WIDTH))
+                                            .h_full()
+                                            .bg(rgb(0xf2f2f2))
+                                            .cursor_ew_resize()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                                    if let Some(trim) = this.trim_modal.as_mut()
+                                                        && !trim.busy
+                                                    {
+                                                        trim.drag_mode = Some(TrimDragMode::End);
+                                                        trim.drag_origin_x = f32::from(event.position.x);
+                                                        trim.drag_orig_start = trim.start_secs;
+                                                        trim.drag_orig_end = trim.end_secs;
+                                                        cx.stop_propagation();
+                                                    }
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(2.0))
+                                                    .h(px(16.0))
+                                                    .rounded_sm()
+                                                    .bg(rgb(0x0a0a0a)),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        // Precision nudge buttons for Start & End
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x7c7c7c))
+                                            .pr_1()
+                                            .child("Inicio"),
+                                    )
+                                    .child(step_btn("trim-s-minus", "-1s").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.nudge_trim_start(-1.0, cx);
+                                        },
+                                    )))
+                                    .child(step_btn("trim-s-plus", "+1s").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.nudge_trim_start(1.0, cx);
+                                        },
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x7c7c7c))
+                                            .pr_1()
+                                            .child("Fin"),
+                                    )
+                                    .child(step_btn("trim-e-minus", "-1s").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.nudge_trim_end(-1.0, cx);
+                                        },
+                                    )))
+                                    .child(step_btn("trim-e-plus", "+1s").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.nudge_trim_end(1.0, cx);
+                                        },
+                                    ))),
+                            ),
+                    )
+                    .when_some(err_msg, |card, msg| {
+                        card.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_lg()
+                                .bg(rgb(0x241013))
+                                .border_1()
+                                .border_color(rgb(0x5c2028))
+                                .text_xs()
+                                .text_color(rgb(0xff8c97))
+                                .child(msg),
+                        )
+                    })
+                    .child(
+                        div()
+                            .pt_1()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x7c7c7c))
+                                    .child(if busy {
+                                        "Recortando video..."
+                                    } else {
+                                        "Arrastrá los bordes o el centro para ajustar."
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("trim-cancel-btn")
+                                            .px_3p5()
+                                            .py_2()
+                                            .rounded_xl()
+                                            .bg(rgb(0x181818))
+                                            .border_1()
+                                            .border_color(rgb(0x2c2c2c))
+                                            .font_family(mono_font)
+                                            .text_xs()
+                                            .text_color(rgb(0xc8c8c8))
+                                            .when(!busy, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| s.bg(rgb(0x242424)))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.trim_modal = None;
+                                                        cx.notify();
+                                                    }))
+                                            })
+                                            .child("Cancelar"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("trim-save-btn")
+                                            .px_4()
+                                            .py_2()
+                                            .rounded_xl()
+                                            .bg(if busy { rgb(0x2a2a2a) } else { rgb(0xf2f2f2) })
+                                            .font_family(mono_font)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if busy {
+                                                rgb(0x888888)
+                                            } else {
+                                                rgb(0x0a0a0a)
+                                            })
+                                            .when(!busy, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| s.bg(rgb(0xffffff)))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.commit_trim_video(cx);
+                                                    }))
+                                            })
+                                            .child(if busy {
+                                                "Recortando..."
+                                            } else {
+                                                "Guardar recorte"
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_download_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        let mono_font = "Consolas";
+        #[cfg(not(windows))]
+        let mono_font = "monospace";
+
+        let is_running = self.status == DownloadStatus::Running;
+
+        let card_content = match &self.status {
+            DownloadStatus::Running => {
+                let stage_title = self.current_stage.title.clone();
+                let stage_detail = self.current_stage.detail.clone();
+                let is_determinate = self.current_stage.is_determinate;
+
+                let mut meta_parts = Vec::new();
+                let speed = self.progress_speed.trim();
+                if !speed.is_empty() && !speed.eq_ignore_ascii_case("n/a") {
+                    meta_parts.push(speed.to_string());
+                }
+                let eta = self.progress_eta.trim();
+                if !eta.is_empty() && !eta.eq_ignore_ascii_case("n/a") {
+                    meta_parts.push(format!("Restante {eta}"));
+                }
+                let total = self.progress_total.trim();
+                if !total.is_empty() && !total.eq_ignore_ascii_case("n/a") {
+                    meta_parts.push(total.to_string());
+                }
+                let meta_text = meta_parts.join(" · ");
+
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_3p5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w_2()
+                                            .h_2()
+                                            .rounded_full()
+                                            .bg(rgb(0xf5b942))
+                                            .with_animation(
+                                                "download-modal-pulse-dot",
+                                                Animation::new(Duration::from_millis(1200))
+                                                    .repeat()
+                                                    .with_easing(ease_in_out),
+                                                |dot, delta| {
+                                                    let wave = (delta * std::f32::consts::PI).sin();
+                                                    dot.opacity(0.35 + 0.65 * wave)
+                                                },
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font)
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xf5f5f5))
+                                            .child(stage_title),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0x9a9a9a))
+                                    .child(stage_detail),
+                            ),
+                    )
+                    .child(if is_determinate && self.progress_percent > 0.0 {
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .px_3p5()
+                            .py_3()
+                            .rounded_xl()
+                            .bg(rgb(0x141519))
+                            .border_1()
+                            .border_color(rgb(0x262626))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .font_family(mono_font)
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xf2f2f2))
+                                            .child(format!("{:.1}%", self.progress_percent)),
+                                    )
+                                    .when(!meta_text.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .text_color(rgb(0x8e8e8e))
+                                                .child(meta_text),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Progress::new("download-modal-progress")
+                                    .value(self.progress_percent)
+                                    .color(rgb(0xf2f2f2)),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .px_3p5()
+                            .py_3()
+                            .rounded_xl()
+                            .bg(rgb(0x141519))
+                            .border_1()
+                            .border_color(rgb(0x262626))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_family(mono_font)
+                                            .text_xs()
+                                            .text_color(rgb(0xd4d4d4))
+                                            .child("Procesando..."),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x7c7c7c))
+                                            .child("Esperá un momento"),
+                                    ),
+                            )
+                            .child(
+                                Progress::new("download-modal-progress-loading")
+                                    .loading(true)
+                                    .color(rgb(0xf2f2f2)),
+                            )
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("download-modal-cancel-btn")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .cursor_pointer()
+                                    .bg(rgb(0x2a1215))
+                                    .border_1()
+                                    .border_color(rgb(0x6b242d))
+                                    .hover(|s| s.bg(rgb(0x3b181d)))
+                                    .font_family(mono_font)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xff8c97))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_download(cx);
+                                    }))
+                                    .child("Cancelar"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            DownloadStatus::Success(_) => {
+                let dest_dir = if self.config.output_dir.trim().is_empty() {
+                    DownloadConfig::default_download_dir()
+                } else {
+                    PathBuf::from(self.config.output_dir.trim())
+                };
+                let dest_display = dest_dir.display().to_string();
+
+                let primary_summary = match self.last_saved_files.len() {
+                    0 => "El archivo ya está disponible en tu carpeta de descargas.".to_string(),
+                    1 => self.last_saved_files[0]
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| self.last_saved_files[0].display().to_string()),
+                    n => format!("Se guardaron {n} archivos."),
+                };
+
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_3p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w_2()
+                                            .h_2()
+                                            .rounded_full()
+                                            .bg(rgb(0x4ade80)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font)
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xf5f5f5))
+                                            .child("¡Descarga completa!"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("download-modal-ok-x")
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded_lg()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0x222222)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_download_modal(cx);
+                                    }))
+                                    .child(svg_icon(ICON_X, 14.0, rgb(0x9a9a9a))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .px_3p5()
+                            .py_3()
+                            .rounded_xl()
+                            .bg(rgb(0x141519))
+                            .border_1()
+                            .border_color(rgb(0x262626))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0xe8e8e8))
+                                    .child(primary_summary),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x8a8a8a))
+                                    .child(format!("Guardado en {dest_display}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("download-modal-open-folder-btn")
+                                    .px_3p5()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .cursor_pointer()
+                                    .bg(rgb(0x181818))
+                                    .border_1()
+                                    .border_color(rgb(0x2c2c2c))
+                                    .hover(|s| s.bg(rgb(0x242424)))
+                                    .font_family(mono_font)
+                                    .text_xs()
+                                    .text_color(rgb(0xd4d4d4))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_downloads_folder(cx);
+                                    }))
+                                    .child("Abrir carpeta"),
+                            )
+                            .child(
+                                div()
+                                    .id("download-modal-close-btn")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .cursor_pointer()
+                                    .bg(rgb(0xf2f2f2))
+                                    .hover(|s| s.bg(rgb(0xffffff)))
+                                    .font_family(mono_font)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0a0a0a))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_download_modal(cx);
+                                    }))
+                                    .child("Cerrar"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            DownloadStatus::Error(msg) => {
+                let msg = msg.clone();
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_3p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w_2()
+                                            .h_2()
+                                            .rounded_full()
+                                            .bg(rgb(0xf87171)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font)
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xff8c97))
+                                            .child("Error en la descarga"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("download-modal-err-x")
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded_lg()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0x222222)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_download_modal(cx);
+                                    }))
+                                    .child(svg_icon(ICON_X, 14.0, rgb(0x9a9a9a))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .px_3p5()
+                            .py_2p5()
+                            .rounded_xl()
+                            .bg(rgb(0x241013))
+                            .border_1()
+                            .border_color(rgb(0x5c2028))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0xffa4ad))
+                                    .child(msg),
+                            )
+                            .when(!self.logs.is_empty(), |box_el| {
+                                box_el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xd48b93))
+                                        .child("Más detalles en error-log.txt."),
+                                )
+                            }),
+                    )
+                    .children(self.render_logs_drawer(cx))
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("download-modal-error-close-btn")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .cursor_pointer()
+                                    .bg(rgb(0xf2f2f2))
+                                    .hover(|s| s.bg(rgb(0xffffff)))
+                                    .font_family(mono_font)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0a0a0a))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_download_modal(cx);
+                                    }))
+                                    .child("Cerrar"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            DownloadStatus::Idle => div().into_any_element(),
+        };
+
+        div()
+            .id("download-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x000000cc))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .when(!is_running, |el| {
+                el.on_click(cx.listener(|this, _, _, cx| {
+                    this.close_download_modal(cx);
+                }))
+            })
+            .child(
+                div()
+                    .id("download-modal-card")
+                    .w_full()
+                    .max_w(px(500.0))
+                    .rounded_2xl()
+                    .bg(rgb(0x0e0f12))
+                    .border_1()
+                    .border_color(rgb(0x2a2a2a))
+                    .p_5()
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(card_content),
+            )
+    }
+
+    fn render_update_available_modal(
+        &self,
+        info: &AvailableUpdatesInfo,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        #[cfg(windows)]
+        let mono_font = "Consolas";
+        #[cfg(not(windows))]
+        let mono_font = "monospace";
+
+        let mut bullets: Vec<String> = Vec::new();
+        if let Some(app_ver) = &info.app_latest_version {
+            let formatted = if app_ver.starts_with('v') || app_ver.starts_with('V') {
+                app_ver.clone()
+            } else {
+                format!("v{app_ver}")
+            };
+            bullets.push(format!(
+                "Hay una nueva versión de la aplicación ({formatted})."
+            ));
+        }
+        if info.yt_dlp_latest_version.is_some() {
+            bullets.push(
+                "Hay una actualización disponible para el motor de descargas.".to_string(),
+            );
+        }
+
+        div()
+            .id("update-available-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x000000cc))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dismiss_update_available_modal(cx);
+            }))
+            .child(
+                div()
+                    .id("update-available-card")
+                    .w_full()
+                    .max_w(px(480.0))
+                    .rounded_2xl()
+                    .bg(rgb(0x111111))
+                    .border_1()
+                    .border_color(rgb(0x2a2a2a))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3p5()
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(svg_icon(ICON_UPDATES, 17.0, rgb(0xf5b942)))
+                                    .child(
+                                        div()
+                                            .font_family(mono_font)
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xf5f5f5))
+                                            .child("Hay actualizaciones disponibles"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("update-available-close-x")
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded_lg()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0x222222)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_update_available_modal(cx);
+                                    }))
+                                    .child(svg_icon(ICON_X, 14.0, rgb(0x9a9a9a))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .children(bullets.into_iter().map(|entry| {
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_start()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_sm()
+                                            .text_color(rgb(0xa0a0a0))
+                                            .child("•"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .text_color(rgb(0xe0e0e0))
+                                            .child(entry),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px_3p5()
+                            .py_2p5()
+                            .rounded_xl()
+                            .bg(rgb(0x161616))
+                            .border_1()
+                            .border_color(rgb(0x262626))
+                            .text_xs()
+                            .text_color(rgb(0xb8b8b8))
+                            .child("Para actualizar, hacé clic en el botón «Actualizar» en la parte inferior de la barra lateral izquierda y luego en «Buscar actualizaciones»."),
+                    )
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("update-available-later-btn")
+                                    .px_3p5()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .cursor_pointer()
+                                    .bg(rgb(0x181818))
+                                    .border_1()
+                                    .border_color(rgb(0x2c2c2c))
+                                    .hover(|s| s.bg(rgb(0x242424)))
+                                    .font_family(mono_font)
+                                    .text_xs()
+                                    .text_color(rgb(0xc8c8c8))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_update_available_modal(cx);
+                                    }))
+                                    .child("Después"),
+                            )
+                            .child(
+                                div()
+                                    .id("update-available-go-btn")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .cursor_pointer()
+                                    .bg(rgb(0xf2f2f2))
+                                    .hover(|s| s.bg(rgb(0xffffff)))
+                                    .font_family(mono_font)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0a0a0a))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_update_available_modal(cx);
+                                        this.switch_view(ActiveView::Updates, cx);
+                                    }))
+                                    .child("Ir a Actualizar"),
+                            ),
+                    ),
+            )
+    }
+
     fn render_whats_new_modal(
         &self,
         release: &ChangelogRelease,
@@ -3752,6 +5250,18 @@ fn section_label(text: &'static str) -> impl IntoElement {
 impl Render for DownloadAnyApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let whats_new = self.whats_new_modal.clone();
+        let show_download_modal =
+            self.download_modal_open && self.status != DownloadStatus::Idle;
+        let update_available = self
+            .update_available_modal
+            .as_ref()
+            .filter(|_| {
+                self.active_view == ActiveView::Save
+                    && self.whats_new_modal.is_none()
+                    && !show_download_modal
+                    && self.trim_modal.is_none()
+            })
+            .cloned();
 
         div()
             .relative()
@@ -3776,6 +5286,15 @@ impl Render for DownloadAnyApp {
             )
             .when_some(whats_new, |root, release| {
                 root.child(self.render_whats_new_modal(&release, cx))
+            })
+            .when_some(self.trim_modal.as_ref(), |root, trim| {
+                root.child(self.render_trim_modal(trim, cx))
+            })
+            .when(show_download_modal, |root| {
+                root.child(self.render_download_modal(cx))
+            })
+            .when_some(update_available, |root, info| {
+                root.child(self.render_update_available_modal(&info, cx))
             })
     }
 }

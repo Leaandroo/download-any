@@ -461,6 +461,7 @@ object YtDlpConfigBuilder {
                 "there is no video",
                 "no media found",
                 "does not contain a video",
+                "is not a video",
             ) -> "No se encontró ningún video descargable en ese enlace."
 
             containsAny(

@@ -32,12 +32,12 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.EmojiEmotions
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.KeyboardDoubleArrowRight
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -85,13 +85,10 @@ import io.github.leaandroo.downloadany.ui.theme.StatusGreen
 import io.github.leaandroo.downloadany.ui.theme.StatusGreenBg
 import io.github.leaandroo.downloadany.ui.theme.StatusGreenBorder
 import io.github.leaandroo.downloadany.ui.theme.StatusRed
-import io.github.leaandroo.downloadany.ui.theme.StatusRedBg
-import io.github.leaandroo.downloadany.ui.theme.StatusRedBorder
 import io.github.leaandroo.downloadany.ui.theme.SurfaceDark
 import io.github.leaandroo.downloadany.ui.theme.TextMuted
 import io.github.leaandroo.downloadany.ui.theme.TextPrimary
 import io.github.leaandroo.downloadany.ui.theme.TextSecondary
-import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -99,15 +96,16 @@ fun DownloadScreen(
     url: String,
     config: DownloadConfig,
     downloadYoutubePlaylist: Boolean,
+    asWhatsAppSticker: Boolean,
     engineState: DownloadEngineState,
     onUrlChange: (String) -> Unit,
     onModeChange: (DownloadMode) -> Unit,
     onYoutubePlaylistChange: (Boolean) -> Unit,
+    onWhatsAppStickerChange: (Boolean) -> Unit,
     onStartDownload: () -> Unit,
     onCancelDownload: () -> Unit,
     onChooseFolder: () -> Unit,
     onOpenSettings: () -> Unit,
-    onClearLogs: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val clipboardManager = LocalClipboardManager.current
@@ -436,6 +434,45 @@ fun DownloadScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
 
+            // Android-exclusive WhatsApp animated sticker with audio toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Start,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    onClick = { onWhatsAppStickerChange(!asWhatsAppSticker) },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (asWhatsAppSticker) StatusGreenBg else SurfaceDark,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (asWhatsAppSticker) StatusGreenBorder else BorderDark,
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.EmojiEmotions,
+                            contentDescription = null,
+                            tint = if (asWhatsAppSticker) StatusGreen else TextMuted,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = "Sticker para WhatsApp",
+                            color = if (asWhatsAppSticker) StatusGreen else TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = if (asWhatsAppSticker) FontWeight.SemiBold else FontWeight.Normal,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
             // Stable fixed-height metadata row (ZERO layout shift when pasting URL)
             Row(
                 modifier = Modifier
@@ -486,119 +523,6 @@ fun DownloadScreen(
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
                         )
-                    }
-                }
-            }
-
-            // Progress / Status feedback
-            Spacer(modifier = Modifier.height(8.dp))
-
-            when (val status = engineState.downloadStatus) {
-                is DownloadStatus.Idle -> Unit
-
-                is DownloadStatus.Running -> {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        color = CardDark,
-                        border = BorderStroke(1.dp, BorderDark),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                val pctText = String.format(Locale.US, "%.1f%%", engineState.progressPercent)
-                                Text(
-                                    text = if (engineState.progressPercent > 0f) {
-                                        "Descargando · $pctText"
-                                    } else {
-                                        "Preparando descarga..."
-                                    },
-                                    color = TextPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                                if (engineState.progressEtaSeconds > 0L) {
-                                    Text(
-                                        text = formatEta(engineState.progressEtaSeconds),
-                                        color = TextMuted,
-                                        fontSize = 12.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                    )
-                                }
-                            }
-
-                            if (engineState.progressPercent > 0f) {
-                                LinearProgressIndicator(
-                                    progress = { (engineState.progressPercent / 100f).coerceIn(0f, 1f) },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(5.dp)
-                                        .clip(CircleShape),
-                                    color = PillWhite,
-                                    trackColor = Color(0xFF262626),
-                                )
-                            } else {
-                                LinearProgressIndicator(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(5.dp)
-                                        .clip(CircleShape),
-                                    color = PillWhite,
-                                    trackColor = Color(0xFF262626),
-                                )
-                            }
-                        }
-                    }
-                }
-
-                is DownloadStatus.Success -> {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        color = StatusGreenBg,
-                        border = BorderStroke(1.dp, StatusGreenBorder),
-                    ) {
-                        Text(
-                            text = status.message,
-                            color = StatusGreen,
-                            fontSize = 13.sp,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                        )
-                    }
-                }
-
-                is DownloadStatus.Error -> {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(14.dp),
-                            color = StatusRedBg,
-                            border = BorderStroke(1.dp, StatusRedBorder),
-                        ) {
-                            Text(
-                                text = status.message,
-                                color = StatusRed,
-                                fontSize = 13.sp,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                            )
-                        }
-
-                        if (engineState.logs.isNotEmpty()) {
-                            ErrorLogsDrawer(
-                                logs = engineState.logs,
-                                onClearLogs = onClearLogs,
-                            )
-                        }
                     }
                 }
             }
@@ -872,15 +796,5 @@ private fun formatSummaryText(config: DownloadConfig): String {
         DownloadMode.VideoAndAudio -> "${config.quality.label} · ${config.videoContainer.label}"
         DownloadMode.AudioOnly -> "Audio · ${config.audioFormat.label}"
         DownloadMode.VideoOnly -> "Sin audio · ${config.quality.label}"
-    }
-}
-
-private fun formatEta(seconds: Long): String {
-    val mins = seconds / 60
-    val secs = seconds % 60
-    return if (mins > 0) {
-        String.format(Locale.US, "%d:%02d", mins, secs)
-    } else {
-        "${secs}s"
     }
 }

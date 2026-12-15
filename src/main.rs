@@ -5,6 +5,7 @@ mod changelog;
 mod config;
 mod cookies;
 mod history;
+mod trimmer;
 mod ui;
 mod updater;
 mod ytdlp;

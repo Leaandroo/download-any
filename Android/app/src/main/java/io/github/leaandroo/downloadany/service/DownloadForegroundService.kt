@@ -79,6 +79,7 @@ class DownloadForegroundService : Service() {
                     }
 
                     is DownloadStatus.Success,
+                    is DownloadStatus.PendingStickerTrim,
                     is DownloadStatus.Error,
                     -> {
                         stopServiceCleanly()
@@ -102,12 +103,16 @@ class DownloadForegroundService : Service() {
     }
 
     private fun buildNotification(engineState: DownloadEngineState): Notification {
+        val stage = engineState.currentStage
+        val showDeterminate = stage.isDeterminate && engineState.progressPercent > 0f
         val pct = engineState.progressPercent.roundToInt().coerceIn(0, 100)
-        val indeterminate = engineState.progressPercent <= 0f
+        val title = stage.title.ifBlank { "Descargando..." }
         val contentText = when {
-            indeterminate -> engineState.progressLine.ifBlank { "Preparando descarga..." }
-            engineState.progressEtaSeconds > 0L -> "$pct% · ~${formatEta(engineState.progressEtaSeconds)}"
-            else -> "$pct%"
+            showDeterminate && engineState.progressEtaSeconds > 0L ->
+                "$pct% · ~${formatEta(engineState.progressEtaSeconds)}"
+            showDeterminate -> "$pct%"
+            stage.detail.isNotBlank() -> stage.detail
+            else -> engineState.progressLine.ifBlank { "Preparando descarga..." }
         }
 
         val cancelIntent = Intent(this, DownloadForegroundService::class.java).apply {
@@ -122,12 +127,12 @@ class DownloadForegroundService : Service() {
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("Descargando...")
+            .setContentTitle(title)
             .setContentText(contentText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setProgress(100, pct, indeterminate)
+            .setProgress(100, pct, !showDeterminate)
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
                 "Cancelar",
@@ -145,16 +150,6 @@ class DownloadForegroundService : Service() {
         }
 
         return builder.build()
-    }
-
-    private fun formatEta(seconds: Long): String {
-        val mins = seconds / 60
-        val secs = seconds % 60
-        return if (mins > 0) {
-            "$mins:${secs.toString().padStart(2, '0')}"
-        } else {
-            "${secs}s"
-        }
     }
 
     private fun createNotificationChannel() {

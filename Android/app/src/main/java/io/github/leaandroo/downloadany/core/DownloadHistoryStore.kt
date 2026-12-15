@@ -1,17 +1,18 @@
 package io.github.leaandroo.downloadany.core
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import java.util.Locale
-import java.util.UUID
 
 data class DownloadHistoryItem(
     val id: String,
@@ -23,11 +24,15 @@ data class DownloadHistoryItem(
     val downloadedAtMillis: Long,
 )
 
+/**
+ * Lists and manages media files directly from the user's selected downloads folder
+ * (either the SAF folder chosen in Settings, or `Download/DownloadAny` by default)
+ * without maintaining a separate local history registry.
+ */
 object DownloadHistoryStore {
 
-    private const val PREFS_NAME = "download_any_history"
-    private const val KEY_ITEMS = "items"
     private const val MAX_ITEMS = 500
+    private const val DOWNLOADS_SUBFOLDER = "DownloadAny"
 
     private val lock = Any()
 
@@ -93,100 +98,15 @@ object DownloadHistoryStore {
         return Result.success(finalName)
     }
 
-    fun serializeHistory(items: List<DownloadHistoryItem>): String {
-        val array = JSONArray()
-        for (item in items) {
-            val obj = JSONObject().apply {
-                put("id", item.id)
-                put("uriString", item.uriString)
-                put("fileName", item.fileName)
-                put("sizeBytes", item.sizeBytes)
-                put("mimeType", item.mimeType)
-                put("platform", item.platform)
-                put("downloadedAtMillis", item.downloadedAtMillis)
-            }
-            array.put(obj)
-        }
-        return array.toString()
-    }
-
-    fun deserializeHistory(json: String): List<DownloadHistoryItem> {
-        if (json.isBlank()) return emptyList()
-        return runCatching {
-            val array = JSONArray(json)
-            buildList(array.length()) {
-                for (i in 0 until array.length()) {
-                    val obj = array.optJSONObject(i) ?: continue
-                    val uriString = obj.optString("uriString", "").trim()
-                    val fileName = obj.optString("fileName", "").trim()
-                    if (uriString.isEmpty() || fileName.isEmpty()) continue
-                    add(
-                        DownloadHistoryItem(
-                            id = obj.optString("id", "").ifBlank { UUID.randomUUID().toString() },
-                            uriString = uriString,
-                            fileName = fileName,
-                            sizeBytes = obj.optLong("sizeBytes", 0L).coerceAtLeast(0L),
-                            mimeType = obj.optString("mimeType", "application/octet-stream")
-                                .ifBlank { "application/octet-stream" },
-                            platform = obj.optString("platform", ""),
-                            downloadedAtMillis = obj.optLong("downloadedAtMillis", 0L),
-                        ),
-                    )
-                }
-            }
-        }.getOrElse { emptyList() }
-    }
-
-    fun record(
+    fun listDownloadsInFolder(
         context: Context,
-        uriString: String,
-        fileName: String,
-        sizeBytes: Long,
-        mimeType: String,
-        platform: String,
-    ) {
-        if (uriString.isBlank() || fileName.isBlank()) return
+        outputTreeUri: String,
+    ): List<DownloadHistoryItem> {
         synchronized(lock) {
-            val existing = readRaw(context)
-            val entry = DownloadHistoryItem(
-                id = UUID.randomUUID().toString(),
-                uriString = uriString,
-                fileName = fileName,
-                sizeBytes = sizeBytes.coerceAtLeast(0L),
-                mimeType = mimeType.ifBlank { "application/octet-stream" },
-                platform = platform,
-                downloadedAtMillis = System.currentTimeMillis(),
-            )
-            val deduplicated = existing.filterNot { it.uriString == uriString }
-            val updated = (listOf(entry) + deduplicated).take(MAX_ITEMS)
-            writeRaw(context, updated)
-        }
-    }
-
-    fun loadExisting(context: Context): List<DownloadHistoryItem> {
-        synchronized(lock) {
-            val stored = readRaw(context)
-            if (stored.isEmpty()) return emptyList()
-
-            val alive = ArrayList<DownloadHistoryItem>(stored.size)
-            var changed = false
-
-            for (item in stored) {
-                val refreshed = resolveLiveItem(context, item)
-                if (refreshed == null) {
-                    changed = true
-                } else {
-                    if (refreshed != item) {
-                        changed = true
-                    }
-                    alive.add(refreshed)
-                }
-            }
-
-            if (changed) {
-                writeRaw(context, alive)
-            }
-            return alive
+            val found = scanFolderForMedia(context.applicationContext, outputTreeUri)
+            return found
+                .sortedByDescending { it.downloadedAtMillis }
+                .take(MAX_ITEMS)
         }
     }
 
@@ -204,45 +124,21 @@ object DownloadHistoryStore {
         }
 
         return synchronized(lock) {
-            val updatedItem = if (item.uriString.startsWith("file://")) {
+            if (item.uriString.startsWith("file://")) {
                 renameFileUri(item, finalName)
             } else {
                 renameContentUri(context, item, finalName)
-            }.getOrElse { err ->
-                return@synchronized Result.failure(err)
             }
-
-            val current = readRaw(context)
-            val next = current.map { existing ->
-                if (existing.id == item.id || existing.uriString == item.uriString) {
-                    updatedItem
-                } else {
-                    existing
-                }
-            }
-            writeRaw(context, next)
-            Result.success(updatedItem)
         }
     }
 
     fun delete(context: Context, item: DownloadHistoryItem): Result<Unit> {
         return synchronized(lock) {
-            val deleteResult = if (item.uriString.startsWith("file://")) {
+            if (item.uriString.startsWith("file://")) {
                 deleteFileUri(item)
             } else {
                 deleteContentUri(context, item)
             }
-
-            deleteResult.getOrElse { err ->
-                return@synchronized Result.failure(err)
-            }
-
-            val current = readRaw(context)
-            val next = current.filterNot {
-                it.id == item.id || it.uriString == item.uriString
-            }
-            writeRaw(context, next)
-            Result.success(Unit)
         }
     }
 
@@ -259,12 +155,12 @@ object DownloadHistoryStore {
 
     fun cleanupExpired(
         context: Context,
+        outputTreeUri: String,
         maxAgeMillis: Long,
         nowMillis: Long = System.currentTimeMillis(),
     ): Int {
-        val expired = synchronized(lock) {
-            filterExpiredItems(readRaw(context), maxAgeMillis, nowMillis)
-        }
+        val all = listDownloadsInFolder(context, outputTreeUri)
+        val expired = filterExpiredItems(all, maxAgeMillis, nowMillis)
         var deletedCount = 0
         for (item in expired) {
             if (delete(context, item).isSuccess) {
@@ -272,6 +168,199 @@ object DownloadHistoryStore {
             }
         }
         return deletedCount
+    }
+
+    private fun isSupportedMediaFileName(name: String, mimeType: String?): Boolean {
+        if (name.isBlank() || name.startsWith(".")) return false
+        val lower = name.lowercase(Locale.ROOT)
+        if (
+            lower == "error-log.txt" ||
+            lower.endsWith(".part") ||
+            lower.endsWith(".ytdl") ||
+            lower.endsWith(".temp")
+        ) {
+            return false
+        }
+        val mime = mimeType?.lowercase(Locale.ROOT).orEmpty()
+        if (mime.startsWith("video/") || mime.startsWith("audio/") || mime == "image/gif") {
+            return true
+        }
+        val ext = lower.substringAfterLast('.', "")
+        return ext in setOf(
+            "mp4", "mkv", "webm", "mov", "m4v", "gif",
+            "mp3", "m4a", "opus", "flac", "wav",
+        )
+    }
+
+    private fun guessMimeFromName(name: String): String {
+        val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when (ext) {
+            "mp4" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "gif" -> "image/gif"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "opus" -> "audio/opus"
+            "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun scanFolderForMedia(
+        context: Context,
+        outputTreeUri: String,
+    ): List<DownloadHistoryItem> {
+        val results = mutableListOf<DownloadHistoryItem>()
+        val seenSignatures = HashSet<String>()
+        val treeRaw = outputTreeUri.trim()
+
+        // 1. User-selected SAF folder
+        if (treeRaw.isNotEmpty()) {
+            runCatching {
+                val rootDoc = DocumentFile.fromTreeUri(context, Uri.parse(treeRaw))
+                    ?: return@runCatching
+                for (child in rootDoc.listFiles()) {
+                    if (!child.isFile) continue
+                    val name = child.name ?: continue
+                    val mime = child.type?.takeIf { it.isNotBlank() } ?: guessMimeFromName(name)
+                    if (!isSupportedMediaFileName(name, mime)) continue
+                    val size = child.length().coerceAtLeast(0L)
+                    val uriStr = child.uri.toString()
+                    results.add(
+                        DownloadHistoryItem(
+                            id = uriStr,
+                            uriString = uriStr,
+                            fileName = name,
+                            sizeBytes = size,
+                            mimeType = mime,
+                            platform = "",
+                            downloadedAtMillis = child.lastModified().takeIf { it > 0L }
+                                ?: System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
+            return results
+        }
+
+        // 2. Default `Download/DownloadAny` folder on Android 10+ via MediaStore
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val projection = arrayOf(
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.MIME_TYPE,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.DATE_ADDED,
+                MediaStore.MediaColumns.RELATIVE_PATH,
+            )
+            val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+            val selectionArgs = arrayOf("%${Environment.DIRECTORY_DOWNLOADS}/$DOWNLOADS_SUBFOLDER%")
+            val sortOrder = "${MediaStore.MediaColumns.DATE_ADDED} DESC"
+
+            val tables = listOf(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            )
+
+            for (tableUri in tables) {
+                runCatching {
+                    resolver.query(
+                        tableUri,
+                        projection,
+                        selection,
+                        selectionArgs,
+                        sortOrder,
+                    )?.use { cursor ->
+                        val idIdx = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                        val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                        val mimeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+                        val modIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                        val addIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
+
+                        while (cursor.moveToNext()) {
+                            if (idIdx < 0 || nameIdx < 0) continue
+                            val id = cursor.getLong(idIdx)
+                            val name = cursor.getString(nameIdx)?.takeIf { it.isNotBlank() } ?: continue
+                            val rawMime = if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) {
+                                cursor.getString(mimeIdx)
+                            } else {
+                                null
+                            }
+                            val mime = rawMime?.takeIf { it.isNotBlank() } ?: guessMimeFromName(name)
+                            if (!isSupportedMediaFileName(name, mime)) continue
+                            val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                                cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                            } else {
+                                0L
+                            }
+                            val sig = "${name.lowercase(Locale.ROOT)}|$size"
+                            if (!seenSignatures.add(sig)) continue
+
+                            val modSec = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
+                            val addSec = if (addIdx >= 0 && !cursor.isNull(addIdx)) cursor.getLong(addIdx) else 0L
+                            val tsSec = if (modSec > 0L) modSec else addSec
+                            val uriStr = ContentUris.withAppendedId(tableUri, id).toString()
+
+                            results.add(
+                                DownloadHistoryItem(
+                                    id = uriStr,
+                                    uriString = uriStr,
+                                    fileName = name,
+                                    sizeBytes = size,
+                                    mimeType = mime,
+                                    platform = "",
+                                    downloadedAtMillis = if (tsSec > 0L) {
+                                        tsSec * 1000L
+                                    } else {
+                                        System.currentTimeMillis()
+                                    },
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Direct filesystem fallback (Android 7-9 or readable public `Download/DownloadAny` folder)
+        runCatching {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                DOWNLOADS_SUBFOLDER,
+            )
+            val files = dir.listFiles() ?: return@runCatching
+            for (file in files) {
+                if (!file.isFile) continue
+                val mime = guessMimeFromName(file.name)
+                if (!isSupportedMediaFileName(file.name, mime)) continue
+                val size = file.length().coerceAtLeast(0L)
+                val sig = "${file.name.lowercase(Locale.ROOT)}|$size"
+                if (!seenSignatures.add(sig)) continue
+                val uriStr = Uri.fromFile(file).toString()
+                results.add(
+                    DownloadHistoryItem(
+                        id = uriStr,
+                        uriString = uriStr,
+                        fileName = file.name,
+                        sizeBytes = size,
+                        mimeType = mime,
+                        platform = "",
+                        downloadedAtMillis = file.lastModified().takeIf { it > 0L }
+                            ?: System.currentTimeMillis(),
+                    ),
+                )
+            }
+        }
+
+        return results
     }
 
     private fun resolveLiveItem(
@@ -347,9 +436,11 @@ object DownloadHistoryStore {
             return Result.failure(IllegalStateException("No se pudo renombrar el archivo."))
         }
 
+        val newUriStr = Uri.fromFile(dest).toString()
         return Result.success(
             item.copy(
-                uriString = Uri.fromFile(dest).toString(),
+                id = newUriStr,
+                uriString = newUriStr,
                 fileName = dest.name,
                 sizeBytes = dest.length().coerceAtLeast(0L),
             ),
@@ -370,9 +461,11 @@ object DownloadHistoryStore {
             }.getOrNull()
 
             if (renamedUri != null) {
+                val nextUri = renamedUri.toString()
                 return Result.success(
                     item.copy(
-                        uriString = renamedUri.toString(),
+                        id = nextUri,
+                        uriString = nextUri,
                         fileName = finalName,
                     ),
                 )
@@ -380,9 +473,11 @@ object DownloadHistoryStore {
 
             val doc = runCatching { DocumentFile.fromSingleUri(context, uri) }.getOrNull()
             if (doc != null && runCatching { doc.renameTo(finalName) }.getOrDefault(false)) {
+                val nextUri = doc.uri.toString()
                 return Result.success(
                     item.copy(
-                        uriString = doc.uri.toString(),
+                        id = nextUri,
+                        uriString = nextUri,
                         fileName = doc.name?.takeIf { it.isNotBlank() } ?: finalName,
                     ),
                 )
@@ -461,18 +556,5 @@ object DownloadHistoryStore {
             return Result.failure(IllegalStateException("No se pudo borrar el archivo."))
         }
         return Result.success(Unit)
-    }
-
-    private fun readRaw(context: Context): List<DownloadHistoryItem> {
-        val prefs = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(KEY_ITEMS, null).orEmpty()
-        return deserializeHistory(raw)
-    }
-
-    private fun writeRaw(context: Context, items: List<DownloadHistoryItem>) {
-        val prefs = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putString(KEY_ITEMS, serializeHistory(items)).apply()
     }
 }

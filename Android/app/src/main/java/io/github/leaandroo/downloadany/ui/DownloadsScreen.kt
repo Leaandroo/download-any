@@ -32,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.EmojiEmotions
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Refresh
@@ -172,13 +173,25 @@ fun DownloadsScreen(
     onRefresh: () -> Unit,
     onRename: (DownloadHistoryItem, String) -> Unit,
     onDelete: (DownloadHistoryItem) -> Unit,
+    onCreateSticker: (DownloadHistoryItem) -> Unit,
+    onTrimVideo: (DownloadHistoryItem) -> Unit,
     onDismissFeedback: () -> Unit,
     modifier: Modifier = Modifier,
+    pendingRenameFallback: DownloadHistoryItem? = null,
+    onConsumeRenameFallback: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var renameTarget by remember { mutableStateOf<DownloadHistoryItem?>(null) }
     var renameInput by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<DownloadHistoryItem?>(null) }
+
+    LaunchedEffect(pendingRenameFallback) {
+        if (pendingRenameFallback != null) {
+            renameTarget = pendingRenameFallback
+            renameInput = pendingRenameFallback.fileName
+            onConsumeRenameFallback()
+        }
+    }
 
     LaunchedEffect(feedback) {
         if (feedback != null) {
@@ -338,6 +351,12 @@ fun DownloadsScreen(
                         onDeleteClick = {
                             deleteTarget = item
                         },
+                        onStickerClick = {
+                            onCreateSticker(item)
+                        },
+                        onTrimClick = {
+                            onTrimVideo(item)
+                        },
                     )
                 }
             }
@@ -485,6 +504,8 @@ private fun DownloadItemCard(
     onOpen: () -> Unit,
     onRenameClick: () -> Unit,
     onDeleteClick: () -> Unit,
+    onStickerClick: () -> Unit,
+    onTrimClick: () -> Unit,
 ) {
     val context = LocalContext.current
     val isAudio = item.mimeType.startsWith("audio/", ignoreCase = true)
@@ -618,14 +639,28 @@ private fun DownloadItemCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 ActionPillButton(
-                    label = "Renombrar",
+                    label = "Editar",
                     icon = Icons.Rounded.Edit,
                     containerColor = SurfaceDark,
                     borderColor = BorderDark,
                     contentColor = TextPrimary,
-                    onClick = onRenameClick,
+                    onClick = {
+                        if (isAudio) onRenameClick() else onTrimClick()
+                    },
                     modifier = Modifier.weight(1f),
                 )
+
+                if (!isAudio) {
+                    ActionPillButton(
+                        label = "Sticker",
+                        icon = Icons.Rounded.EmojiEmotions,
+                        containerColor = StatusGreenBg,
+                        borderColor = StatusGreenBorder,
+                        contentColor = StatusGreen,
+                        onClick = onStickerClick,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
 
                 ActionPillButton(
                     label = "Borrar",

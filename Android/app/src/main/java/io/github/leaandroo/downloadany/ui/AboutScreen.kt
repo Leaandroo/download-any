@@ -33,6 +33,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.leaandroo.downloadany.BuildConfig
 import io.github.leaandroo.downloadany.R
 import io.github.leaandroo.downloadany.service.AppUpdater
 import io.github.leaandroo.downloadany.service.DownloadEngineState
@@ -85,7 +86,7 @@ private val Credits = listOf(
     ),
     CreditItem(
         name = "cobalt",
-        description = "Inspiración para el diseño limpio y minimalista.",
+        description = "Inspiración para el diseño.",
         url = "https://cobalt.tools",
     ),
 )
@@ -156,7 +157,7 @@ fun AboutScreen(
                         )
                     }
                     Text(
-                        text = "v0.4.0",
+                        text = "v${BuildConfig.VERSION_NAME}",
                         color = TextMuted,
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,
@@ -164,7 +165,7 @@ fun AboutScreen(
                 }
 
                 Text(
-                    text = "Aplicación local para guardar videos y audios desde YouTube, Twitter e Instagram.",
+                    text = "Aplicación para guardar videos y audios desde YouTube, Twitter e Instagram.",
                     color = TextSecondary,
                     fontSize = 14.sp,
                     lineHeight = 20.sp,

@@ -1,5 +1,12 @@
 # Novedades
 
+## 0.5.0
+- Nueva pestaña Stickers en Android
+- Herramienta para recortar videos y GIFs desde la pestaña Descargas
+- Comprobación automatica de actualizaciones disponibles
+- Pantalla principal más limpia
+- Mayor estabilidad en descargas con reintento
+
 ## 0.4.0
 - Nueva pestaña Descargas.
 - Soporte para descargar GIFs
