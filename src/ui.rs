@@ -5,8 +5,8 @@ use crate::config::{
     VideoQuality,
 };
 use crate::history::{
-    DownloadItem, cleanup_expired_downloads, delete_download, format_file_size, load_existing,
-    open_downloaded_file, rename_download,
+    DownloadItem, cleanup_expired_downloads_in_dir, delete_download, format_file_size,
+    list_downloads_in_dir, open_downloaded_file, rename_download,
 };
 use crate::ytdlp::{
     CancelHandle, DetectedPlatform, DownloadEvent, DownloadStage, UpdateEvent, start_download,
@@ -268,10 +268,15 @@ impl DownloadAnyApp {
             }
         });
 
+        let initial_dir = if config.output_dir.trim().is_empty() {
+            DownloadConfig::default_download_dir()
+        } else {
+            PathBuf::from(config.output_dir.trim())
+        };
         if let Some(max_age) = config.auto_delete_after.max_age_secs() {
-            let _ = cleanup_expired_downloads(max_age);
+            let _ = cleanup_expired_downloads_in_dir(&initial_dir, max_age);
         }
-        let downloads = load_existing();
+        let downloads = list_downloads_in_dir(&initial_dir);
 
         let whats_new_modal = latest_embedded_release()
             .filter(|rel| config.last_seen_changelog_version.trim() != rel.version);
@@ -419,9 +424,23 @@ impl DownloadAnyApp {
         cx.notify();
     }
 
+    fn effective_output_dir(&self) -> PathBuf {
+        if self.config.output_dir.trim().is_empty() {
+            DownloadConfig::default_download_dir()
+        } else {
+            PathBuf::from(self.config.output_dir.trim())
+        }
+    }
+
+    fn reload_downloads(&mut self) {
+        let dir = self.effective_output_dir();
+        self.downloads = list_downloads_in_dir(&dir);
+    }
+
     fn run_auto_delete_if_enabled(&mut self) {
         if let Some(max_age) = self.config.auto_delete_after.max_age_secs() {
-            let _ = cleanup_expired_downloads(max_age);
+            let dir = self.effective_output_dir();
+            let _ = cleanup_expired_downloads_in_dir(&dir, max_age);
         }
     }
 
@@ -599,7 +618,7 @@ impl DownloadAnyApp {
             return;
         };
         let ffmpeg_path = rt.ffmpeg_path.clone();
-        let (path, platform, start_secs, dur_secs) = {
+        let (path, _platform, start_secs, dur_secs) = {
             let Some(trim) = self.trim_modal.as_mut() else {
                 return;
             };
@@ -636,9 +655,8 @@ impl DownloadAnyApp {
                                         .and_then(|n| n.to_str())
                                         .unwrap_or("video recortado")
                                         .to_string();
-                                    crate::history::record_download(&out_path, "", &platform);
                                     app.trim_modal = None;
-                                    app.downloads = load_existing();
+                                    app.reload_downloads();
                                     app.ensure_download_thumbnails(cx);
                                     app.downloads_feedback = Some((
                                         true,
@@ -683,7 +701,7 @@ impl DownloadAnyApp {
         }
         if view == ActiveView::Downloads {
             self.run_auto_delete_if_enabled();
-            self.downloads = load_existing();
+            self.reload_downloads();
             self.renaming_path = None;
             self.confirm_delete_path = None;
             self.downloads_feedback = None;
@@ -780,7 +798,7 @@ impl DownloadAnyApp {
     }
 
     fn refresh_downloads(&mut self, cx: &mut Context<Self>) {
-        self.downloads = load_existing();
+        self.reload_downloads();
         self.thumb_loading.clear();
         self.renaming_path = None;
         self.confirm_delete_path = None;
@@ -826,7 +844,7 @@ impl DownloadAnyApp {
                 if let Some(thumb) = self.download_thumbs.remove(&old_path) {
                     self.download_thumbs.insert(new_path.clone(), thumb);
                 }
-                self.downloads = load_existing();
+                self.reload_downloads();
                 self.ensure_download_thumbnails(cx);
                 self.downloads_feedback =
                     Some((true, format!("Archivo renombrado a {display_name}.")));
@@ -845,7 +863,7 @@ impl DownloadAnyApp {
                 self.renaming_path = None;
                 self.download_thumbs.remove(&path);
                 self.thumb_loading.remove(&path);
-                self.downloads = load_existing();
+                self.reload_downloads();
                 self.downloads_feedback = Some((true, "Archivo eliminado.".to_string()));
             }
             Err(err) => {
@@ -1041,7 +1059,7 @@ impl DownloadAnyApp {
                                 }
                                 DownloadEvent::FileSaved(path) => {
                                     app.last_saved_files.push(path);
-                                    app.downloads = load_existing();
+                                    app.reload_downloads();
                                     app.ensure_download_thumbnails(cx);
                                 }
                                 DownloadEvent::Finished { success, message } => {
@@ -2500,7 +2518,7 @@ impl DownloadAnyApp {
                             this.config.auto_delete_after = period;
                             this.config.save();
                             this.run_auto_delete_if_enabled();
-                            this.downloads = load_existing();
+                            this.reload_downloads();
                             cx.notify();
                         }))
                     }),

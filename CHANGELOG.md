@@ -1,5 +1,9 @@
 # Novedades
 
+## 0.5.1
+- Arreglada prioridad de códec
+- Soporte para enlaces de GIFs de Twitter /photo/
+
 ## 0.5.0
 - Nueva pestaña Stickers en Android
 - Herramienta para recortar videos y GIFs desde la pestaña Descargas

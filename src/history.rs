@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs;
@@ -7,15 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_HISTORY_RECORDS: usize = 500;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DownloadRecord {
-    pub path: String,
-    pub url: String,
-    pub platform: String,
-    pub downloaded_at_unix: u64,
-}
+const MAX_ITEMS: usize = 500;
 
 #[derive(Debug, Clone)]
 pub struct DownloadItem {
@@ -24,10 +15,6 @@ pub struct DownloadItem {
     pub size_bytes: u64,
     pub platform: String,
     pub downloaded_at_unix: u64,
-}
-
-pub fn history_file_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("download-any").join("downloads.json"))
 }
 
 fn thumbnail_cache_path_in(thumbs_dir: &Path, file_path: &Path) -> PathBuf {
@@ -129,110 +116,80 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
-fn load_records_from(history_path: &Path) -> Vec<DownloadRecord> {
-    match fs::read_to_string(history_path) {
-        Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-        Err(_) => Vec::new(),
+pub fn is_supported_media_file_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('.') {
+        return false;
     }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "error-log.txt"
+        || lower.ends_with(".part")
+        || lower.ends_with(".ytdl")
+        || lower.ends_with(".temp")
+    {
+        return false;
+    }
+    let Some(ext) = lower.rsplit_once('.').map(|(_, ext)| ext) else {
+        return false;
+    };
+    matches!(
+        ext,
+        "mp4" | "mkv" | "webm" | "mov" | "m4v" | "gif" | "mp3" | "m4a" | "opus" | "flac" | "wav"
+    )
 }
 
-fn save_records_to(history_path: &Path, records: &[DownloadRecord]) {
-    if let Some(parent) = history_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(records) {
-        let _ = fs::write(history_path, json);
-    }
-}
+/// Scans the downloads directory directly for supported media files (matching Android behavior),
+/// ordered by last modified time descending, capped at `MAX_ITEMS`.
+pub fn list_downloads_in_dir(dir: &Path) -> Vec<DownloadItem> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
 
-fn paths_match(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
-}
-
-fn load_existing_from(history_path: &Path) -> Vec<DownloadItem> {
-    let records = load_records_from(history_path);
-    let original_len = records.len();
-
-    let mut kept_records = Vec::with_capacity(original_len);
-    let mut items = Vec::with_capacity(original_len);
-
-    for rec in records {
-        let path = PathBuf::from(&rec.path);
-        if !path.is_file() {
-            continue;
-        }
-        let Ok(meta) = fs::metadata(&path) else {
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
-        let file_name = path
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(file_name) = path
             .file_name()
             .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .unwrap_or_else(|| rec.path.clone());
+        else {
+            continue;
+        };
+        if !is_supported_media_file_name(&file_name) {
+            continue;
+        }
+        let downloaded_at_unix = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
 
         items.push(DownloadItem {
             path,
             file_name,
             size_bytes: meta.len(),
-            platform: rec.platform.clone(),
-            downloaded_at_unix: rec.downloaded_at_unix,
+            platform: String::new(),
+            downloaded_at_unix,
         });
-        kept_records.push(rec);
     }
 
-    if kept_records.len() != original_len {
-        save_records_to(history_path, &kept_records);
-    }
-
-    items.sort_by(|a, b| b.downloaded_at_unix.cmp(&a.downloaded_at_unix));
+    items.sort_by(|a, b| {
+        b.downloaded_at_unix
+            .cmp(&a.downloaded_at_unix)
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
+    items.truncate(MAX_ITEMS);
     items
 }
 
-pub fn load_existing() -> Vec<DownloadItem> {
-    let Some(history_path) = history_file_path() else {
-        return Vec::new();
-    };
-    load_existing_from(&history_path)
-}
-
-fn record_download_in(history_path: &Path, path: &Path, url: &str, platform: &str) {
-    let path_str = path.to_string_lossy().to_string();
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    let mut records = load_records_from(history_path);
-    records.retain(|r| !paths_match(Path::new(&r.path), path));
-    records.insert(
-        0,
-        DownloadRecord {
-            path: path_str,
-            url: url.to_string(),
-            platform: platform.to_string(),
-            downloaded_at_unix: now_unix,
-        },
-    );
-    records.truncate(MAX_HISTORY_RECORDS);
-    save_records_to(history_path, &records);
-}
-
-pub fn record_download(path: &Path, url: &str, platform: &str) {
-    let Some(history_path) = history_file_path() else {
-        return;
-    };
-    record_download_in(&history_path, path, url, platform);
-}
-
 fn rename_download_in(
-    history_path: Option<&Path>,
     thumbs_dir: Option<&Path>,
     old_path: &Path,
     new_name_raw: &str,
@@ -291,40 +248,15 @@ fn rename_download_in(
         }
     }
 
-    if let Some(hp) = history_path {
-        let mut records = load_records_from(hp);
-        let new_path_str = new_path.to_string_lossy().to_string();
-        let mut changed = false;
-        for rec in &mut records {
-            if Path::new(&rec.path) == old_path {
-                rec.path = new_path_str.clone();
-                changed = true;
-            }
-        }
-        if changed {
-            save_records_to(hp, &records);
-        }
-    }
-
     Ok(new_path)
 }
 
 pub fn rename_download(old_path: &Path, new_name_raw: &str) -> Result<PathBuf> {
-    let history_path = history_file_path();
     let thumbs_dir = thumbnail_cache_dir();
-    rename_download_in(
-        history_path.as_deref(),
-        thumbs_dir.as_deref(),
-        old_path,
-        new_name_raw,
-    )
+    rename_download_in(thumbs_dir.as_deref(), old_path, new_name_raw)
 }
 
-fn delete_download_in(
-    history_path: Option<&Path>,
-    thumbs_dir: Option<&Path>,
-    path: &Path,
-) -> Result<()> {
+fn delete_download_in(thumbs_dir: Option<&Path>, path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -336,87 +268,46 @@ fn delete_download_in(
         let _ = fs::remove_file(thumb_path);
     }
 
-    if let Some(hp) = history_path {
-        let mut records = load_records_from(hp);
-        let before = records.len();
-        records.retain(|r| Path::new(&r.path) != path);
-        if records.len() != before {
-            save_records_to(hp, &records);
-        }
-    }
-
     Ok(())
 }
 
 pub fn delete_download(path: &Path) -> Result<()> {
-    let history_path = history_file_path();
     let thumbs_dir = thumbnail_cache_dir();
-    delete_download_in(history_path.as_deref(), thumbs_dir.as_deref(), path)
+    delete_download_in(thumbs_dir.as_deref(), path)
 }
 
-fn cleanup_expired_downloads_in(
-    history_path: &Path,
+fn cleanup_expired_downloads_with_thumbs(
+    dir: &Path,
     thumbs_dir: Option<&Path>,
     max_age_secs: u64,
     now_unix: u64,
 ) -> usize {
-    let records = load_records_from(history_path);
-    if records.is_empty() {
+    if max_age_secs == 0 {
         return 0;
     }
-
-    let mut kept = Vec::with_capacity(records.len());
+    let items = list_downloads_in_dir(dir);
     let mut deleted_count = 0usize;
 
-    for rec in records {
-        let path = PathBuf::from(&rec.path);
-        let timestamp = if rec.downloaded_at_unix > 0 {
-            rec.downloaded_at_unix
-        } else {
-            fs::metadata(&path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(now_unix)
-        };
-
-        if now_unix.saturating_sub(timestamp) >= max_age_secs {
-            let removed_or_missing = match fs::remove_file(&path) {
-                Ok(()) => true,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
-                Err(_) => false,
-            };
-            if removed_or_missing {
-                if let Some(td) = thumbs_dir {
-                    let _ = fs::remove_file(thumbnail_cache_path_in(td, &path));
-                }
-                deleted_count += 1;
-                continue;
-            }
+    for item in items {
+        if item.downloaded_at_unix > 0
+            && now_unix.saturating_sub(item.downloaded_at_unix) >= max_age_secs
+            && delete_download_in(thumbs_dir, &item.path).is_ok()
+        {
+            deleted_count += 1;
         }
-
-        kept.push(rec);
-    }
-
-    if deleted_count > 0 {
-        save_records_to(history_path, &kept);
     }
 
     deleted_count
 }
 
-/// Removes files tracked by the app that are older than `max_age_secs`.
-pub fn cleanup_expired_downloads(max_age_secs: u64) -> usize {
-    let Some(history_path) = history_file_path() else {
-        return 0;
-    };
+/// Removes supported media files in `dir` whose modified timestamp is older than `max_age_secs`.
+pub fn cleanup_expired_downloads_in_dir(dir: &Path, max_age_secs: u64) -> usize {
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let thumbs_dir = thumbnail_cache_dir();
-    cleanup_expired_downloads_in(&history_path, thumbs_dir.as_deref(), max_age_secs, now_unix)
+    cleanup_expired_downloads_with_thumbs(dir, thumbs_dir.as_deref(), max_age_secs, now_unix)
 }
 
 pub fn open_downloaded_file(path: &Path) {
@@ -457,6 +348,7 @@ pub fn open_downloaded_file(path: &Path) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -481,21 +373,39 @@ mod tests {
     }
 
     #[test]
-    fn rename_preserves_extension_and_updates_history() {
+    fn scans_folder_for_supported_media_and_ignores_temp_files() {
+        let dir = make_temp_dir("scan");
+        fs::write(dir.join("clip.mp4"), b"video").unwrap();
+        fs::write(dir.join("anim.gif"), b"gif").unwrap();
+        fs::write(dir.join("song.mp3"), b"audio").unwrap();
+        fs::write(dir.join("error-log.txt"), b"log").unwrap();
+        fs::write(dir.join("partial.mp4.part"), b"part").unwrap();
+        fs::write(dir.join(".hidden.mp4"), b"hidden").unwrap();
+        fs::write(dir.join("notes.pdf"), b"pdf").unwrap();
+        fs::create_dir_all(dir.join("subfolder.mp4")).unwrap();
+
+        let items = list_downloads_in_dir(&dir);
+        let names: Vec<&str> = items.iter().map(|i| i.file_name.as_str()).collect();
+        assert_eq!(items.len(), 3);
+        assert!(names.contains(&"clip.mp4"));
+        assert!(names.contains(&"anim.gif"));
+        assert!(names.contains(&"song.mp3"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_preserves_extension_and_updates_folder_scan() {
         let dir = make_temp_dir("rename-ok");
-        let history_path = dir.join("downloads.json");
         let file = dir.join("original.mp4");
         fs::write(&file, b"video-data").unwrap();
 
-        record_download_in(&history_path, &file, "https://youtu.be/abc", "YouTube");
-
-        let renamed =
-            rename_download_in(Some(&history_path), None, &file, "nuevo_nombre").unwrap();
+        let renamed = rename_download_in(None, &file, "nuevo_nombre").unwrap();
         assert_eq!(renamed, dir.join("nuevo_nombre.mp4"));
         assert!(!file.exists());
         assert!(renamed.is_file());
 
-        let items = load_existing_from(&history_path);
+        let items = list_downloads_in_dir(&dir);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].file_name, "nuevo_nombre.mp4");
         assert_eq!(items[0].path, renamed);
@@ -507,18 +417,17 @@ mod tests {
     #[test]
     fn rename_rejects_invalid_names_and_existing_target() {
         let dir = make_temp_dir("rename-err");
-        let history_path = dir.join("downloads.json");
         let file_a = dir.join("a.mp4");
         let file_b = dir.join("b.mp4");
         fs::write(&file_a, b"aaa").unwrap();
         fs::write(&file_b, b"bbb").unwrap();
 
-        assert!(rename_download_in(Some(&history_path), None, &file_a, "   ").is_err());
-        assert!(rename_download_in(Some(&history_path), None, &file_a, "sub/name").is_err());
-        assert!(rename_download_in(Some(&history_path), None, &file_a, r"sub\name").is_err());
-        assert!(rename_download_in(Some(&history_path), None, &file_a, "../escape").is_err());
+        assert!(rename_download_in(None, &file_a, "   ").is_err());
+        assert!(rename_download_in(None, &file_a, "sub/name").is_err());
+        assert!(rename_download_in(None, &file_a, r"sub\name").is_err());
+        assert!(rename_download_in(None, &file_a, "../escape").is_err());
 
-        let err = rename_download_in(Some(&history_path), None, &file_a, "b").unwrap_err();
+        let err = rename_download_in(None, &file_a, "b").unwrap_err();
         assert!(err.to_string().contains("Ya existe un archivo con ese nombre."));
         assert!(file_a.is_file());
         assert!(file_b.is_file());
@@ -527,21 +436,19 @@ mod tests {
     }
 
     #[test]
-    fn delete_removes_file_and_prunes_history() {
+    fn delete_removes_file_and_updates_folder_scan() {
         let dir = make_temp_dir("delete");
-        let history_path = dir.join("downloads.json");
         let file = dir.join("clip.mp3");
         fs::write(&file, b"audio").unwrap();
 
-        record_download_in(&history_path, &file, "https://x.com/u/status/1", "Twitter");
-        assert_eq!(load_existing_from(&history_path).len(), 1);
+        assert_eq!(list_downloads_in_dir(&dir).len(), 1);
 
-        delete_download_in(Some(&history_path), None, &file).unwrap();
+        delete_download_in(None, &file).unwrap();
         assert!(!file.exists());
-        assert!(load_existing_from(&history_path).is_empty());
+        assert!(list_downloads_in_dir(&dir).is_empty());
 
         // Deleting an already-missing file still succeeds cleanly.
-        delete_download_in(Some(&history_path), None, &file).unwrap();
+        delete_download_in(None, &file).unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -564,7 +471,6 @@ mod tests {
     #[test]
     fn rename_and_delete_maintain_cached_thumbnail() {
         let dir = make_temp_dir("thumb-lifecycle");
-        let history_path = dir.join("downloads.json");
         let thumbs_dir = dir.join("thumbs");
         fs::create_dir_all(&thumbs_dir).unwrap();
         let file = dir.join("clip.mp4");
@@ -574,13 +480,12 @@ mod tests {
         fs::write(&old_thumb, vec![0x89u8; 256]).unwrap();
         assert!(old_thumb.is_file());
 
-        let renamed =
-            rename_download_in(Some(&history_path), Some(&thumbs_dir), &file, "renamed").unwrap();
+        let renamed = rename_download_in(Some(&thumbs_dir), &file, "renamed").unwrap();
         let new_thumb = thumbnail_cache_path_in(&thumbs_dir, &renamed);
         assert!(!old_thumb.exists());
         assert!(new_thumb.is_file());
 
-        delete_download_in(Some(&history_path), Some(&thumbs_dir), &renamed).unwrap();
+        delete_download_in(Some(&thumbs_dir), &renamed).unwrap();
         assert!(!new_thumb.exists());
 
         let _ = fs::remove_dir_all(&dir);
@@ -589,7 +494,6 @@ mod tests {
     #[test]
     fn cleanup_expired_removes_only_old_downloads_and_thumbs() {
         let dir = make_temp_dir("auto-delete");
-        let history_path = dir.join("downloads.json");
         let thumbs_dir = dir.join("thumbs");
         fs::create_dir_all(&thumbs_dir).unwrap();
 
@@ -598,36 +502,41 @@ mod tests {
         fs::write(&old_file, b"old-data").unwrap();
         fs::write(&fresh_file, b"fresh-data").unwrap();
 
+        // Make old_file's mtime 2 days older than fresh_file
+        let now_sys = SystemTime::now();
+        let old_time = now_sys - Duration::from_secs(90_000);
+        let fresh_time = now_sys - Duration::from_secs(3_600);
+        fs::File::options()
+            .write(true)
+            .open(&old_file)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&fresh_file)
+            .unwrap()
+            .set_modified(fresh_time)
+            .unwrap();
+
         let old_thumb = thumbnail_cache_path_in(&thumbs_dir, &old_file);
         let fresh_thumb = thumbnail_cache_path_in(&thumbs_dir, &fresh_file);
         fs::write(&old_thumb, vec![1u8; 256]).unwrap();
         fs::write(&fresh_thumb, vec![2u8; 256]).unwrap();
 
-        let now = 10_000_000u64;
-        let records = vec![
-            DownloadRecord {
-                path: old_file.to_string_lossy().to_string(),
-                url: "https://youtu.be/old".to_string(),
-                platform: "YouTube".to_string(),
-                downloaded_at_unix: now - 90_000, // older than 1 day (86400s)
-            },
-            DownloadRecord {
-                path: fresh_file.to_string_lossy().to_string(),
-                url: "https://youtu.be/fresh".to_string(),
-                platform: "YouTube".to_string(),
-                downloaded_at_unix: now - 3_600, // 1 hour old
-            },
-        ];
-        save_records_to(&history_path, &records);
-
-        let removed = cleanup_expired_downloads_in(&history_path, Some(&thumbs_dir), 86_400, now);
+        let now_unix = now_sys
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let removed =
+            cleanup_expired_downloads_with_thumbs(&dir, Some(&thumbs_dir), 86_400, now_unix);
         assert_eq!(removed, 1);
         assert!(!old_file.exists());
         assert!(!old_thumb.exists());
         assert!(fresh_file.is_file());
         assert!(fresh_thumb.is_file());
 
-        let remaining = load_existing_from(&history_path);
+        let remaining = list_downloads_in_dir(&dir);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].path, fresh_file);
 

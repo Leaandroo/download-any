@@ -62,6 +62,8 @@ enum class DetectedPlatform(val label: String) {
 
 object YtDlpConfigBuilder {
 
+    const val VIDEO_CODEC_SORT_ORDER = "res,fps,vcodec:av01,+size,+br"
+
     fun isDirectGifUrl(url: String): Boolean {
         val path = try {
             URI(url).path?.lowercase(Locale.ROOT)
@@ -91,6 +93,33 @@ object YtDlpConfigBuilder {
     fun isTwitterGifUrl(url: String): Boolean {
         val lower = url.lowercase(Locale.ROOT)
         return lower.contains("twimg.com/tweet_video/") || lower.contains("/tweet_video/")
+    }
+
+    /**
+     * Extracts `(baseStatusUrl, mediaIndex)` from a Twitter URL pointing to
+     * `/status/<id>/video/<N>` or `/status/<id>/photo/<N>` (Twitter mobile copies
+     * GIF links with `/photo/<N>`).
+     */
+    fun extractTwitterMediaIndex(url: String): Pair<String, Int>? {
+        if (DetectedPlatform.detect(url) != DetectedPlatform.Twitter) return null
+        val parsed = runCatching { URI(url) }.getOrNull() ?: return null
+        val path = parsed.path ?: return null
+        val segments = path.split('/').filter { it.isNotEmpty() }
+        val statusIdx = segments.indexOfFirst {
+            it.equals("status", ignoreCase = true) || it.equals("statuses", ignoreCase = true)
+        }
+        if (statusIdx < 0 || statusIdx + 3 >= segments.size) return null
+        val statusId = segments[statusIdx + 1]
+        if (!statusId.all { it.isDigit() }) return null
+        val mediaKind = segments[statusIdx + 2]
+        if (!mediaKind.equals("video", ignoreCase = true) && !mediaKind.equals("photo", ignoreCase = true)) {
+            return null
+        }
+        val mediaNum = segments[statusIdx + 3].toIntOrNull() ?: return null
+        if (mediaNum <= 0) return null
+        val basePath = "/" + segments.subList(0, statusIdx + 2).joinToString("/")
+        val baseUri = URI(parsed.scheme, parsed.authority, basePath, null, null).toString()
+        return baseUri to mediaNum
     }
 
     fun normalizeUrl(rawUrl: String): Result<String> {
@@ -149,14 +178,12 @@ object YtDlpConfigBuilder {
 
         val rawPath = parsed.path ?: ""
         val trimmedPath = rawPath.trimEnd('/')
-        val targetPath = if (
-            isTwitter &&
-            trimmedPath.endsWith("/video/1") &&
-            trimmedPath.contains("/status/")
-        ) {
-            trimmedPath.removeSuffix("/video/1")
-        } else {
-            parsed.path
+        val targetPath = when {
+            isTwitter && trimmedPath.endsWith("/video/1") && trimmedPath.contains("/status/") ->
+                trimmedPath.removeSuffix("/video/1")
+            isTwitter && trimmedPath.endsWith("/photo/1") && trimmedPath.contains("/status/") ->
+                trimmedPath.removeSuffix("/photo/1")
+            else -> parsed.path
         }
 
         val normalizedUri = if (targetHost != parsed.host || targetPath != parsed.path) {
@@ -229,6 +256,14 @@ object YtDlpConfigBuilder {
             options.add("-o" to template)
         }
 
+        val extraArgs = splitShellArgs(config.extraArgs)
+        val hasCustomFormatSort = extraArgs.any {
+            it == "-S" ||
+                it.startsWith("-S=") ||
+                it == "--format-sort" ||
+                it.startsWith("--format-sort=")
+        }
+
         when (config.mode) {
             DownloadMode.VideoAndAudio -> {
                 val maxHeight = config.quality.maxHeight
@@ -246,15 +281,18 @@ object YtDlpConfigBuilder {
                             config.videoContainer == VideoContainer.Auto
                     val formatExpr = when {
                         maxHeight != null && preferMp4 ->
-                            "bestvideo[height<=$maxHeight][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$maxHeight]+bestaudio/best[height<=$maxHeight]/best"
+                            "bestvideo[height<=$maxHeight]+bestaudio[ext=m4a]/bestvideo[height<=$maxHeight]+bestaudio/best[height<=$maxHeight]/best"
                         maxHeight != null ->
                             "bestvideo[height<=$maxHeight]+bestaudio/best[height<=$maxHeight]/best"
                         preferMp4 ->
-                            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+                            "bestvideo+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
                         else ->
                             "bestvideo+bestaudio/best"
                     }
                     options.add("-f" to formatExpr)
+                    if (!hasCustomFormatSort) {
+                        options.add("-S" to VIDEO_CODEC_SORT_ORDER)
+                    }
                     val targetExt = config.videoContainer.ext ?: "mp4"
                     options.add("--merge-output-format" to targetExt)
                 }
@@ -278,6 +316,9 @@ object YtDlpConfigBuilder {
                 if (config.videoContainer == VideoContainer.Gif) {
                     options.add("--recode-video" to "gif")
                 } else {
+                    if (!hasCustomFormatSort) {
+                        options.add("-S" to VIDEO_CODEC_SORT_ORDER)
+                    }
                     val targetExt = config.videoContainer.ext ?: "mp4"
                     options.add("--remux-video" to targetExt)
                 }
@@ -327,7 +368,6 @@ object YtDlpConfigBuilder {
             options.add("--limit-rate" to rate)
         }
 
-        val extraArgs = splitShellArgs(config.extraArgs)
         val hasCustomTrim = extraArgs.any {
             it == "--trim-filenames" || it.startsWith("--trim-filenames=")
         }

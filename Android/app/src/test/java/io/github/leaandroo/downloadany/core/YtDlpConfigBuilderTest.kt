@@ -235,6 +235,47 @@ class YtDlpConfigBuilderTest {
     }
 
     @Test
+    fun prioritizesAv1AndSmallerFallbackForVideoModes() {
+        val mp4Opts = YtDlpConfigBuilder.buildOptions(
+            url = "https://www.youtube.com/watch?v=abc",
+            config = DownloadConfig(videoContainer = VideoContainer.Mp4),
+            workDirPath = "/tmp/work",
+        )
+        assertTrue(mp4Opts.any { it.first == "-S" && it.second == YtDlpConfigBuilder.VIDEO_CODEC_SORT_ORDER })
+        val formatExpr = mp4Opts.first { it.first == "-f" }.second.orEmpty()
+        assertFalse(formatExpr.contains("[ext=mp4]"))
+
+        val videoOnlyOpts = YtDlpConfigBuilder.buildOptions(
+            url = "https://www.youtube.com/watch?v=abc",
+            config = DownloadConfig(mode = DownloadMode.VideoOnly),
+            workDirPath = "/tmp/work",
+        )
+        assertTrue(videoOnlyOpts.any { it.first == "-S" && it.second == YtDlpConfigBuilder.VIDEO_CODEC_SORT_ORDER })
+
+        val audioOnlyOpts = YtDlpConfigBuilder.buildOptions(
+            url = "https://www.youtube.com/watch?v=abc",
+            config = DownloadConfig(mode = DownloadMode.AudioOnly),
+            workDirPath = "/tmp/work",
+        )
+        assertFalse(audioOnlyOpts.any { it.first == "-S" })
+
+        val gifOpts = YtDlpConfigBuilder.buildOptions(
+            url = "https://www.youtube.com/watch?v=abc",
+            config = DownloadConfig(videoContainer = VideoContainer.Gif),
+            workDirPath = "/tmp/work",
+        )
+        assertFalse(gifOpts.any { it.first == "-S" })
+
+        val customSortOpts = YtDlpConfigBuilder.buildOptions(
+            url = "https://www.youtube.com/watch?v=abc",
+            config = DownloadConfig(extraArgs = "-S vcodec:h264"),
+            workDirPath = "/tmp/work",
+        )
+        assertFalse(customSortOpts.any { it.second == YtDlpConfigBuilder.VIDEO_CODEC_SORT_ORDER })
+        assertTrue(customSortOpts.any { it.first == "-S" && it.second == "vcodec:h264" })
+    }
+
+    @Test
     fun classifiesDownloadErrorsWithFriendlySpanishMessages() {
         assertEquals(
             "Este contenido requiere iniciar sesión (es privado, +18 o delicado). Iniciá sesión desde Ajustes → Sesión y red.",
@@ -327,6 +368,30 @@ class YtDlpConfigBuilderTest {
             YtDlpConfigBuilder.normalizeUrl(
                 "https://x.com/miensha00/status/2119869530327732250/video/1",
             ).getOrThrow(),
+        )
+        assertEquals(
+            "https://x.com/miensha00/status/2119869530327732250",
+            YtDlpConfigBuilder.normalizeUrl(
+                "https://x.com/miensha00/status/2119869530327732250/photo/1",
+            ).getOrThrow(),
+        )
+        assertEquals(
+            "https://x.com/vishalvinjapuri/status/2132360215660220769/photo/2",
+            YtDlpConfigBuilder.normalizeUrl(
+                "https://x.com/vishalvinjapuri/status/2132360215660220769/photo/2",
+            ).getOrThrow(),
+        )
+        assertEquals(
+            "https://x.com/vishalvinjapuri/status/2132360215660220769" to 2,
+            YtDlpConfigBuilder.extractTwitterMediaIndex(
+                "https://x.com/vishalvinjapuri/status/2132360215660220769/video/2",
+            ),
+        )
+        assertEquals(
+            "https://x.com/vishalvinjapuri/status/2132360215660220769" to 2,
+            YtDlpConfigBuilder.extractTwitterMediaIndex(
+                "https://x.com/vishalvinjapuri/status/2132360215660220769/photo/2",
+            ),
         )
     }
 

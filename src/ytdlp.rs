@@ -160,7 +160,9 @@ pub fn normalize_url(raw_url: &str) -> Result<String> {
         }
         if is_twitter {
             let path = parsed.path().trim_end_matches('/').to_string();
-            if let Some(stripped) = path.strip_suffix("/video/1")
+            if let Some(stripped) = path
+                .strip_suffix("/video/1")
+                .or_else(|| path.strip_suffix("/photo/1"))
                 && stripped.contains("/status/")
             {
                 parsed.set_path(stripped);
@@ -183,6 +185,11 @@ pub fn supports_thumbnail_embedding(config: &DownloadConfig) -> bool {
         }
     }
 }
+
+/// Preferred yt-dlp format sort order for video downloads:
+/// keep the requested resolution/framerate, prioritize AV1 (`av01`), and fall back to
+/// other codecs preferring the smallest file size / lowest bitrate.
+const VIDEO_CODEC_SORT_ORDER: &str = "res,fps,vcodec:av01,+size,+br";
 
 /// Builds the exact yt-dlp CLI arguments using the bundled ffmpeg/ffprobe and QuickJS locations.
 pub fn build_ytdlp_args(
@@ -234,6 +241,14 @@ pub fn build_ytdlp_args(
         args.push(template.to_string());
     }
 
+    let extra_args = split_shell_args(&config.extra_args);
+    let has_custom_format_sort = extra_args.iter().any(|a| {
+        a == "-S"
+            || a.starts_with("-S=")
+            || a == "--format-sort"
+            || a.starts_with("--format-sort=")
+    });
+
     // Format selection based on mode + quality + container
     match config.mode {
         DownloadMode::VideoAndAudio => {
@@ -249,18 +264,23 @@ pub fn build_ytdlp_args(
             } else {
                 let format_expr = match (config.quality.max_height(), config.video_container) {
                     (Some(h), VideoContainer::Mp4) => format!(
-                        "bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+                        "bestvideo[height<={h}]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
                     ),
                     (Some(h), _) => {
                         format!("bestvideo[height<={h}]+bestaudio/best[height<={h}]/best")
                     }
                     (None, VideoContainer::Mp4) => {
-                        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string()
+                        "bestvideo+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string()
                     }
                     (None, _) => "bestvideo+bestaudio/best".to_string(),
                 };
                 args.push("-f".to_string());
                 args.push(format_expr);
+
+                if !has_custom_format_sort {
+                    args.push("-S".to_string());
+                    args.push(VIDEO_CODEC_SORT_ORDER.to_string());
+                }
 
                 if let Some(ext) = config.video_container.ext() {
                     args.push("--merge-output-format".to_string());
@@ -287,9 +307,15 @@ pub fn build_ytdlp_args(
             if config.video_container == VideoContainer::Gif {
                 args.push("--recode-video".to_string());
                 args.push("gif".to_string());
-            } else if let Some(ext) = config.video_container.ext() {
-                args.push("--remux-video".to_string());
-                args.push(ext.to_string());
+            } else {
+                if !has_custom_format_sort {
+                    args.push("-S".to_string());
+                    args.push(VIDEO_CODEC_SORT_ORDER.to_string());
+                }
+                if let Some(ext) = config.video_container.ext() {
+                    args.push("--remux-video".to_string());
+                    args.push(ext.to_string());
+                }
             }
         }
     }
@@ -335,7 +361,6 @@ pub fn build_ytdlp_args(
         args.push("sponsor".to_string());
     }
 
-    let extra_args = split_shell_args(&config.extra_args);
     let has_custom_cookies = extra_args.iter().any(|a| {
         a == "--cookies"
             || a.starts_with("--cookies=")
@@ -843,7 +868,8 @@ impl CancelHandle {
     }
 }
 
-/// Extracts `(base_status_url, media_index)` from a Twitter URL pointing to `/status/<id>/video/<N>`.
+/// Extracts `(base_status_url, media_index)` from a Twitter URL pointing to `/status/<id>/video/<N>`
+/// or `/status/<id>/photo/<N>` (Twitter mobile copies GIF links with `/photo/<N>`).
 pub fn extract_twitter_media_index(url: &str) -> Option<(String, u32)> {
     if DetectedPlatform::detect(url) != DetectedPlatform::Twitter {
         return None;
@@ -863,7 +889,8 @@ pub fn extract_twitter_media_index(url: &str) -> Option<(String, u32)> {
     if !status_id.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    if !segments[status_pos + 2].eq_ignore_ascii_case("video") {
+    let media_kind = segments[status_pos + 2];
+    if !media_kind.eq_ignore_ascii_case("video") && !media_kind.eq_ignore_ascii_case("photo") {
         return None;
     }
     let idx: u32 = segments[status_pos + 3].parse().ok()?;
@@ -1214,8 +1241,6 @@ pub fn start_download(
 
             match output {
                 Ok(out) if out.status.success() && dest_path.is_file() => {
-                    let platform_label = DetectedPlatform::detect(&url).label();
-                    crate::history::record_download(&dest_path, &url, platform_label);
                     let _ = tx.send(DownloadEvent::Progress {
                         percent: 100.0,
                         speed: String::new(),
@@ -1274,7 +1299,6 @@ pub fn start_download(
         });
 
         let platform = DetectedPlatform::detect(&url);
-        let platform_label = platform.label();
         let is_audio_only = effective_config.mode == DownloadMode::AudioOnly;
         let mut current_args = args;
 
@@ -1366,7 +1390,6 @@ pub fn start_download(
                         if detected_twitter_gif {
                             deferred_gif_files.push(saved_path);
                         } else {
-                            crate::history::record_download(&saved_path, &url, platform_label);
                             let _ = tx.send(DownloadEvent::FileSaved(saved_path));
                         }
                     } else if let Some((percent, speed, eta, total)) = parse_progress_line(line) {
@@ -1438,7 +1461,6 @@ pub fn start_download(
                                 }
                             }
                         };
-                        crate::history::record_download(&final_path, &url, platform_label);
                         let _ = tx.send(DownloadEvent::FileSaved(final_path));
                     }
                     let _ = tx.send(DownloadEvent::Finished {
@@ -1853,6 +1875,43 @@ mod tests {
         assert!(args.contains(&"--playlist-items".to_string()));
         assert!(args.contains(&"--embed-thumbnail".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("https://youtu.be/abc"));
+    }
+
+    #[test]
+    fn prioritizes_av1_and_smaller_fallback_for_video_modes() {
+        let ffmpeg_dir = PathBuf::from("/tmp/bundled-runtime/bin");
+
+        let mut cfg = DownloadConfig::default();
+        cfg.video_container = VideoContainer::Mp4;
+        let args = build_ytdlp_args("https://youtu.be/abc", &cfg, &ffmpeg_dir, None);
+        let sort_pos = args.iter().position(|a| a == "-S").expect("missing -S");
+        assert_eq!(args.get(sort_pos + 1).map(String::as_str), Some(VIDEO_CODEC_SORT_ORDER));
+        let f_pos = args.iter().position(|a| a == "-f").expect("missing -f");
+        assert!(
+            !args[f_pos + 1].contains("[ext=mp4]"),
+            "video stream should not lock out non-mp4 fallback codecs"
+        );
+
+        let mut video_only = DownloadConfig::default();
+        video_only.mode = DownloadMode::VideoOnly;
+        let vo_args = build_ytdlp_args("https://youtu.be/abc", &video_only, &ffmpeg_dir, None);
+        assert!(vo_args.contains(&VIDEO_CODEC_SORT_ORDER.to_string()));
+
+        let mut audio_only = DownloadConfig::default();
+        audio_only.mode = DownloadMode::AudioOnly;
+        let ao_args = build_ytdlp_args("https://youtu.be/abc", &audio_only, &ffmpeg_dir, None);
+        assert!(!ao_args.contains(&"-S".to_string()));
+
+        let mut gif_cfg = DownloadConfig::default();
+        gif_cfg.video_container = VideoContainer::Gif;
+        let gif_args = build_ytdlp_args("https://youtu.be/abc", &gif_cfg, &ffmpeg_dir, None);
+        assert!(!gif_args.contains(&"-S".to_string()));
+
+        let mut custom_sort = DownloadConfig::default();
+        custom_sort.extra_args = "-S vcodec:h264".to_string();
+        let custom_args = build_ytdlp_args("https://youtu.be/abc", &custom_sort, &ffmpeg_dir, None);
+        assert!(!custom_args.contains(&VIDEO_CODEC_SORT_ORDER.to_string()));
+        assert!(custom_args.contains(&"vcodec:h264".to_string()));
     }
 
     #[test]
@@ -2373,6 +2432,34 @@ mod tests {
         assert_eq!(
             extract_twitter_media_index("https://x.com/user/status/12345"),
             None
+        );
+
+        let photo_url = "https://x.com/vishalvinjapuri/status/2132360215660220769/photo/2";
+        assert_eq!(
+            extract_twitter_media_index(photo_url),
+            Some((
+                "https://x.com/vishalvinjapuri/status/2132360215660220769".to_string(),
+                2
+            ))
+        );
+        assert_eq!(
+            should_retry_twitter_media_index(
+                DetectedPlatform::Twitter,
+                photo_url,
+                &["ERROR: [twitter] 2132360215660220769: Media #2 is not a video".to_string()]
+            ),
+            Some((
+                "https://x.com/vishalvinjapuri/status/2132360215660220769".to_string(),
+                2
+            ))
+        );
+        assert_eq!(
+            normalize_url("https://x.com/miensha00/status/2119869530327732250/photo/1").unwrap(),
+            "https://x.com/miensha00/status/2119869530327732250"
+        );
+        assert_eq!(
+            normalize_url(photo_url).unwrap(),
+            photo_url
         );
         assert_eq!(
             parse_download_stage("[youtube] [jsc:quickjs] Solving JS challenges using quickjs", false),

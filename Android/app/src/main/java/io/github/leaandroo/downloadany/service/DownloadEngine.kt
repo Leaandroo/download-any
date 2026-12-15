@@ -566,7 +566,7 @@ object DownloadEngine {
                             detectedPlatform == DetectedPlatform.Twitter &&
                             errText.contains("is not a video")
                         ) {
-                            extractTwitterMediaIndex(normalizedUrl)
+                            YtDlpConfigBuilder.extractTwitterMediaIndex(normalizedUrl)
                         } else {
                             null
                         }
@@ -1582,24 +1582,6 @@ object DownloadEngine {
                 logs = updatedLogs,
             )
         }
-    }
-
-    private fun extractTwitterMediaIndex(url: String): Pair<String, Int>? {
-        val parsed = runCatching { URI(url) }.getOrNull() ?: return null
-        val path = parsed.path ?: return null
-        val segments = path.split('/').filter { it.isNotEmpty() }
-        val statusIdx = segments.indexOfFirst {
-            it.equals("status", ignoreCase = true) || it.equals("statuses", ignoreCase = true)
-        }
-        if (statusIdx < 0 || statusIdx + 3 >= segments.size) return null
-        val statusId = segments[statusIdx + 1]
-        if (!statusId.all { it.isDigit() }) return null
-        if (!segments[statusIdx + 2].equals("video", ignoreCase = true)) return null
-        val mediaNum = segments[statusIdx + 3].toIntOrNull() ?: return null
-        if (mediaNum <= 0) return null
-        val basePath = "/" + segments.subList(0, statusIdx + 2).joinToString("/")
-        val baseUri = URI(parsed.scheme, parsed.authority, basePath, null, null).toString()
-        return baseUri to mediaNum
     }
 
     private fun resolveUniqueFile(dir: File, fileName: String): File {
