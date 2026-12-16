@@ -321,6 +321,11 @@ class MainActivity : ComponentActivity() {
                         !isStickerPhase &&
                         stage.isDeterminate &&
                         engineState.progressPercent > 0f
+                    val activePlaylistProgress = if (isEngineRunning && !videoTrimBusy && !isStickerPhase) {
+                        engineState.playlistProgress
+                    } else {
+                        null
+                    }
 
                     AlertDialog(
                         onDismissRequest = {},
@@ -331,13 +336,41 @@ class MainActivity : ComponentActivity() {
                         containerColor = CardDark,
                         shape = RoundedCornerShape(16.dp),
                         title = {
-                            Text(
-                                text = busyTitle,
-                                color = TextPrimary,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 18.sp,
-                                fontFamily = FontFamily.Monospace,
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = busyTitle,
+                                    color = TextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = if (activePlaylistProgress != null) 16.sp else 18.sp,
+                                    lineHeight = if (activePlaylistProgress != null) 20.sp else 24.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (activePlaylistProgress != null) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = SurfaceDark,
+                                        border = BorderStroke(1.dp, BorderDark),
+                                    ) {
+                                        Text(
+                                            text = activePlaylistProgress.badgeLabel(),
+                                            color = Color(0xFFE5E5E5),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+                            }
                         },
                         text = {
                             Column(
@@ -350,6 +383,18 @@ class MainActivity : ComponentActivity() {
                                     fontSize = 13.sp,
                                     lineHeight = 18.sp,
                                 )
+
+                                val itemTitle = activePlaylistProgress?.currentTitle
+                                if (!itemTitle.isNullOrBlank()) {
+                                    Text(
+                                        text = itemTitle,
+                                        color = TextPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
 
                                 if (showDeterminate) {
                                     LinearProgressIndicator(
@@ -575,32 +620,49 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         text = {
+                            val showSectionHeaders = releaseNotes.sections.size > 1
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(max = 320.dp)
                                     .verticalScroll(rememberScrollState()),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                releaseNotes.items.forEach { entry ->
-                                    Row(
-                                        verticalAlignment = Alignment.Top,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                releaseNotes.sections.forEach { section ->
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .padding(top = 6.dp)
-                                                .size(5.dp)
-                                                .clip(CircleShape)
-                                                .background(TextPrimary),
-                                        )
-                                        Text(
-                                            text = entry,
-                                            color = Color(0xFFD4D4D4),
-                                            fontSize = 13.sp,
-                                            lineHeight = 18.sp,
-                                            modifier = Modifier.weight(1f),
-                                        )
+                                        if (showSectionHeaders) {
+                                            Text(
+                                                text = "v${section.version}",
+                                                color = TextMuted,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 12.sp,
+                                            )
+                                        }
+                                        section.items.forEach { entry ->
+                                            Row(
+                                                verticalAlignment = Alignment.Top,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .padding(top = 6.dp)
+                                                        .size(5.dp)
+                                                        .clip(CircleShape)
+                                                        .background(TextPrimary),
+                                                )
+                                                Text(
+                                                    text = entry,
+                                                    color = Color(0xFFD4D4D4),
+                                                    fontSize = 13.sp,
+                                                    lineHeight = 18.sp,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }

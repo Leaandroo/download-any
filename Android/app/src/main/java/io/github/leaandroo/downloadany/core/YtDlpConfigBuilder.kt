@@ -333,6 +333,11 @@ object YtDlpConfigBuilder {
         if (!allowYoutubePlaylist) {
             options.add("--no-playlist" to null)
             options.add("--playlist-items" to "1")
+        } else {
+            options.add("--no-quiet" to null)
+            options.add("--progress" to null)
+            options.add("--no-simulate" to null)
+            options.add("--print" to "before_dl:ITEM_TITLE|%(title)s")
         }
 
         if (config.downloadSubtitles) {

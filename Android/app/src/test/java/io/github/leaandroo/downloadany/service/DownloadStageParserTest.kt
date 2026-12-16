@@ -51,6 +51,19 @@ class DownloadStageParserTest {
         assertEquals("Descargando playlist", stage?.title)
         assertEquals("Elemento 2 de 5", stage?.detail)
         assertFalse(stage!!.isDeterminate)
+
+        assertEquals(2 to 5, parsePlaylistItemLine("[download] Downloading item 2 of 5"))
+        assertEquals(3 to 12, parsePlaylistItemLine("[download] Downloading video 3 of 12"))
+        assertEquals(4 to null, parsePlaylistItemLine("[download] Downloading item 4"))
+        assertNull(parsePlaylistItemLine("[download] Downloading item 1 of 1"))
+        assertNull(parsePlaylistItemLine("[download] Downloading playlist: Mi lista"))
+
+        assertEquals("Playlist · 2 de 5", PlaylistProgress(2, 5).badgeLabel())
+        assertEquals("Playlist · #4", PlaylistProgress(4, null).badgeLabel())
+
+        assertEquals("Mi canción", parseItemTitleLine("ITEM_TITLE|Mi canción"))
+        assertNull(parseItemTitleLine("ITEM_TITLE|NA"))
+        assertNull(parseItemTitleLine("ITEM_TITLE|  "))
     }
 
     @Test
@@ -191,6 +204,13 @@ class DownloadStageParserTest {
 
         val moveFiles = parseDownloadStage("[MoveFiles] Moving file to final destination", initialStage)
         assertEquals("Guardando archivo", moveFiles?.title)
+
+        val jsChallenge = parseDownloadStage(
+            "[youtube] [jsc:quickjs] Solving JS challenges using quickjs",
+            initialStage,
+        )
+        assertEquals("Procesando contenido", jsChallenge?.title)
+        assertFalse(jsChallenge!!.isDeterminate)
     }
 
     @Test

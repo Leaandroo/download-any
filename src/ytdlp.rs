@@ -329,6 +329,9 @@ pub fn build_ytdlp_args(
         args.push("--no-playlist".to_string());
         args.push("--playlist-items".to_string());
         args.push("1".to_string());
+    } else {
+        args.push("--print".to_string());
+        args.push("before_dl:ITEM_TITLE|%(title)s".to_string());
     }
 
     if config.download_subtitles {
@@ -453,12 +456,41 @@ impl DownloadStage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistProgress {
+    pub current: usize,
+    pub total: Option<usize>,
+    pub current_title: Option<String>,
+}
+
+impl PlaylistProgress {
+    pub fn new(current: usize, total: Option<usize>) -> Self {
+        Self {
+            current,
+            total,
+            current_title: None,
+        }
+    }
+
+    pub fn badge_label(&self) -> String {
+        match self.total {
+            Some(total) => format!("Playlist · {} de {}", self.current, total),
+            None => format!("Playlist · #{}", self.current),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DownloadEvent {
     Started {
         command_preview: String,
     },
     Stage(DownloadStage),
+    PlaylistProgress {
+        current: usize,
+        total: Option<usize>,
+    },
+    PlaylistItemTitle(String),
     Progress {
         percent: f32,
         speed: String,
@@ -690,7 +722,7 @@ pub fn parse_download_stage(line: &str, is_audio_only: bool) -> Option<DownloadS
 
     if lower.contains("solving js challenges") {
         return Some(DownloadStage::new(
-            "Verificando enlace",
+            "Procesando contenido",
             "Resolviendo verificación de YouTube...",
             false,
         ));
@@ -745,6 +777,48 @@ pub fn parse_download_stage(line: &str, is_audio_only: bool) -> Option<DownloadS
     }
 
     None
+}
+
+/// Parses `[download] Downloading item N of M` (or `Downloading video N of M` / `Downloading item N`).
+/// Returns `Some((current, total))` only for valid multi-item playlist progress (`total > 1`,
+/// unknown total, or `current > 1`), ignoring single-item `1 of 1` runs.
+pub fn parse_playlist_item_line(line: &str) -> Option<(usize, Option<usize>)> {
+    let rest = line.trim().strip_prefix("[download]")?.trim();
+    let item_rest = rest
+        .strip_prefix("Downloading item ")
+        .or_else(|| rest.strip_prefix("Downloading video "))?;
+    let parts: Vec<&str> = item_rest.split_whitespace().collect();
+    let current = parts.first()?.parse::<usize>().ok()?;
+    if current == 0 {
+        return None;
+    }
+
+    let total = if parts.len() >= 3 && parts[1].eq_ignore_ascii_case("of") {
+        let t = parts[2].parse::<usize>().ok()?;
+        if t == 0 {
+            return None;
+        }
+        Some(t)
+    } else if parts.len() == 1 {
+        None
+    } else {
+        return None;
+    };
+
+    if total == Some(1) && current == 1 {
+        return None;
+    }
+
+    Some((current, total))
+}
+
+/// Parses an `ITEM_TITLE|<title>` line emitted by `--print before_dl:...` for playlists.
+pub fn parse_item_title_line(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("ITEM_TITLE|")?.trim();
+    if rest.is_empty() || rest.eq_ignore_ascii_case("na") {
+        return None;
+    }
+    Some(rest.to_string())
 }
 
 /// Parses a `PROG|percent|speed|eta|total` line emitted by our `--progress-template`.
@@ -1365,6 +1439,12 @@ pub fn start_download(
                     for_each_line_lossy(stderr, |line| {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
+                            if let Some((current, total)) = parse_playlist_item_line(trimmed) {
+                                let _ = tx_err.send(DownloadEvent::PlaylistProgress {
+                                    current,
+                                    total,
+                                });
+                            }
                             if let Some(stage) = parse_download_stage(trimmed, is_audio_only) {
                                 let _ = tx_err.send(DownloadEvent::Stage(stage));
                             }
@@ -1386,6 +1466,8 @@ pub fn start_download(
                         if is_gif {
                             detected_twitter_gif = true;
                         }
+                    } else if let Some(title) = parse_item_title_line(line) {
+                        let _ = tx.send(DownloadEvent::PlaylistItemTitle(title));
                     } else if let Some(saved_path) = parse_saved_file_line(line) {
                         if detected_twitter_gif {
                             deferred_gif_files.push(saved_path);
@@ -1402,6 +1484,12 @@ pub fn start_download(
                     } else {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
+                            if let Some((current, total)) = parse_playlist_item_line(trimmed) {
+                                let _ = tx.send(DownloadEvent::PlaylistProgress {
+                                    current,
+                                    total,
+                                });
+                            }
                             if let Some(stage) = parse_download_stage(trimmed, is_audio_only) {
                                 let _ = tx.send(DownloadEvent::Stage(stage));
                             }
@@ -2464,10 +2552,71 @@ mod tests {
         assert_eq!(
             parse_download_stage("[youtube] [jsc:quickjs] Solving JS challenges using quickjs", false),
             Some(DownloadStage::new(
-                "Verificando enlace",
+                "Procesando contenido",
                 "Resolviendo verificación de YouTube...",
                 false
             ))
         );
+    }
+
+    #[test]
+    fn parses_playlist_progress_and_item_titles() {
+        assert_eq!(
+            parse_playlist_item_line("[download] Downloading item 1 of 12"),
+            Some((1, Some(12)))
+        );
+        assert_eq!(
+            parse_playlist_item_line("[download] Downloading item 3 of 12"),
+            Some((3, Some(12)))
+        );
+        assert_eq!(
+            parse_playlist_item_line("[download] Downloading video 2 of 5"),
+            Some((2, Some(5)))
+        );
+        assert_eq!(
+            parse_playlist_item_line("[download] Downloading item 4"),
+            Some((4, None))
+        );
+        // Single-item runs should not show a playlist counter
+        assert_eq!(
+            parse_playlist_item_line("[download] Downloading item 1 of 1"),
+            None
+        );
+        assert_eq!(
+            parse_playlist_item_line("[download] Downloading item 0 of 5"),
+            None
+        );
+        assert_eq!(
+            parse_playlist_item_line("[download] Downloading playlist: My List"),
+            None
+        );
+
+        assert_eq!(
+            PlaylistProgress::new(3, Some(12)).badge_label(),
+            "Playlist · 3 de 12"
+        );
+        assert_eq!(
+            PlaylistProgress::new(4, None).badge_label(),
+            "Playlist · #4"
+        );
+
+        assert_eq!(
+            parse_item_title_line("ITEM_TITLE|Mi canción favorita"),
+            Some("Mi canción favorita".to_string())
+        );
+        assert_eq!(parse_item_title_line("ITEM_TITLE|NA"), None);
+        assert_eq!(parse_item_title_line("ITEM_TITLE|   "), None);
+        assert_eq!(parse_item_title_line("[download] 100%"), None);
+
+        let mut cfg = DownloadConfig::default();
+        cfg.no_playlist = false;
+        let ffmpeg_dir = PathBuf::from("/tmp/bundled-runtime");
+        let yt_args = build_ytdlp_args(
+            "https://www.youtube.com/playlist?list=PL123",
+            &cfg,
+            &ffmpeg_dir,
+            None,
+        );
+        assert!(yt_args.contains(&"before_dl:ITEM_TITLE|%(title)s".to_string()));
     }
 }

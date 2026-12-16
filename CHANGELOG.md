@@ -1,5 +1,9 @@
 # Novedades
 
+## 0.5.2
+- Indicador de avance por elemento descargar playlists
+- Vista previa de video y audio al recortar videos en PC
+
 ## 0.5.1
 - Arreglada prioridad de códec
 - Soporte para enlaces de GIFs de Twitter /photo/

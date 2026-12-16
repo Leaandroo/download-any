@@ -46,12 +46,8 @@ android {
         applicationId = "io.github.leaandroo.downloadany"
         minSdk = 24
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.5.1"
-
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-        }
+        versionCode = 8
+        versionName = "0.5.2"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -76,9 +72,17 @@ android {
     }
 
     buildTypes {
+        debug {
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            }
+        }
         release {
             isMinifyEnabled = false
             isShrinkResources = false
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            }
             signingConfig = signingConfigs.findByName("release")
                 ?.takeIf { it.storeFile?.exists() == true }
                 ?: signingConfigs.getByName("debug")

@@ -131,6 +131,10 @@ class YtDlpConfigBuilderTest {
         )
         assertFalse(ytOpts.any { it.first == "--no-playlist" })
         assertFalse(ytOpts.any { it.first == "--playlist-items" })
+        assertTrue(ytOpts.any { it.first == "--no-quiet" })
+        assertTrue(ytOpts.any { it.first == "--progress" })
+        assertTrue(ytOpts.any { it.first == "--no-simulate" })
+        assertTrue(ytOpts.any { it.first == "--print" && it.second == "before_dl:ITEM_TITLE|%(title)s" })
 
         val twitterOpts = YtDlpConfigBuilder.buildOptions(
             "https://twitter.com/user/status/1234567890",
@@ -409,7 +413,43 @@ class YtDlpConfigBuilderTest {
         """.trimIndent()
         val parsed = ChangelogParser.parseLatestRelease(sample)
         assertEquals("0.4.0", parsed?.version)
-        assertEquals(listOf("Cambio uno.", "Cambio dos."), parsed?.items)
+        assertEquals(1, parsed?.sections?.size)
+        assertEquals(listOf("Cambio uno.", "Cambio dos."), parsed?.sections?.first()?.items)
+
+        val minorSeriesSample = """
+            # Novedades
+
+            ## 0.5.10
+            - Mejora diez.
+
+            ## 0.5.1
+            - Fix uno.
+
+            ## 0.5.0
+            - Gran actualización 0.5.
+
+            ## 0.4.9
+            - Cambio viejo.
+        """.trimIndent()
+        val seriesParsed = ChangelogParser.parseLatestRelease(minorSeriesSample)
+        assertEquals("0.5.10", seriesParsed?.version)
+        assertEquals(
+            listOf("0.5.10", "0.5.1", "0.5.0"),
+            seriesParsed?.sections?.map { it.version },
+        )
+
+        val nextMinorSample = """
+            # Novedades
+
+            ## 0.6.0
+            - Nueva gran actualización 0.6.
+
+            ## 0.5.10
+            - No debe aparecer en 0.6.
+        """.trimIndent()
+        val nextParsed = ChangelogParser.parseLatestRelease(nextMinorSample)
+        assertEquals("0.6.0", nextParsed?.version)
+        assertEquals(listOf("0.6.0"), nextParsed?.sections?.map { it.version })
 
         val now = 10_000_000_000L
         val oldItem = DownloadHistoryItem(

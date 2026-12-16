@@ -9,8 +9,8 @@ use crate::history::{
     list_downloads_in_dir, open_downloaded_file, rename_download,
 };
 use crate::ytdlp::{
-    CancelHandle, DetectedPlatform, DownloadEvent, DownloadStage, UpdateEvent, start_download,
-    start_update, supports_thumbnail_embedding,
+    CancelHandle, DetectedPlatform, DownloadEvent, DownloadStage, PlaylistProgress, UpdateEvent,
+    start_download, start_update, supports_thumbnail_embedding,
 };
 use gpui::prelude::*;
 use gpui::*;
@@ -36,6 +36,8 @@ const ICON_VOLUME_X: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox
 const ICON_CLIPBOARD: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>"#;
 const ICON_PLUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>"#;
 const ICON_X: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#;
+const ICON_PLAY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg>"#;
+const ICON_STOP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>"#;
 
 #[derive(Debug, Clone)]
 enum RuntimeStatus {
@@ -117,6 +119,10 @@ struct VideoTrimState {
     end_secs: f64,
     preview_image: Option<Arc<gpui::Image>>,
     preview_seq: u64,
+    preview_handle: Option<crate::trimmer::TrimPreviewHandle>,
+    preview_live_frame: Option<Arc<gpui::RenderImage>>,
+    preview_playhead_secs: Option<f64>,
+    preview_play_seq: u64,
     drag_mode: Option<TrimDragMode>,
     drag_origin_x: f32,
     drag_orig_start: f64,
@@ -153,6 +159,7 @@ pub struct DownloadAnyApp {
     download_modal_open: bool,
     download_run_id: u64,
     current_stage: DownloadStage,
+    playlist_progress: Option<PlaylistProgress>,
     progress_percent: f32,
     progress_speed: String,
     progress_eta: String,
@@ -372,6 +379,7 @@ impl DownloadAnyApp {
             download_modal_open: false,
             download_run_id: 0,
             current_stage: DownloadStage::preparing(),
+            playlist_progress: None,
             progress_percent: 0.0,
             progress_speed: String::new(),
             progress_eta: String::new(),
@@ -420,6 +428,7 @@ impl DownloadAnyApp {
         }
         self.download_modal_open = false;
         self.status = DownloadStatus::Idle;
+        self.playlist_progress = None;
         self.show_logs = false;
         cx.notify();
     }
@@ -496,6 +505,7 @@ impl DownloadAnyApp {
                                             bytes,
                                         ))
                                     });
+                                    app.stop_trim_preview(cx);
                                     app.trim_modal = Some(VideoTrimState {
                                         path,
                                         file_name,
@@ -505,6 +515,10 @@ impl DownloadAnyApp {
                                         end_secs: total_secs,
                                         preview_image,
                                         preview_seq: 1,
+                                        preview_handle: None,
+                                        preview_live_frame: None,
+                                        preview_playhead_secs: None,
+                                        preview_play_seq: 0,
                                         drag_mode: None,
                                         drag_origin_x: 0.0,
                                         drag_orig_start: 0.0,
@@ -581,7 +595,128 @@ impl DownloadAnyApp {
         .detach();
     }
 
+    fn stop_trim_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(trim) = self.trim_modal.as_mut() {
+            trim.preview_play_seq = trim.preview_play_seq.wrapping_add(1);
+            if let Some(handle) = trim.preview_handle.take() {
+                handle.stop();
+            }
+            if let Some(old_frame) = trim.preview_live_frame.take() {
+                cx.drop_image(old_frame, None);
+            }
+            trim.preview_playhead_secs = None;
+        }
+    }
+
+    fn close_trim_modal(&mut self, cx: &mut Context<Self>) {
+        self.stop_trim_preview(cx);
+        self.trim_modal = None;
+        cx.notify();
+    }
+
+    fn toggle_trim_preview(&mut self, cx: &mut Context<Self>) {
+        let already_playing = self
+            .trim_modal
+            .as_ref()
+            .is_some_and(|t| t.preview_handle.is_some());
+        if already_playing {
+            self.stop_trim_preview(cx);
+            cx.notify();
+            return;
+        }
+
+        let RuntimeStatus::Ready(rt) = &self.runtime else {
+            return;
+        };
+        let ffmpeg_path = rt.ffmpeg_path.clone();
+
+        let (path, start_secs, dur_secs, play_seq) = {
+            let Some(trim) = self.trim_modal.as_mut() else {
+                return;
+            };
+            if trim.busy {
+                return;
+            }
+            trim.error = None;
+            trim.preview_play_seq = trim.preview_play_seq.wrapping_add(1);
+            (
+                trim.path.clone(),
+                trim.start_secs,
+                (trim.end_secs - trim.start_secs).max(0.5),
+                trim.preview_play_seq,
+            )
+        };
+
+        match crate::trimmer::start_trim_preview(&ffmpeg_path, &path, start_secs, dur_secs) {
+            Ok(handle) => {
+                if let Some(trim) = self.trim_modal.as_mut() {
+                    if let Some(old_frame) = trim.preview_live_frame.take() {
+                        cx.drop_image(old_frame, None);
+                    }
+                    trim.preview_handle = Some(handle);
+                    trim.preview_playhead_secs = Some(start_secs);
+                }
+                cx.notify();
+
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+
+                        let should_continue = this
+                            .update(cx, |app, cx| {
+                                let Some(trim) = app.trim_modal.as_mut() else {
+                                    return false;
+                                };
+                                if trim.preview_play_seq != play_seq {
+                                    return false;
+                                }
+                                let Some(handle) = trim.preview_handle.as_ref() else {
+                                    return false;
+                                };
+
+                                let maybe_frame = handle.take_latest_frame();
+                                let finished = handle.is_finished();
+
+                                if let Some(frame) = maybe_frame {
+                                    if let Some(old_frame) =
+                                        trim.preview_live_frame.replace(frame.image)
+                                    {
+                                        cx.drop_image(old_frame, None);
+                                    }
+                                    trim.preview_playhead_secs = Some(frame.position_secs);
+                                    cx.notify();
+                                }
+
+                                if finished {
+                                    app.stop_trim_preview(cx);
+                                    cx.notify();
+                                    return false;
+                                }
+
+                                true
+                            })
+                            .unwrap_or(false);
+
+                        if !should_continue {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(err) => {
+                if let Some(trim) = self.trim_modal.as_mut() {
+                    trim.error = Some(format!("{err}"));
+                }
+                cx.notify();
+            }
+        }
+    }
+
     fn nudge_trim_start(&mut self, delta: f64, cx: &mut Context<Self>) {
+        self.stop_trim_preview(cx);
         let ts = {
             let Some(trim) = self.trim_modal.as_mut() else {
                 return;
@@ -598,6 +733,7 @@ impl DownloadAnyApp {
     }
 
     fn nudge_trim_end(&mut self, delta: f64, cx: &mut Context<Self>) {
+        self.stop_trim_preview(cx);
         let ts = {
             let Some(trim) = self.trim_modal.as_mut() else {
                 return;
@@ -614,6 +750,7 @@ impl DownloadAnyApp {
     }
 
     fn commit_trim_video(&mut self, cx: &mut Context<Self>) {
+        self.stop_trim_preview(cx);
         let RuntimeStatus::Ready(rt) = &self.runtime else {
             return;
         };
@@ -655,7 +792,7 @@ impl DownloadAnyApp {
                                         .and_then(|n| n.to_str())
                                         .unwrap_or("video recortado")
                                         .to_string();
-                                    app.trim_modal = None;
+                                    app.close_trim_modal(cx);
                                     app.reload_downloads();
                                     app.ensure_download_thumbnails(cx);
                                     app.downloads_feedback = Some((
@@ -975,6 +1112,7 @@ impl DownloadAnyApp {
         let run_id = self.download_run_id;
         self.download_modal_open = true;
         self.current_stage = DownloadStage::preparing();
+        self.playlist_progress = None;
         self.status = DownloadStatus::Running;
         self.progress_percent = 0.0;
         self.progress_speed.clear();
@@ -1031,6 +1169,15 @@ impl DownloadAnyApp {
                                         app.progress_total.clear();
                                     }
                                 }
+                                DownloadEvent::PlaylistProgress { current, total } => {
+                                    app.playlist_progress =
+                                        Some(PlaylistProgress::new(current, total));
+                                }
+                                DownloadEvent::PlaylistItemTitle(title) => {
+                                    if let Some(playlist) = app.playlist_progress.as_mut() {
+                                        playlist.current_title = Some(title);
+                                    }
+                                }
                                 DownloadEvent::Progress {
                                     percent,
                                     speed,
@@ -1040,7 +1187,10 @@ impl DownloadAnyApp {
                                     if !app.current_stage.is_determinate
                                         && matches!(
                                             app.current_stage.title.as_str(),
-                                            "Preparando descarga" | "Analizando enlace"
+                                            "Preparando descarga"
+                                                | "Analizando enlace"
+                                                | "Procesando contenido"
+                                                | "Descargando playlist"
                                         )
                                     {
                                         app.current_stage = DownloadStage::new(
@@ -1199,6 +1349,7 @@ impl DownloadAnyApp {
         self.progress_eta.clear();
         self.progress_total.clear();
         self.current_stage = DownloadStage::preparing();
+        self.playlist_progress = None;
         self.show_logs = false;
         cx.notify();
     }
@@ -3861,6 +4012,12 @@ impl DownloadAnyApp {
         let sel_width = (right_x - left_x + TRIM_HANDLE_WIDTH).max(TRIM_HANDLE_WIDTH * 2.0);
         let selected_dur = (trim.end_secs - trim.start_secs).max(0.0);
         let busy = trim.busy;
+        let is_previewing = trim.preview_handle.is_some();
+        let is_gif = trim
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
         let range_text = format!(
             "{} → {}",
             crate::trimmer::format_mm_ss(trim.start_secs),
@@ -3869,6 +4026,31 @@ impl DownloadAnyApp {
         let dur_badge = format!("{selected_dur:.1}s");
         let total_text = format!("Total {}", crate::trimmer::format_mm_ss(total));
         let preview = trim.preview_image.clone();
+        let live_frame = trim.preview_live_frame.clone();
+        let playhead_x = trim.preview_playhead_secs.map(|pos| {
+            let frac = (pos / total).clamp(0.0, 1.0) as f32;
+            TRIM_HANDLE_WIDTH + frac * TRIM_USABLE_WIDTH
+        });
+        let live_time_badge = if is_previewing {
+            let elapsed = trim
+                .preview_playhead_secs
+                .map(|p| (p - trim.start_secs).clamp(0.0, selected_dur))
+                .unwrap_or(0.0);
+            Some(format!(
+                "{} / {}",
+                crate::trimmer::format_mm_ss(elapsed),
+                crate::trimmer::format_mm_ss(selected_dur)
+            ))
+        } else {
+            None
+        };
+        let preview_btn_label = if is_previewing {
+            "Detener vista previa"
+        } else if is_gif {
+            "Ver vista previa"
+        } else {
+            "Ver y escuchar tramo"
+        };
         let file_name = trim.file_name.clone();
         let err_msg = trim.error.clone();
 
@@ -3963,7 +4145,7 @@ impl DownloadAnyApp {
                     .p_5()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_2p5()
                     .on_click(|_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -4010,30 +4192,40 @@ impl DownloadAnyApp {
                                         el.cursor_pointer()
                                             .hover(|s| s.bg(rgb(0x222222)))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.trim_modal = None;
-                                                cx.notify();
+                                                this.close_trim_modal(cx);
                                             }))
                                     })
                                     .child(svg_icon(ICON_X, 14.0, rgb(0x9a9a9a))),
                             ),
                     )
                     .child(
-                        // Frame preview box
+                        // Frame / live video preview box
                         div()
+                            .relative()
                             .w(px(TRIM_BAR_WIDTH))
-                            .h(px(200.0))
+                            .h(px(crate::trimmer::PREVIEW_HEIGHT as f32))
                             .rounded_xl()
                             .overflow_hidden()
                             .bg(rgb(0x070707))
                             .border_1()
-                            .border_color(rgb(0x222222))
+                            .border_color(if is_previewing {
+                                rgb(0x285e40)
+                            } else {
+                                rgb(0x222222)
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(if let Some(frame_img) = preview {
+                            .child(if let Some(frame_img) = live_frame {
+                                img(frame_img)
+                                    .w(px(TRIM_BAR_WIDTH))
+                                    .h(px(crate::trimmer::PREVIEW_HEIGHT as f32))
+                                    .object_fit(ObjectFit::Contain)
+                                    .into_any_element()
+                            } else if let Some(frame_img) = preview {
                                 img(frame_img)
                                     .max_w(px(TRIM_BAR_WIDTH))
-                                    .max_h(px(200.0))
+                                    .max_h(px(crate::trimmer::PREVIEW_HEIGHT as f32))
                                     .object_fit(ObjectFit::Contain)
                                     .into_any_element()
                             } else {
@@ -4042,6 +4234,24 @@ impl DownloadAnyApp {
                                     .text_color(rgb(0x6e6e6e))
                                     .child("Cargando vista previa...")
                                     .into_any_element()
+                            })
+                            .when_some(live_time_badge, |box_el, badge| {
+                                box_el.child(
+                                    div()
+                                        .absolute()
+                                        .bottom_2()
+                                        .right_2()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(rgba(0x0a0a0acc))
+                                        .border_1()
+                                        .border_color(rgb(0x285e40))
+                                        .font_family(mono_font)
+                                        .text_xs()
+                                        .text_color(rgb(0x6ee7a8))
+                                        .child(badge),
+                                )
                             }),
                     )
                     .child(
@@ -4133,13 +4343,15 @@ impl DownloadAnyApp {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                                                    if let Some(trim) = this.trim_modal.as_mut()
-                                                        && !trim.busy
-                                                    {
-                                                        trim.drag_mode = Some(TrimDragMode::Start);
-                                                        trim.drag_origin_x = f32::from(event.position.x);
-                                                        trim.drag_orig_start = trim.start_secs;
-                                                        trim.drag_orig_end = trim.end_secs;
+                                                    if this.trim_modal.as_ref().is_some_and(|t| !t.busy) {
+                                                        this.stop_trim_preview(cx);
+                                                        if let Some(trim) = this.trim_modal.as_mut() {
+                                                            trim.drag_mode = Some(TrimDragMode::Start);
+                                                            trim.drag_origin_x = f32::from(event.position.x);
+                                                            trim.drag_orig_start = trim.start_secs;
+                                                            trim.drag_orig_end = trim.end_secs;
+                                                        }
+                                                        cx.notify();
                                                         cx.stop_propagation();
                                                     }
                                                 }),
@@ -4161,13 +4373,15 @@ impl DownloadAnyApp {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                                                    if let Some(trim) = this.trim_modal.as_mut()
-                                                        && !trim.busy
-                                                    {
-                                                        trim.drag_mode = Some(TrimDragMode::Window);
-                                                        trim.drag_origin_x = f32::from(event.position.x);
-                                                        trim.drag_orig_start = trim.start_secs;
-                                                        trim.drag_orig_end = trim.end_secs;
+                                                    if this.trim_modal.as_ref().is_some_and(|t| !t.busy) {
+                                                        this.stop_trim_preview(cx);
+                                                        if let Some(trim) = this.trim_modal.as_mut() {
+                                                            trim.drag_mode = Some(TrimDragMode::Window);
+                                                            trim.drag_origin_x = f32::from(event.position.x);
+                                                            trim.drag_orig_start = trim.start_secs;
+                                                            trim.drag_orig_end = trim.end_secs;
+                                                        }
+                                                        cx.notify();
                                                         cx.stop_propagation();
                                                     }
                                                 }),
@@ -4186,13 +4400,15 @@ impl DownloadAnyApp {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                                                    if let Some(trim) = this.trim_modal.as_mut()
-                                                        && !trim.busy
-                                                    {
-                                                        trim.drag_mode = Some(TrimDragMode::End);
-                                                        trim.drag_origin_x = f32::from(event.position.x);
-                                                        trim.drag_orig_start = trim.start_secs;
-                                                        trim.drag_orig_end = trim.end_secs;
+                                                    if this.trim_modal.as_ref().is_some_and(|t| !t.busy) {
+                                                        this.stop_trim_preview(cx);
+                                                        if let Some(trim) = this.trim_modal.as_mut() {
+                                                            trim.drag_mode = Some(TrimDragMode::End);
+                                                            trim.drag_origin_x = f32::from(event.position.x);
+                                                            trim.drag_orig_start = trim.start_secs;
+                                                            trim.drag_orig_end = trim.end_secs;
+                                                        }
+                                                        cx.notify();
                                                         cx.stop_propagation();
                                                     }
                                                 }),
@@ -4205,7 +4421,19 @@ impl DownloadAnyApp {
                                                     .bg(rgb(0x0a0a0a)),
                                             ),
                                     ),
-                            ),
+                            )
+                            .when_some(playhead_x, |track, px_x| {
+                                track.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left(px(px_x))
+                                        .w(px(2.0))
+                                        .h(px(44.0))
+                                        .rounded_full()
+                                        .bg(rgb(0x6ee7a8)),
+                                )
+                            }),
                     )
                     .child(
                         // Precision nudge buttons for Start & End
@@ -4261,6 +4489,61 @@ impl DownloadAnyApp {
                                     ))),
                             ),
                     )
+                    .child(
+                        // Synchronized video + audio segment preview toggle button
+                        div()
+                            .id("trim-preview-toggle")
+                            .w_full()
+                            .py_2()
+                            .px_3()
+                            .rounded_xl()
+                            .bg(if is_previewing {
+                                rgb(0x102419)
+                            } else {
+                                rgb(0x181818)
+                            })
+                            .border_1()
+                            .border_color(if is_previewing {
+                                rgb(0x285e40)
+                            } else {
+                                rgb(0x2a2a2a)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .font_family(mono_font)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_previewing {
+                                rgb(0x6ee7a8)
+                            } else {
+                                rgb(0xd4d4d4)
+                            })
+                            .when(!busy, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| {
+                                        if is_previewing {
+                                            s.bg(rgb(0x153022))
+                                        } else {
+                                            s.bg(rgb(0x222222))
+                                        }
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_trim_preview(cx);
+                                    }))
+                            })
+                            .child(svg_icon(
+                                if is_previewing { ICON_STOP } else { ICON_PLAY },
+                                13.0,
+                                if is_previewing {
+                                    rgb(0x6ee7a8)
+                                } else {
+                                    rgb(0xd4d4d4)
+                                },
+                            ))
+                            .child(preview_btn_label),
+                    )
                     .when_some(err_msg, |card, msg| {
                         card.child(
                             div()
@@ -4313,8 +4596,7 @@ impl DownloadAnyApp {
                                                 el.cursor_pointer()
                                                     .hover(|s| s.bg(rgb(0x242424)))
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.trim_modal = None;
-                                                        cx.notify();
+                                                        this.close_trim_modal(cx);
                                                     }))
                                             })
                                             .child("Cancelar"),
@@ -4365,6 +4647,14 @@ impl DownloadAnyApp {
                 let stage_title = self.current_stage.title.clone();
                 let stage_detail = self.current_stage.detail.clone();
                 let is_determinate = self.current_stage.is_determinate;
+                let playlist_badge = self
+                    .playlist_progress
+                    .as_ref()
+                    .map(PlaylistProgress::badge_label);
+                let playlist_item_title = self
+                    .playlist_progress
+                    .as_ref()
+                    .and_then(|p| p.current_title.clone());
 
                 let mut meta_parts = Vec::new();
                 let speed = self.progress_speed.trim();
@@ -4388,39 +4678,65 @@ impl DownloadAnyApp {
                     .gap_3p5()
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .flex_col()
                             .gap_1()
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .items_center()
+                                    .justify_between()
                                     .gap_2()
                                     .child(
                                         div()
-                                            .w_2()
-                                            .h_2()
-                                            .rounded_full()
-                                            .bg(rgb(0xf5b942))
-                                            .with_animation(
-                                                "download-modal-pulse-dot",
-                                                Animation::new(Duration::from_millis(1200))
-                                                    .repeat()
-                                                    .with_easing(ease_in_out),
-                                                |dot, delta| {
-                                                    let wave = (delta * std::f32::consts::PI).sin();
-                                                    dot.opacity(0.35 + 0.65 * wave)
-                                                },
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w_2()
+                                                    .h_2()
+                                                    .rounded_full()
+                                                    .bg(rgb(0xf5b942))
+                                                    .with_animation(
+                                                        "download-modal-pulse-dot",
+                                                        Animation::new(Duration::from_millis(1200))
+                                                            .repeat()
+                                                            .with_easing(ease_in_out),
+                                                        |dot, delta| {
+                                                            let wave = (delta * std::f32::consts::PI).sin();
+                                                            dot.opacity(0.35 + 0.65 * wave)
+                                                        },
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(mono_font)
+                                                    .text_base()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(0xf5f5f5))
+                                                    .child(stage_title),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .font_family(mono_font)
-                                            .text_base()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(0xf5f5f5))
-                                            .child(stage_title),
-                                    ),
+                                    .when_some(playlist_badge, |row, badge| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_2p5()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(rgb(0x1a1c22))
+                                                .border_1()
+                                                .border_color(rgb(0x2e313b))
+                                                .font_family(mono_font)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xe5e5e5))
+                                                .child(badge),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -4432,6 +4748,7 @@ impl DownloadAnyApp {
                     .child(if is_determinate && self.progress_percent > 0.0 {
                         div()
                             .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -4441,6 +4758,19 @@ impl DownloadAnyApp {
                             .bg(rgb(0x141519))
                             .border_1()
                             .border_color(rgb(0x262626))
+                            .when_some(playlist_item_title.clone(), |card, title| {
+                                card.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xd4d4d4))
+                                        .truncate()
+                                        .child(title),
+                                )
+                            })
                             .child(
                                 div()
                                     .w_full()
@@ -4473,6 +4803,7 @@ impl DownloadAnyApp {
                     } else {
                         div()
                             .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -4482,6 +4813,19 @@ impl DownloadAnyApp {
                             .bg(rgb(0x141519))
                             .border_1()
                             .border_color(rgb(0x262626))
+                            .when_some(playlist_item_title, |card, title| {
+                                card.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xd4d4d4))
+                                        .truncate()
+                                        .child(title),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -5014,7 +5358,8 @@ impl DownloadAnyApp {
         let mono_font = "monospace";
 
         let version_badge = format!("v{}", release.version);
-        let items = release.items.clone();
+        let sections = release.sections.clone();
+        let show_section_headers = sections.len() > 1;
 
         div()
             .id("whats-new-backdrop")
@@ -5106,31 +5451,49 @@ impl DownloadAnyApp {
                                     .w_full()
                                     .flex()
                                     .flex_col()
-                                    .gap_2p5()
+                                    .gap_3()
                                     .pr_2()
-                                    .children(items.into_iter().map(|entry| {
+                                    .children(sections.into_iter().map(move |section| {
+                                        let sec_ver = format!("v{}", section.version);
                                         div()
                                             .w_full()
-                                            .min_w_0()
                                             .flex()
-                                            .flex_row()
-                                            .items_start()
-                                            .gap_2p5()
-                                            .child(
+                                            .flex_col()
+                                            .gap_2()
+                                            .when(show_section_headers, |col| {
+                                                col.child(
+                                                    div()
+                                                        .font_family(mono_font)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(0x9a9a9a))
+                                                        .child(sec_ver),
+                                                )
+                                            })
+                                            .children(section.items.into_iter().map(|entry| {
                                                 div()
-                                                    .flex_shrink_0()
-                                                    .text_sm()
-                                                    .text_color(rgb(0xa0a0a0))
-                                                    .child("•"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
+                                                    .w_full()
                                                     .min_w_0()
-                                                    .text_sm()
-                                                    .text_color(rgb(0xd4d4d4))
-                                                    .child(entry),
-                                            )
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_start()
+                                                    .gap_2p5()
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_sm()
+                                                            .text_color(rgb(0xa0a0a0))
+                                                            .child("•"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_sm()
+                                                            .text_color(rgb(0xd4d4d4))
+                                                            .child(entry),
+                                                    )
+                                            }))
                                     })),
                             ),
                     )

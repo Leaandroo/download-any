@@ -91,6 +91,18 @@ data class DownloadStage(
     val isDeterminate: Boolean = false,
 )
 
+data class PlaylistProgress(
+    val current: Int,
+    val total: Int? = null,
+    val currentTitle: String? = null,
+) {
+    fun badgeLabel(): String = if (total != null) {
+        "Playlist · $current de $total"
+    } else {
+        "Playlist · #$current"
+    }
+}
+
 private val AUDIO_EXTENSIONS = setOf("m4a", "mp3", "opus", "ogg", "wav", "flac", "aac", "weba")
 private val SUBTITLE_EXTENSIONS = setOf("vtt", "srt", "ass", "lrc")
 private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")
@@ -107,7 +119,7 @@ private val YOUTUBE_AUDIO_SUFFIXES = listOf(
     ".f599.m4a",
 )
 private val PLAYLIST_ITEM_REGEX = Regex(
-    """^\[download]\s+Downloading item\s+(\d+)\s+of\s+(\d+)""",
+    """^\[download]\s+Downloading (?:item|video)\s+(\d+)(?:\s+of\s+(\d+))?\b""",
     RegexOption.IGNORE_CASE,
 )
 private val TAG_PREFIX_REGEX = Regex("""^\[([A-Za-z0-9:_.-]+)]\s*(.*)$""")
@@ -130,6 +142,31 @@ internal fun isDestinationLine(line: String): Boolean {
     return line.trim().startsWith("[download] Destination:", ignoreCase = true)
 }
 
+internal fun parsePlaylistItemLine(line: String): Pair<Int, Int?>? {
+    val trimmed = line.trim()
+    val match = PLAYLIST_ITEM_REGEX.find(trimmed) ?: return null
+    val current = match.groupValues[1].toIntOrNull() ?: return null
+    if (current <= 0) return null
+    val rawTotal = match.groupValues.getOrNull(2).orEmpty()
+    val total = if (rawTotal.isNotEmpty()) {
+        val parsed = rawTotal.toIntOrNull() ?: return null
+        if (parsed <= 0) return null
+        parsed
+    } else {
+        null
+    }
+    if (total == 1 && current == 1) return null
+    return current to total
+}
+
+internal fun parseItemTitleLine(line: String): String? {
+    val trimmed = line.trim()
+    if (!trimmed.startsWith("ITEM_TITLE|")) return null
+    val title = trimmed.removePrefix("ITEM_TITLE|").trim()
+    if (title.isEmpty() || title.equals("NA", ignoreCase = true)) return null
+    return title
+}
+
 internal fun parseDownloadStage(
     line: String,
     currentStage: DownloadStage,
@@ -140,10 +177,15 @@ internal fun parseDownloadStage(
 
     PLAYLIST_ITEM_REGEX.find(trimmed)?.let { match ->
         val current = match.groupValues[1]
-        val total = match.groupValues[2]
+        val total = match.groupValues.getOrNull(2).orEmpty()
+        val detail = if (total.isNotEmpty()) {
+            "Elemento $current de $total"
+        } else {
+            "Elemento #$current"
+        }
         return DownloadStage(
             title = "Descargando playlist",
-            detail = "Elemento $current de $total",
+            detail = detail,
             isDeterminate = false,
         )
     }
@@ -301,7 +343,7 @@ internal fun parseDownloadStage(
         )
 
         trimmed.contains("solving js challenges", ignoreCase = true) -> DownloadStage(
-            title = "Verificando enlace",
+            title = "Procesando contenido",
             detail = "Resolviendo verificación de YouTube...",
             isDeterminate = false,
         )
@@ -314,7 +356,10 @@ internal fun parseDownloadStage(
             rest.contains("extracting", ignoreCase = true) ||
             rest.contains("json", ignoreCase = true) ||
             rest.contains("m3u8", ignoreCase = true) -> {
-            if (currentStage.title == "Analizando enlace") {
+            if (
+                currentStage.title == "Analizando enlace" &&
+                currentStage.detail == "Obteniendo información del video..."
+            ) {
                 currentStage
             } else {
                 DownloadStage(
@@ -348,6 +393,7 @@ data class DownloadEngineState(
     val progressEtaSeconds: Long = -1L,
     val progressLine: String = "",
     val currentStage: DownloadStage = DownloadStage("Preparando descarga", "Iniciando..."),
+    val playlistProgress: PlaylistProgress? = null,
     val isStickerConversion: Boolean = false,
     val logs: List<String> = emptyList(),
 )
@@ -480,6 +526,7 @@ object DownloadEngine {
                     detail = "Iniciando...",
                     isDeterminate = false,
                 ),
+                playlistProgress = null,
                 isStickerConversion = false,
                 logs = emptyList(),
             )
@@ -1054,6 +1101,7 @@ object DownloadEngine {
                     downloadStatus = DownloadStatus.Idle,
                     progressPercent = 0f,
                     progressEtaSeconds = -1L,
+                    playlistProgress = null,
                     isStickerConversion = false,
                     currentStage = DownloadStage("Preparando descarga", "Iniciando..."),
                 )
@@ -1183,6 +1231,7 @@ object DownloadEngine {
                     downloadStatus = DownloadStatus.Idle,
                     progressPercent = 0f,
                     progressEtaSeconds = -1L,
+                    playlistProgress = null,
                     isStickerConversion = false,
                     currentStage = DownloadStage("Preparando descarga", "Iniciando..."),
                 )
@@ -1530,10 +1579,34 @@ object DownloadEngine {
     ) {
         val trimmedLine = line.trim()
         _state.update { current ->
+            val parsedTitle = if (trimmedLine.isNotEmpty()) {
+                parseItemTitleLine(trimmedLine)
+            } else {
+                null
+            }
+            if (parsedTitle != null) {
+                val updatedPlaylist = current.playlistProgress?.copy(currentTitle = parsedTitle)
+                return@update current.copy(playlistProgress = updatedPlaylist)
+            }
+
             val updatedLogs = if (trimmedLine.isNotEmpty()) {
                 appendLog(current.logs, trimmedLine)
             } else {
                 current.logs
+            }
+            val parsedPlaylist = if (trimmedLine.isNotEmpty()) {
+                parsePlaylistItemLine(trimmedLine)
+            } else {
+                null
+            }
+            val nextPlaylistProgress = if (parsedPlaylist != null) {
+                PlaylistProgress(
+                    current = parsedPlaylist.first,
+                    total = parsedPlaylist.second,
+                    currentTitle = null,
+                )
+            } else {
+                current.playlistProgress
             }
             val parsedStage = if (trimmedLine.isNotEmpty()) {
                 parseDownloadStage(
@@ -1563,7 +1636,12 @@ object DownloadEngine {
                 parsedStage == null &&
                 progress >= 0f &&
                 !nextStage.isDeterminate &&
-                (nextStage.title == "Preparando descarga" || nextStage.title == "Analizando enlace")
+                (
+                    nextStage.title == "Preparando descarga" ||
+                        nextStage.title == "Analizando enlace" ||
+                        nextStage.title == "Procesando contenido" ||
+                        nextStage.title == "Descargando playlist"
+                    )
             ) {
                 nextStage = DownloadStage(
                     title = "Descargando archivo",
@@ -1579,6 +1657,7 @@ object DownloadEngine {
                 progressEtaSeconds = nextEta,
                 progressLine = if (trimmedLine.isNotEmpty()) trimmedLine else current.progressLine,
                 currentStage = nextStage,
+                playlistProgress = nextPlaylistProgress,
                 logs = updatedLogs,
             )
         }
