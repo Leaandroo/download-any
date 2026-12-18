@@ -177,18 +177,21 @@ pub fn supports_thumbnail_embedding(config: &DownloadConfig) -> bool {
 }
 
 /// Preferred yt-dlp format sort order for video downloads:
-/// keep the requested resolution/framerate, prioritize AV1 (`av01`), and fall back to
+/// preserve yt-dlp's video-first and original-language audio priority (`hasvid,ie_pref,lang`)
+/// so YouTube auto-dubbed tracks never win over the original audio just for being smaller,
+/// then keep the requested resolution/framerate, prioritize AV1 (`av01`), and fall back to
 /// other codecs preferring the smallest file size / lowest bitrate.
-const VIDEO_CODEC_SORT_ORDER: &str = "res,fps,vcodec:av01,+size,+br";
+const VIDEO_CODEC_SORT_ORDER: &str = "hasvid,ie_pref,lang,res,fps,vcodec:av01,+size,+br";
 
 /// Builds the exact yt-dlp CLI arguments using the bundled ffmpeg/ffprobe and QuickJS locations.
+#[cfg(test)]
 pub fn build_ytdlp_args(
     url: &str,
     config: &DownloadConfig,
     ffmpeg_dir: &Path,
     qjs_path: Option<&Path>,
 ) -> Vec<String> {
-    build_ytdlp_args_inner(url, config, ffmpeg_dir, qjs_path, None)
+    build_ytdlp_args_inner(url, config, ffmpeg_dir, qjs_path, None, None)
 }
 
 fn build_ytdlp_args_inner(
@@ -196,6 +199,7 @@ fn build_ytdlp_args_inner(
     config: &DownloadConfig,
     ffmpeg_dir: &Path,
     qjs_path: Option<&Path>,
+    temp_dir: Option<&Path>,
     override_playlist_item: Option<u32>,
 ) -> Vec<String> {
     let mut args = vec![
@@ -225,17 +229,29 @@ fn build_ytdlp_args_inner(
         args.push(format!("quickjs:{}", qjs.to_string_lossy()));
     }
 
-    // Output path & template (always defaults to the user's Downloads directory)
+    let extra_args = split_shell_args(&config.extra_args);
+    let has_custom_temp_path = extra_args
+        .iter()
+        .any(|a| a.to_ascii_lowercase().starts_with("temp:"));
+
+    // Output path & template (always defaults to the user's Downloads directory).
+    // Route intermediate/partial files into a per-download temp directory so cancelling
+    // or aborting leaves zero `.part`/`.ytdl`/unmerged garbage files in the output folder.
     let out_dir = config.effective_output_dir().to_string_lossy().to_string();
     args.push("-P".to_string());
     args.push(out_dir);
+    if let Some(temp) = temp_dir
+        && !has_custom_temp_path
+    {
+        args.push("-P".to_string());
+        args.push(format!("temp:{}", temp.to_string_lossy()));
+    }
     let template = config.output_template.trim();
     if !template.is_empty() {
         args.push("-o".to_string());
         args.push(template.to_string());
     }
 
-    let extra_args = split_shell_args(&config.extra_args);
     let has_custom_format_sort = extra_args.iter().any(|a| {
         a == "-S"
             || a.starts_with("-S=")
@@ -1288,6 +1304,50 @@ fn resolve_direct_gif_url(
     extract_gif_url_from_html(&html)
 }
 
+/// Per-download temporary staging folder placed inside the output directory so
+/// completed files move atomically on the same filesystem while cancelled or failed
+/// downloads leave zero partial/intermediate files behind.
+struct DownloadTempDir {
+    path: PathBuf,
+}
+
+impl DownloadTempDir {
+    fn create_in(target_dir: &Path) -> Option<Self> {
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = target_dir.join(format!(".download-any-tmp-{pid}-{nanos}"));
+        std::fs::create_dir_all(&path).ok()?;
+        Some(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn cleanup(&self) {
+        for attempt in 0..10 {
+            if !self.path.exists() {
+                return;
+            }
+            if std::fs::remove_dir_all(&self.path).is_ok() {
+                return;
+            }
+            if attempt < 9 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+impl Drop for DownloadTempDir {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 /// Spawns yt-dlp in a background thread and streams progress + log events to `tx`.
 pub fn start_download(
     runtime: BundledRuntime,
@@ -1431,11 +1491,16 @@ pub fn start_download(
             effective_config.video_container = VideoContainer::Gif;
         }
 
-        let args = build_ytdlp_args(
+        let temp_dir_guard = DownloadTempDir::create_in(&target_dir);
+        let temp_dir_path = temp_dir_guard.as_ref().map(DownloadTempDir::path);
+
+        let args = build_ytdlp_args_inner(
             &url,
             &effective_config,
             &runtime.ffmpeg_dir,
             runtime.qjs_path.as_deref(),
+            temp_dir_path,
+            None,
         );
         let preview = format!("yt-dlp {}", args.join(" "));
         let _ = tx.send(DownloadEvent::Started {
@@ -1448,6 +1513,7 @@ pub fn start_download(
 
         for attempt in 0..2u8 {
             if cancelled.load(Ordering::SeqCst) {
+                drop(temp_dir_guard);
                 let _ = tx.send(DownloadEvent::Finished {
                     success: false,
                     message: "Descarga cancelada.".to_string(),
@@ -1466,6 +1532,7 @@ pub fn start_download(
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(err) => {
+                    drop(temp_dir_guard);
                     let _ = tx.send(DownloadEvent::Finished {
                         success: false,
                         message: format!("No se pudo ejecutar yt-dlp empaquetado: {err}"),
@@ -1482,6 +1549,7 @@ pub fn start_download(
                     if cancelled.load(Ordering::SeqCst) {
                         kill_process_tree(&mut child);
                         let _ = child.wait();
+                        drop(temp_dir_guard);
                         let _ = tx.send(DownloadEvent::Finished {
                             success: false,
                             message: "Descarga cancelada.".to_string(),
@@ -1573,6 +1641,10 @@ pub fn start_download(
                 .and_then(|mut c| c.wait().ok());
 
             if cancelled.load(Ordering::SeqCst) {
+                for saved_path in deferred_gif_files {
+                    let _ = std::fs::remove_file(&saved_path);
+                }
+                drop(temp_dir_guard);
                 let _ = tx.send(DownloadEvent::Finished {
                     success: false,
                     message: "Descarga cancelada.".to_string(),
@@ -1582,17 +1654,21 @@ pub fn start_download(
 
             match exit_status {
                 Some(status) if status.success() => {
-                    for saved_path in deferred_gif_files {
+                    for (idx, saved_path) in deferred_gif_files.iter().enumerate() {
                         if cancelled.load(Ordering::SeqCst) {
+                            for leftover in &deferred_gif_files[idx..] {
+                                let _ = std::fs::remove_file(leftover);
+                            }
+                            drop(temp_dir_guard);
                             let _ = tx.send(DownloadEvent::Finished {
                                 success: false,
                                 message: "Descarga cancelada.".to_string(),
                             });
                             return;
                         }
-                        let already_gif = is_gif_path(&saved_path);
+                        let already_gif = is_gif_path(saved_path);
                         let final_path = if already_gif {
-                            saved_path
+                            saved_path.clone()
                         } else {
                             let _ = tx.send(DownloadEvent::Stage(DownloadStage::new(
                                 "Convirtiendo a GIF",
@@ -1605,12 +1681,16 @@ pub fn start_download(
                             ));
                             match convert_video_to_gif(
                                 &runtime.ffmpeg_path,
-                                &saved_path,
+                                saved_path,
                                 &child_slot,
                                 &cancelled,
                             ) {
                                 Ok(Some(gif_path)) => gif_path,
                                 Ok(None) => {
+                                    for leftover in &deferred_gif_files[idx..] {
+                                        let _ = std::fs::remove_file(leftover);
+                                    }
+                                    drop(temp_dir_guard);
                                     let _ = tx.send(DownloadEvent::Finished {
                                         success: false,
                                         message: "Descarga cancelada.".to_string(),
@@ -1621,12 +1701,13 @@ pub fn start_download(
                                     let _ = tx.send(DownloadEvent::Log(format!(
                                         "Aviso: no se pudo convertir a GIF ({err}), se conserva el archivo original."
                                     )));
-                                    saved_path
+                                    saved_path.clone()
                                 }
                             }
                         };
                         let _ = tx.send(DownloadEvent::FileSaved(final_path));
                     }
+                    drop(temp_dir_guard);
                     let _ = tx.send(DownloadEvent::Finished {
                         success: true,
                         message: "¡Descarga completada!".to_string(),
@@ -1646,6 +1727,7 @@ pub fn start_download(
                         ));
                         for _ in 0..15 {
                             if cancelled.load(Ordering::SeqCst) {
+                                drop(temp_dir_guard);
                                 let _ = tx.send(DownloadEvent::Finished {
                                     success: false,
                                     message: "Descarga cancelada.".to_string(),
@@ -1675,10 +1757,12 @@ pub fn start_download(
                             &effective_config,
                             &runtime.ffmpeg_dir,
                             runtime.qjs_path.as_deref(),
+                            temp_dir_path,
                             Some(media_index),
                         );
                         continue;
                     }
+                    drop(temp_dir_guard);
                     let msg = if status.code().is_some() {
                         let attempt_preview = format!("yt-dlp {}", current_args.join(" "));
                         write_error_log(&target_dir, &url, &attempt_preview, &collected_logs);
@@ -1693,6 +1777,7 @@ pub fn start_download(
                     return;
                 }
                 None => {
+                    drop(temp_dir_guard);
                     let _ = tx.send(DownloadEvent::Finished {
                         success: false,
                         message: "Descarga cancelada.".to_string(),
@@ -2043,6 +2128,11 @@ mod tests {
         let args = build_ytdlp_args("https://youtu.be/abc", &cfg, &ffmpeg_dir, None);
         let sort_pos = args.iter().position(|a| a == "-S").expect("missing -S");
         assert_eq!(args.get(sort_pos + 1).map(String::as_str), Some(VIDEO_CODEC_SORT_ORDER));
+        let sort_val = args[sort_pos + 1].as_str();
+        assert!(
+            sort_val.find("lang").unwrap() < sort_val.find("+size").unwrap(),
+            "original audio language preference must precede +size so auto-dubbed tracks don't win"
+        );
         let f_pos = args.iter().position(|a| a == "-f").expect("missing -f");
         assert!(
             !args[f_pos + 1].contains("[ext=mp4]"),
@@ -2140,8 +2230,10 @@ mod tests {
             &cfg,
             &ffmpeg_dir,
             None,
+            Some(Path::new("/tmp/session-tmp")),
             Some(2),
         );
+        assert!(tw_retry_args.contains(&"temp:/tmp/session-tmp".to_string()));
         assert!(!tw_retry_args.contains(&"--no-playlist".to_string()));
         assert_eq!(
             tw_retry_args.iter().filter(|a| a.as_str() == "--playlist-items").count(),
@@ -2945,8 +3037,17 @@ mod tests {
             connected.load(Ordering::SeqCst),
             "yt-dlp never connected to local test server"
         );
-        // Let it dribble a few chunks so yt-dlp is deep inside its download loop
-        std::thread::sleep(Duration::from_millis(300));
+        // Let it dribble a few chunks so yt-dlp writes a `.part` file inside its temp dir
+        std::thread::sleep(Duration::from_millis(500));
+        let pre_cancel_entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            pre_cancel_entries.iter().all(|name| name.starts_with(".download-any-tmp-")),
+            "no partial files should be written directly to target_dir while downloading: {pre_cancel_entries:?}"
+        );
 
         let cancel_started = Instant::now();
         handle.cancel();
@@ -2979,6 +3080,11 @@ mod tests {
         // Give OS a brief moment to clean up process entries and check /proc
         std::thread::sleep(Duration::from_millis(200));
         let survivors = find_live_procs_matching(&marker);
+        let remaining_entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
         stop_server.store(true, Ordering::SeqCst);
         let _ = server_thread.join();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2987,6 +3093,12 @@ mod tests {
             survivors.is_empty(),
             "yt-dlp child processes survived cancellation: {survivors:?}"
         );
-        eprintln!("PASS: real PyInstaller yt-dlp cancelled in {elapsed:?} with 0 surviving processes");
+        assert!(
+            remaining_entries.is_empty(),
+            "partial/garbage files remained in output dir after cancellation: {remaining_entries:?}"
+        );
+        eprintln!(
+            "PASS: real PyInstaller yt-dlp cancelled in {elapsed:?} with 0 surviving processes and 0 leftover files"
+        );
     }
 }
