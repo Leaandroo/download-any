@@ -581,7 +581,7 @@ object DownloadEngine {
                             YtDlpConfigBuilder.isTwitterGifUrl(normalizedUrl) ||
                                 (
                                     DetectedPlatform.detect(normalizedUrl) == DetectedPlatform.Twitter &&
-                                        isTwitterGifByMetadata(normalizedUrl, cookiesPath)
+                                        isTwitterGifByMetadata(normalizedUrl, cookiesPath, processId)
                                     )
                             )
                     val downloadConfig = if (shouldAutoGif) {
@@ -883,8 +883,16 @@ object DownloadEngine {
 
     fun cancelDownload() {
         cancelled.set(true)
-        currentProcessId?.let { id ->
-            runCatching { YoutubeDL.getInstance().destroyProcessById(id) }
+        val pid = currentProcessId
+        if (pid != null) {
+            runCatching { YoutubeDL.getInstance().destroyProcessById(pid) }
+            scope.launch {
+                repeat(6) {
+                    delay(100L)
+                    if (currentProcessId != pid) return@launch
+                    runCatching { YoutubeDL.getInstance().destroyProcessById(pid) }
+                }
+            }
         }
         currentDownloadJob?.cancel()
     }
@@ -1155,21 +1163,24 @@ object DownloadEngine {
         }
     }
 
-    private fun isTwitterGifByMetadata(url: String, cookiesFilePath: String?): Boolean {
+    private fun isTwitterGifByMetadata(
+        url: String,
+        cookiesFilePath: String?,
+        processId: String,
+    ): Boolean {
+        if (cancelled.get()) return false
         return runCatching {
             val probeRequest = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
                 addOption("--playlist-items", "1")
+                addOption("--skip-download")
+                addOption("--dump-single-json")
                 if (!cookiesFilePath.isNullOrBlank()) {
                     addOption("--cookies", cookiesFilePath)
                 }
             }
-            val info = YoutubeDL.getInstance().getInfo(probeRequest)
-            val directUrlMatch = info.url?.let { YtDlpConfigBuilder.isTwitterGifUrl(it) } == true
-            val formatUrlMatch = info.formats?.any { fmt ->
-                fmt.url?.let { YtDlpConfigBuilder.isTwitterGifUrl(it) } == true
-            } == true
-            directUrlMatch || formatUrlMatch
+            val response = YoutubeDL.getInstance().execute(probeRequest, processId)
+            YtDlpConfigBuilder.isTwitterGifUrl(response.out.orEmpty())
         }.getOrDefault(false)
     }
 
@@ -1214,7 +1225,7 @@ object DownloadEngine {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val savedMediaStore = runCatching {
                 val resolver = context.contentResolver
-                val relPath = "${Environment.DIRECTORY_DOWNLOADS}/$DownloadHistoryStore.DOWNLOADS_SUBFOLDER/"
+                val relPath = "${Environment.DIRECTORY_DOWNLOADS}/${DownloadHistoryStore.DOWNLOADS_SUBFOLDER}/"
                 runCatching {
                     resolver.delete(
                         MediaStore.Downloads.EXTERNAL_CONTENT_URI,
@@ -1227,7 +1238,7 @@ object DownloadEngine {
                     put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
                     put(
                         MediaStore.MediaColumns.RELATIVE_PATH,
-                        "${Environment.DIRECTORY_DOWNLOADS}/$DownloadHistoryStore.DOWNLOADS_SUBFOLDER",
+                        "${Environment.DIRECTORY_DOWNLOADS}/${DownloadHistoryStore.DOWNLOADS_SUBFOLDER}",
                     )
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
@@ -1322,7 +1333,7 @@ object DownloadEngine {
                     put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                     put(
                         MediaStore.MediaColumns.RELATIVE_PATH,
-                        "${Environment.DIRECTORY_DOWNLOADS}/$DownloadHistoryStore.DOWNLOADS_SUBFOLDER",
+                        "${Environment.DIRECTORY_DOWNLOADS}/${DownloadHistoryStore.DOWNLOADS_SUBFOLDER}",
                     )
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
@@ -1466,6 +1477,12 @@ object DownloadEngine {
         line: String,
         isAudioOnlyDownload: Boolean,
     ) {
+        if (cancelled.get()) {
+            currentProcessId?.let { id ->
+                runCatching { YoutubeDL.getInstance().destroyProcessById(id) }
+            }
+            return
+        }
         val trimmedLine = line.trim()
         _state.update { current ->
             val parsedTitle = if (trimmedLine.isNotEmpty()) {
