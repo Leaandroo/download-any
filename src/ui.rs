@@ -8,6 +8,7 @@ use crate::history::{
     DownloadItem, cleanup_expired_downloads_in_dir, delete_download, format_file_size,
     list_downloads_in_dir, open_downloaded_file, rename_download,
 };
+use crate::utils::{is_gif_path, open_path_in_os};
 use crate::ytdlp::{
     CancelHandle, DetectedPlatform, DownloadEvent, DownloadStage, PlaylistProgress, UpdateEvent,
     start_download, start_update, supports_thumbnail_embedding,
@@ -18,9 +19,10 @@ use gpui_component::Icon;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::progress::Progress;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
+
+const MONO_FONT: &str = if cfg!(windows) { "Consolas" } else { "monospace" };
 
 // Crisp inline SVG icons (Lucide-compatible strokes) so zero external asset setup is required.
 const ICON_CHEVRONS_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 17 5-5-5-5"/><path d="m13 17 5-5-5-5"/></svg>"#;
@@ -28,7 +30,6 @@ const ICON_DOWNLOAD_TRAY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" vi
 const ICON_DOWNLOADS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M12 10v6"/><path d="m15 13-3 3-3-3"/></svg>"#;
 const ICON_FOLDER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>"#;
 const ICON_SETTINGS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>"#;
-const ICON_UPDATES: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/></svg>"#;
 const ICON_INFO: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>"#;
 const ICON_SPARKLES: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/></svg>"#;
 const ICON_MUSIC: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>"#;
@@ -50,7 +51,7 @@ enum RuntimeStatus {
 enum DownloadStatus {
     Idle,
     Running,
-    Success(String),
+    Success,
     Error(String),
 }
 
@@ -113,7 +114,6 @@ enum TrimDragMode {
 struct VideoTrimState {
     path: PathBuf,
     file_name: String,
-    platform: String,
     total_secs: f64,
     start_secs: f64,
     end_secs: f64,
@@ -131,7 +131,7 @@ struct VideoTrimState {
     error: Option<String>,
 }
 
-const TRIM_BAR_WIDTH: f32 = 460.0;
+const TRIM_BAR_WIDTH: f32 = crate::trimmer::PREVIEW_WIDTH as f32;
 const TRIM_HANDLE_WIDTH: f32 = 14.0;
 const TRIM_USABLE_WIDTH: f32 = TRIM_BAR_WIDTH - TRIM_HANDLE_WIDTH * 2.0;
 
@@ -275,11 +275,7 @@ impl DownloadAnyApp {
             }
         });
 
-        let initial_dir = if config.output_dir.trim().is_empty() {
-            DownloadConfig::default_download_dir()
-        } else {
-            PathBuf::from(config.output_dir.trim())
-        };
+        let initial_dir = config.effective_output_dir();
         if let Some(max_age) = config.auto_delete_after.max_age_secs() {
             let _ = cleanup_expired_downloads_in_dir(&initial_dir, max_age);
         }
@@ -433,33 +429,66 @@ impl DownloadAnyApp {
         cx.notify();
     }
 
-    fn effective_output_dir(&self) -> PathBuf {
-        if self.config.output_dir.trim().is_empty() {
-            DownloadConfig::default_download_dir()
-        } else {
-            PathBuf::from(self.config.output_dir.trim())
-        }
+    fn spawn_oneshot<T: Send + 'static>(
+        poll_ms: u64,
+        work: impl FnOnce() -> T + Send + 'static,
+        on_result: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        on_disconnect: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let (tx, rx) = mpsc::channel::<T>();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(value) => {
+                        let _ = this.update(cx, |app, cx| {
+                            on_result(app, value, cx);
+                        });
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(poll_ms))
+                            .await;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            on_disconnect(app, cx);
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn show_download_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.logs.clear();
+        self.show_logs = false;
+        self.logs_copied = false;
+        self.status = DownloadStatus::Error(message.into());
+        self.download_modal_open = true;
+        cx.notify();
     }
 
     fn reload_downloads(&mut self) {
-        let dir = self.effective_output_dir();
+        let dir = self.config.effective_output_dir();
         self.downloads = list_downloads_in_dir(&dir);
     }
 
     fn run_auto_delete_if_enabled(&mut self) {
         if let Some(max_age) = self.config.auto_delete_after.max_age_secs() {
-            let dir = self.effective_output_dir();
+            let dir = self.config.effective_output_dir();
             let _ = cleanup_expired_downloads_in_dir(&dir, max_age);
         }
     }
 
-    fn begin_trim_video(
-        &mut self,
-        path: PathBuf,
-        file_name: String,
-        platform: String,
-        cx: &mut Context<Self>,
-    ) {
+    fn begin_trim_video(&mut self, path: PathBuf, file_name: String, cx: &mut Context<Self>) {
         let RuntimeStatus::Ready(rt) = &self.runtime else {
             self.downloads_feedback = Some((
                 false,
@@ -469,82 +498,64 @@ impl DownloadAnyApp {
             return;
         };
 
-        let ffmpeg_dir = rt.ffmpeg_dir.clone();
+        let ffprobe_path = rt.ffprobe_path.clone();
         let ffmpeg_path = rt.ffmpeg_path.clone();
         let probe_path = path.clone();
 
-        let (tx, rx) = mpsc::channel::<Result<(f64, Option<Vec<u8>>), String>>();
-        std::thread::spawn(move || {
-            let res = crate::trimmer::probe_duration_secs(&ffmpeg_dir, &probe_path)
-                .map_err(|e| format!("{e}"))
-                .and_then(|dur| {
-                    if dur < 1.5 {
-                        Err("Este archivo es demasiado corto para recortar.".to_string())
-                    } else {
-                        let frame = crate::trimmer::extract_preview_frame_png(
-                            &ffmpeg_path,
-                            &probe_path,
-                            0.0,
-                        );
-                        Ok((dur, frame))
-                    }
-                });
-            let _ = tx.send(res);
-        });
-
-        cx.spawn(async move |this, cx| {
-            loop {
-                match rx.try_recv() {
-                    Ok(res) => {
-                        let _ = this.update(cx, |app, cx| {
-                            match res {
-                                Ok((total_secs, frame_png)) => {
-                                    let preview_image = frame_png.map(|bytes| {
-                                        Arc::new(gpui::Image::from_bytes(
-                                            gpui::ImageFormat::Png,
-                                            bytes,
-                                        ))
-                                    });
-                                    app.stop_trim_preview(cx);
-                                    app.trim_modal = Some(VideoTrimState {
-                                        path,
-                                        file_name,
-                                        platform,
-                                        total_secs,
-                                        start_secs: 0.0,
-                                        end_secs: total_secs,
-                                        preview_image,
-                                        preview_seq: 1,
-                                        preview_handle: None,
-                                        preview_live_frame: None,
-                                        preview_playhead_secs: None,
-                                        preview_play_seq: 0,
-                                        drag_mode: None,
-                                        drag_origin_x: 0.0,
-                                        drag_orig_start: 0.0,
-                                        drag_orig_end: total_secs,
-                                        busy: false,
-                                        error: None,
-                                    });
-                                }
-                                Err(err) => {
-                                    app.downloads_feedback = Some((false, err));
-                                }
-                            }
-                            cx.notify();
+        Self::spawn_oneshot(
+            40,
+            move || {
+                crate::trimmer::probe_duration_secs(&ffprobe_path, &probe_path)
+                    .map_err(|e| format!("{e}"))
+                    .and_then(|dur| {
+                        if dur < 1.5 {
+                            Err("Este archivo es demasiado corto para recortar.".to_string())
+                        } else {
+                            let frame = crate::trimmer::extract_preview_frame_png(
+                                &ffmpeg_path,
+                                &probe_path,
+                                0.0,
+                            );
+                            Ok((dur, frame))
+                        }
+                    })
+            },
+            move |app, res, cx| {
+                match res {
+                    Ok((total_secs, frame_png)) => {
+                        let preview_image = frame_png.map(|bytes| {
+                            Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes))
                         });
-                        break;
+                        app.stop_trim_preview(cx);
+                        app.trim_modal = Some(VideoTrimState {
+                            path,
+                            file_name,
+                            total_secs,
+                            start_secs: 0.0,
+                            end_secs: total_secs,
+                            preview_image,
+                            preview_seq: 1,
+                            preview_handle: None,
+                            preview_live_frame: None,
+                            preview_playhead_secs: None,
+                            preview_play_seq: 0,
+                            drag_mode: None,
+                            drag_origin_x: 0.0,
+                            drag_orig_start: 0.0,
+                            drag_orig_end: total_secs,
+                            busy: false,
+                            error: None,
+                        });
                     }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(40))
-                            .await;
+                    Err(err) => {
+                        app.downloads_feedback = Some((false, err));
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => break,
                 }
-            }
-        })
-        .detach();
+                cx.notify();
+            },
+            |_, _| {},
+            cx,
+        );
     }
 
     fn request_trim_preview_frame(&mut self, timestamp_secs: f64, cx: &mut Context<Self>) {
@@ -559,40 +570,24 @@ impl DownloadAnyApp {
         let ffmpeg_path = rt.ffmpeg_path.clone();
         let path = trim.path.clone();
 
-        let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>();
-        std::thread::spawn(move || {
-            let png = crate::trimmer::extract_preview_frame_png(&ffmpeg_path, &path, timestamp_secs);
-            let _ = tx.send(png);
-        });
-
-        cx.spawn(async move |this, cx| {
-            loop {
-                match rx.try_recv() {
-                    Ok(maybe_png) => {
-                        let _ = this.update(cx, |app, cx| {
-                            if let Some(trim) = app.trim_modal.as_mut()
-                                && trim.preview_seq == seq
-                                && let Some(bytes) = maybe_png
-                            {
-                                trim.preview_image = Some(Arc::new(gpui::Image::from_bytes(
-                                    gpui::ImageFormat::Png,
-                                    bytes,
-                                )));
-                                cx.notify();
-                            }
-                        });
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(35))
-                            .await;
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => break,
+        Self::spawn_oneshot(
+            35,
+            move || crate::trimmer::extract_preview_frame_png(&ffmpeg_path, &path, timestamp_secs),
+            move |app, maybe_png, cx| {
+                if let Some(trim) = app.trim_modal.as_mut()
+                    && trim.preview_seq == seq
+                    && let Some(bytes) = maybe_png
+                {
+                    trim.preview_image = Some(Arc::new(gpui::Image::from_bytes(
+                        gpui::ImageFormat::Png,
+                        bytes,
+                    )));
+                    cx.notify();
                 }
-            }
-        })
-        .detach();
+            },
+            |_, _| {},
+            cx,
+        );
     }
 
     fn stop_trim_preview(&mut self, cx: &mut Context<Self>) {
@@ -749,13 +744,27 @@ impl DownloadAnyApp {
         self.request_trim_preview_frame(ts, cx);
     }
 
+    fn start_trim_drag(&mut self, mode: TrimDragMode, origin_x: f32, cx: &mut Context<Self>) {
+        if self.trim_modal.as_ref().is_some_and(|t| !t.busy) {
+            self.stop_trim_preview(cx);
+            if let Some(trim) = self.trim_modal.as_mut() {
+                trim.drag_mode = Some(mode);
+                trim.drag_origin_x = origin_x;
+                trim.drag_orig_start = trim.start_secs;
+                trim.drag_orig_end = trim.end_secs;
+            }
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
     fn commit_trim_video(&mut self, cx: &mut Context<Self>) {
         self.stop_trim_preview(cx);
         let RuntimeStatus::Ready(rt) = &self.runtime else {
             return;
         };
         let ffmpeg_path = rt.ffmpeg_path.clone();
-        let (path, _platform, start_secs, dur_secs) = {
+        let (path, start_secs, dur_secs) = {
             let Some(trim) = self.trim_modal.as_mut() else {
                 return;
             };
@@ -766,61 +775,44 @@ impl DownloadAnyApp {
             trim.error = None;
             (
                 trim.path.clone(),
-                trim.platform.clone(),
                 trim.start_secs,
                 (trim.end_secs - trim.start_secs).max(0.5),
             )
         };
         cx.notify();
 
-        let (tx, rx) = mpsc::channel::<Result<PathBuf, String>>();
-        std::thread::spawn(move || {
-            let res = crate::trimmer::trim_video(&ffmpeg_path, &path, start_secs, dur_secs)
-                .map_err(|e| format!("{e}"));
-            let _ = tx.send(res);
-        });
-
-        cx.spawn(async move |this, cx| {
-            loop {
-                match rx.try_recv() {
-                    Ok(res) => {
-                        let _ = this.update(cx, |app, cx| {
-                            match res {
-                                Ok(out_path) => {
-                                    let saved_name = out_path
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or("video recortado")
-                                        .to_string();
-                                    app.close_trim_modal(cx);
-                                    app.reload_downloads();
-                                    app.ensure_download_thumbnails(cx);
-                                    app.downloads_feedback = Some((
-                                        true,
-                                        format!("Video recortado guardado: {saved_name}"),
-                                    ));
-                                }
-                                Err(err) => {
-                                    if let Some(trim) = app.trim_modal.as_mut() {
-                                        trim.busy = false;
-                                        trim.error = Some(err);
-                                    }
-                                }
-                            }
-                            cx.notify();
-                        });
-                        break;
+        Self::spawn_oneshot(
+            60,
+            move || {
+                crate::trimmer::trim_video(&ffmpeg_path, &path, start_secs, dur_secs)
+                    .map_err(|e| format!("{e}"))
+            },
+            |app, res, cx| {
+                match res {
+                    Ok(out_path) => {
+                        let saved_name = out_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("video recortado")
+                            .to_string();
+                        app.close_trim_modal(cx);
+                        app.reload_downloads();
+                        app.ensure_download_thumbnails(cx);
+                        app.downloads_feedback =
+                            Some((true, format!("Video recortado guardado: {saved_name}")));
                     }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(60))
-                            .await;
+                    Err(err) => {
+                        if let Some(trim) = app.trim_modal.as_mut() {
+                            trim.busy = false;
+                            trim.error = Some(err);
+                        }
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => break,
                 }
-            }
-        })
-        .detach();
+                cx.notify();
+            },
+            |_, _| {},
+            cx,
+        );
     }
 
     fn sync_inputs_to_config(&mut self, cx: &App) {
@@ -1013,43 +1005,9 @@ impl DownloadAnyApp {
 
     fn open_downloads_folder(&mut self, cx: &mut Context<Self>) {
         self.sync_inputs_to_config(cx);
-        let dir = if self.config.output_dir.trim().is_empty() {
-            DownloadConfig::default_download_dir()
-        } else {
-            std::path::PathBuf::from(self.config.output_dir.trim())
-        };
+        let dir = self.config.effective_output_dir();
         let _ = std::fs::create_dir_all(&dir);
-
-        #[cfg(target_os = "linux")]
-        {
-            let _ = Command::new("xdg-open")
-                .arg(&dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = Command::new("open")
-                .arg(&dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = Command::new("explorer")
-                .arg(&dir)
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
+        open_path_in_os(&dir, true);
     }
 
     fn trigger_download(&mut self, cx: &mut Context<Self>) {
@@ -1058,37 +1016,24 @@ impl DownloadAnyApp {
         }
 
         if self.update_status == UpdateStatus::Updating {
-            self.logs.clear();
-            self.show_logs = false;
-            self.logs_copied = false;
-            self.status = DownloadStatus::Error(
-                "Esperá a que termine la actualización antes de descargar.".to_string(),
+            self.show_download_error(
+                "Esperá a que termine la actualización antes de descargar.",
+                cx,
             );
-            self.download_modal_open = true;
-            cx.notify();
             return;
         }
 
         let runtime = match &self.runtime {
             RuntimeStatus::Ready(runtime) => runtime.clone(),
             RuntimeStatus::Preparing => {
-                self.logs.clear();
-                self.show_logs = false;
-                self.logs_copied = false;
-                self.status = DownloadStatus::Error(
-                    "Esperá un momento, la aplicación se está iniciando...".to_string(),
+                self.show_download_error(
+                    "Esperá un momento, la aplicación se está iniciando...",
+                    cx,
                 );
-                self.download_modal_open = true;
-                cx.notify();
                 return;
             }
             RuntimeStatus::Failed(err) => {
-                self.logs.clear();
-                self.show_logs = false;
-                self.logs_copied = false;
-                self.status = DownloadStatus::Error(err.clone());
-                self.download_modal_open = true;
-                cx.notify();
+                self.show_download_error(err.clone(), cx);
                 return;
             }
         };
@@ -1096,14 +1041,7 @@ impl DownloadAnyApp {
         self.sync_inputs_to_config(cx);
         let raw_url = self.url_input.read(cx).value().to_string();
         if raw_url.trim().is_empty() {
-            self.logs.clear();
-            self.show_logs = false;
-            self.logs_copied = false;
-            self.status = DownloadStatus::Error(
-                "Pegá un enlace antes de descargar.".to_string(),
-            );
-            self.download_modal_open = true;
-            cx.notify();
+            self.show_download_error("Pegá un enlace antes de descargar.", cx);
             return;
         }
 
@@ -1215,7 +1153,7 @@ impl DownloadAnyApp {
                                 DownloadEvent::Finished { success, message } => {
                                     if success {
                                         app.progress_percent = 100.0;
-                                        app.status = DownloadStatus::Success(message);
+                                        app.status = DownloadStatus::Success;
                                     } else {
                                         app.status = DownloadStatus::Error(message);
                                     }
@@ -1449,54 +1387,34 @@ impl DownloadAnyApp {
         self.login_status = None;
         cx.notify();
 
-        let (tx, rx) = mpsc::channel::<Result<std::path::PathBuf, String>>();
-        std::thread::spawn(move || {
-            let res = crate::cookies::capture_cookies_from_session(&session)
-                .map_err(|e| format!("{e}"));
-            let _ = tx.send(res);
-        });
-
-        cx.spawn(async move |this, cx| {
-            loop {
-                match rx.try_recv() {
-                    Ok(res) => {
-                        let _ = this.update(cx, |app, cx| {
-                            app.login_capturing = false;
-                            match res {
-                                Ok(path) => {
-                                    app.config.cookies_file =
-                                        path.to_string_lossy().to_string();
-                                    app.config.save();
-                                    app.login_session = None;
-                                    app.login_status = Some((
-                                        false,
-                                        "Sesión guardada correctamente.".to_string(),
-                                    ));
-                                }
-                                Err(err) => {
-                                    app.login_status = Some((true, err));
-                                }
-                            }
-                            cx.notify();
-                        });
-                        break;
+        Self::spawn_oneshot(
+            60,
+            move || {
+                crate::cookies::capture_cookies_from_session(&session)
+                    .map_err(|e| format!("{e}"))
+            },
+            |app, res, cx| {
+                app.login_capturing = false;
+                match res {
+                    Ok(path) => {
+                        app.config.cookies_file = path.to_string_lossy().to_string();
+                        app.config.save();
+                        app.login_session = None;
+                        app.login_status =
+                            Some((false, "Sesión guardada correctamente.".to_string()));
                     }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(60))
-                            .await;
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        let _ = this.update(cx, |app, cx| {
-                            app.login_capturing = false;
-                            cx.notify();
-                        });
-                        break;
+                    Err(err) => {
+                        app.login_status = Some((true, err));
                     }
                 }
-            }
-        })
-        .detach();
+                cx.notify();
+            },
+            |app, cx| {
+                app.login_capturing = false;
+                cx.notify();
+            },
+            cx,
+        );
     }
 
     fn cancel_login_session(&mut self, cx: &mut Context<Self>) {
@@ -1705,7 +1623,7 @@ impl DownloadAnyApp {
                     ))
                     .child(self.render_sidebar_item(
                         "nav-updates",
-                        ICON_UPDATES,
+                        ICON_SPARKLES,
                         "Actualizar",
                         self.active_view == ActiveView::Updates,
                         ActiveView::Updates,
@@ -1805,11 +1723,6 @@ impl DownloadAnyApp {
             return None;
         }
 
-        #[cfg(windows)]
-        let log_font = "Consolas";
-        #[cfg(not(windows))]
-        let log_font = "monospace";
-
         let log_count = self.logs.len();
         let logs_copied = self.logs_copied;
         let recent_logs: Vec<String> = self.logs.iter().rev().take(60).rev().cloned().collect();
@@ -1896,7 +1809,7 @@ impl DownloadAnyApp {
                             .bg(rgb(0x070707))
                             .border_1()
                             .border_color(rgb(0x1f1f1f))
-                            .font_family(log_font)
+                            .font_family(MONO_FONT)
                             .text_xs()
                             .text_color(rgb(0x9a9a9a))
                             .children(recent_logs.into_iter().map(|line| div().child(line))),
@@ -1913,11 +1826,6 @@ impl DownloadAnyApp {
         let is_youtube = DetectedPlatform::detect(&current_url) == DetectedPlatform::YouTube;
         let format_summary = self.active_format_summary();
         let dir_name = self.active_dir_name(cx);
-
-        #[cfg(windows)]
-        let mono_font = "Consolas";
-        #[cfg(not(windows))]
-        let mono_font = "monospace";
 
         // Top row: centered `+ servicios compatibles` pill + top-right circular downloads folder button
         let top_bar = div()
@@ -1961,7 +1869,7 @@ impl DownloadAnyApp {
                     )
                     .child(
                         div()
-                            .font_family(mono_font)
+                            .font_family(MONO_FONT)
                             .text_xs()
                             .text_color(rgb(0xcfcfcf))
                             .child("Servicios compatibles"),
@@ -2071,7 +1979,7 @@ impl DownloadAnyApp {
                     .child(svg_icon(icon, 14.0, rgb(accent)))
                     .child(
                         div()
-                            .font_family(mono_font)
+                            .font_family(MONO_FONT)
                             .text_xs()
                             .font_weight(if selected {
                                 FontWeight::SEMIBOLD
@@ -2103,7 +2011,7 @@ impl DownloadAnyApp {
             .child(svg_icon(ICON_CLIPBOARD, 14.0, rgb(0xd4a373)))
             .child(
                 div()
-                    .font_family(mono_font)
+                    .font_family(MONO_FONT)
                     .text_xs()
                     .text_color(rgb(0xd4d4d4))
                     .child("Pegar"),
@@ -2155,7 +2063,7 @@ impl DownloadAnyApp {
             .child(
                 div()
                     .flex_1()
-                    .font_family(mono_font)
+                    .font_family(MONO_FONT)
                     .child(Input::new(&self.url_input).appearance(false)),
             )
             .child(if is_running {
@@ -2320,7 +2228,7 @@ impl DownloadAnyApp {
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .font_family(mono_font)
+                                                                    .font_family(MONO_FONT)
                                                                     .text_xs()
                                                                     .text_color(if checked {
                                                                         rgb(0xe5e5e5)
@@ -2348,7 +2256,7 @@ impl DownloadAnyApp {
                     .items_center()
                     .justify_center()
                     .gap_2()
-                    .font_family(mono_font)
+                    .font_family(MONO_FONT)
                     .text_xs()
                     .text_color(rgb(0x6e6e6e))
                     .child(
@@ -2400,11 +2308,6 @@ impl DownloadAnyApp {
     fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_audio_only = self.config.mode == DownloadMode::AudioOnly;
 
-        #[cfg(windows)]
-        let mono_font = "Consolas";
-        #[cfg(not(windows))]
-        let mono_font = "monospace";
-
         let tab_bar = div()
             .flex()
             .items_center()
@@ -2439,7 +2342,7 @@ impl DownloadAnyApp {
                         this.settings_tab = tab;
                         cx.notify();
                     }))
-                    .font_family(mono_font)
+                    .font_family(MONO_FONT)
                     .text_xs()
                     .font_weight(if selected {
                         FontWeight::SEMIBOLD
@@ -2745,7 +2648,7 @@ impl DownloadAnyApp {
                                                     )
                                                     .child(
                                                         div()
-                                                            .font_family(mono_font)
+                                                            .font_family(MONO_FONT)
                                                             .text_color(rgb(0xe5e5e5))
                                                             .child(preview_name),
                                                     ),
@@ -2768,7 +2671,7 @@ impl DownloadAnyApp {
                                                                 .child(
                                                                     div()
                                                                         .w(px(110.0))
-                                                                        .font_family(mono_font)
+                                                                        .font_family(MONO_FONT)
                                                                         .text_color(rgb(0xc8c8c8))
                                                                         .child(token),
                                                                 )
@@ -3027,7 +2930,7 @@ impl DownloadAnyApp {
                                                         )
                                                         .child(
                                                             div()
-                                                                .font_family(mono_font)
+                                                                .font_family(MONO_FONT)
                                                                 .text_color(rgb(0x9ca3af))
                                                                 .child(file_name),
                                                         ),
@@ -3127,7 +3030,7 @@ impl DownloadAnyApp {
                             .justify_between()
                             .child(
                                 div()
-                                    .font_family(mono_font)
+                                    .font_family(MONO_FONT)
                                     .text_lg()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(0xf2f2f2))
@@ -3144,11 +3047,6 @@ impl DownloadAnyApp {
         let is_updating = self.update_status == UpdateStatus::Updating;
         let is_ready = matches!(self.runtime, RuntimeStatus::Ready(_));
         let can_update = is_ready && !is_running && !is_updating;
-
-        #[cfg(windows)]
-        let mono_font = "Consolas";
-        #[cfg(not(windows))]
-        let mono_font = "monospace";
 
         let (restart_required, manual_url) = match &self.update_status {
             UpdateStatus::Success {
@@ -3216,7 +3114,7 @@ impl DownloadAnyApp {
                     .gap_4()
                     .child(
                         div()
-                            .font_family(mono_font)
+                            .font_family(MONO_FONT)
                             .text_lg()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(0xf2f2f2))
@@ -3243,7 +3141,7 @@ impl DownloadAnyApp {
                                             .px_4()
                                             .py_2()
                                             .rounded_xl()
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .bg(if can_update {
@@ -3276,7 +3174,7 @@ impl DownloadAnyApp {
                                                 .py_2()
                                                 .rounded_xl()
                                                 .cursor_pointer()
-                                                .font_family(mono_font)
+                                                .font_family(MONO_FONT)
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .bg(rgb(0xf2f2f2))
@@ -3312,7 +3210,7 @@ impl DownloadAnyApp {
                                                 .border_1()
                                                 .border_color(rgb(0x2c2c2c))
                                                 .hover(|s| s.bg(rgb(0x242424)))
-                                                .font_family(mono_font)
+                                                .font_family(MONO_FONT)
                                                 .text_xs()
                                                 .text_color(rgb(0xd4d4d4))
                                                 .on_click(cx.listener(move |_, _, _, cx| {
@@ -3332,11 +3230,6 @@ impl DownloadAnyApp {
     }
 
     fn render_downloads_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(windows)]
-        let mono_font = "Consolas";
-        #[cfg(not(windows))]
-        let mono_font = "monospace";
-
         let total_count = self.downloads.len();
         let feedback = self.downloads_feedback.clone();
 
@@ -3356,9 +3249,6 @@ impl DownloadAnyApp {
                     .map(|s| s.to_ascii_uppercase());
 
                 let mut subtitle_parts = vec![format_file_size(item.size_bytes)];
-                if !item.platform.trim().is_empty() {
-                    subtitle_parts.push(item.platform.clone());
-                }
                 if let Some(ext) = ext_label {
                     subtitle_parts.push(ext);
                 }
@@ -3423,7 +3313,6 @@ impl DownloadAnyApp {
                     let open_path = item.path.clone();
                     let trim_path = item.path.clone();
                     let trim_name = item.file_name.clone();
-                    let trim_platform = item.platform.clone();
                     let rename_path = item.path.clone();
                     let rename_name = item.file_name.clone();
                     let delete_path = item.path.clone();
@@ -3492,7 +3381,7 @@ impl DownloadAnyApp {
                                     )
                                     .child(
                                         div()
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_xs()
                                             .text_color(rgb(0x8a8a8a))
                                             .child(subtitle),
@@ -3584,7 +3473,6 @@ impl DownloadAnyApp {
                                                     this.begin_trim_video(
                                                         trim_path.clone(),
                                                         trim_name.clone(),
-                                                        trim_platform.clone(),
                                                         cx,
                                                     );
                                                 }))
@@ -3670,7 +3558,7 @@ impl DownloadAnyApp {
                                     .gap_2p5()
                                     .child(
                                         div()
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_lg()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(0xf2f2f2))
@@ -3684,7 +3572,7 @@ impl DownloadAnyApp {
                                             .bg(rgb(0x181818))
                                             .border_1()
                                             .border_color(rgb(0x282828))
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_xs()
                                             .text_color(rgb(0xa8a8a8))
                                             .child(format!("{total_count}")),
@@ -3794,11 +3682,6 @@ impl DownloadAnyApp {
     }
 
     fn render_about_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(windows)]
-        let mono_font = "Consolas";
-        #[cfg(not(windows))]
-        let mono_font = "monospace";
-
         let credits: [(&'static str, &'static str, &'static str, &'static str); 5] = [
             (
                 "credit-ytdlp",
@@ -3848,7 +3731,7 @@ impl DownloadAnyApp {
                     .gap_4()
                     .child(
                         div()
-                            .font_family(mono_font)
+                            .font_family(MONO_FONT)
                             .text_lg()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(0xf2f2f2))
@@ -3877,7 +3760,7 @@ impl DownloadAnyApp {
                                     )
                                     .child(
                                         div()
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_xs()
                                             .text_color(rgb(0x7c7c7c))
                                             .child(concat!("v", env!("CARGO_PKG_VERSION"))),
@@ -3905,7 +3788,7 @@ impl DownloadAnyApp {
                                             .cursor_pointer()
                                             .bg(rgb(0xf2f2f2))
                                             .hover(|s| s.bg(rgb(0xffffff)))
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(0x0a0a0a))
@@ -3925,7 +3808,7 @@ impl DownloadAnyApp {
                                             .border_1()
                                             .border_color(rgb(0x2c2c2c))
                                             .hover(|s| s.bg(rgb(0x242424)))
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_xs()
                                             .text_color(rgb(0xd4d4d4))
                                             .on_click(cx.listener(|_, _, _, cx| {
@@ -3987,7 +3870,7 @@ impl DownloadAnyApp {
                                             )
                                             .child(
                                                 div()
-                                                    .font_family(mono_font)
+                                                    .font_family(MONO_FONT)
                                                     .text_xs()
                                                     .text_color(rgb(0x7c7c7c))
                                                     .child("↗"),
@@ -3999,11 +3882,6 @@ impl DownloadAnyApp {
             )
     }
     fn render_trim_modal(&self, trim: &VideoTrimState, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(windows)]
-        let mono_font = "Consolas";
-        #[cfg(not(windows))]
-        let mono_font = "monospace";
-
         let total = trim.total_secs.max(1.0);
         let start_frac = (trim.start_secs / total).clamp(0.0, 1.0) as f32;
         let end_frac = (trim.end_secs / total).clamp(start_frac as f64, 1.0) as f32;
@@ -4013,11 +3891,7 @@ impl DownloadAnyApp {
         let selected_dur = (trim.end_secs - trim.start_secs).max(0.0);
         let busy = trim.busy;
         let is_previewing = trim.preview_handle.is_some();
-        let is_gif = trim
-            .path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+        let is_gif = is_gif_path(&trim.path);
         let range_text = format!(
             "{} → {}",
             crate::trimmer::format_mm_ss(trim.start_secs),
@@ -4065,7 +3939,7 @@ impl DownloadAnyApp {
                 .border_color(rgb(0x2a2a2a))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(0x242424)))
-                .font_family(mono_font)
+                .font_family(MONO_FONT)
                 .text_xs()
                 .text_color(rgb(0xd4d4d4))
                 .child(label)
@@ -4165,7 +4039,7 @@ impl DownloadAnyApp {
                                     .gap_0p5()
                                     .child(
                                         div()
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_base()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(0xf5f5f5))
@@ -4247,7 +4121,7 @@ impl DownloadAnyApp {
                                         .bg(rgba(0x0a0a0acc))
                                         .border_1()
                                         .border_color(rgb(0x285e40))
-                                        .font_family(mono_font)
+                                        .font_family(MONO_FONT)
                                         .text_xs()
                                         .text_color(rgb(0x6ee7a8))
                                         .child(badge),
@@ -4268,7 +4142,7 @@ impl DownloadAnyApp {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(0xf2f2f2))
@@ -4282,7 +4156,7 @@ impl DownloadAnyApp {
                                             .bg(rgb(0x181818))
                                             .border_1()
                                             .border_color(rgb(0x2a2a2a))
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_xs()
                                             .text_color(rgb(0x6ee7a8))
                                             .child(dur_badge),
@@ -4290,7 +4164,7 @@ impl DownloadAnyApp {
                             )
                             .child(
                                 div()
-                                    .font_family(mono_font)
+                                    .font_family(MONO_FONT)
                                     .text_xs()
                                     .text_color(rgb(0x888888))
                                     .child(total_text),
@@ -4330,40 +4204,11 @@ impl DownloadAnyApp {
                                     .flex_row()
                                     .items_center()
                                     .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .id("trim-handle-start")
-                                            .w(px(TRIM_HANDLE_WIDTH))
-                                            .h_full()
-                                            .bg(rgb(0xf2f2f2))
-                                            .cursor_ew_resize()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                                                    if this.trim_modal.as_ref().is_some_and(|t| !t.busy) {
-                                                        this.stop_trim_preview(cx);
-                                                        if let Some(trim) = this.trim_modal.as_mut() {
-                                                            trim.drag_mode = Some(TrimDragMode::Start);
-                                                            trim.drag_origin_x = f32::from(event.position.x);
-                                                            trim.drag_orig_start = trim.start_secs;
-                                                            trim.drag_orig_end = trim.end_secs;
-                                                        }
-                                                        cx.notify();
-                                                        cx.stop_propagation();
-                                                    }
-                                                }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(2.0))
-                                                    .h(px(16.0))
-                                                    .rounded_sm()
-                                                    .bg(rgb(0x0a0a0a)),
-                                            ),
-                                    )
+                                    .child(trim_drag_handle(
+                                        "trim-handle-start",
+                                        TrimDragMode::Start,
+                                        cx,
+                                    ))
                                     .child(
                                         div()
                                             .id("trim-window-body")
@@ -4373,54 +4218,19 @@ impl DownloadAnyApp {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                                                    if this.trim_modal.as_ref().is_some_and(|t| !t.busy) {
-                                                        this.stop_trim_preview(cx);
-                                                        if let Some(trim) = this.trim_modal.as_mut() {
-                                                            trim.drag_mode = Some(TrimDragMode::Window);
-                                                            trim.drag_origin_x = f32::from(event.position.x);
-                                                            trim.drag_orig_start = trim.start_secs;
-                                                            trim.drag_orig_end = trim.end_secs;
-                                                        }
-                                                        cx.notify();
-                                                        cx.stop_propagation();
-                                                    }
+                                                    this.start_trim_drag(
+                                                        TrimDragMode::Window,
+                                                        f32::from(event.position.x),
+                                                        cx,
+                                                    );
                                                 }),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .id("trim-handle-end")
-                                            .w(px(TRIM_HANDLE_WIDTH))
-                                            .h_full()
-                                            .bg(rgb(0xf2f2f2))
-                                            .cursor_ew_resize()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                                                    if this.trim_modal.as_ref().is_some_and(|t| !t.busy) {
-                                                        this.stop_trim_preview(cx);
-                                                        if let Some(trim) = this.trim_modal.as_mut() {
-                                                            trim.drag_mode = Some(TrimDragMode::End);
-                                                            trim.drag_origin_x = f32::from(event.position.x);
-                                                            trim.drag_orig_start = trim.start_secs;
-                                                            trim.drag_orig_end = trim.end_secs;
-                                                        }
-                                                        cx.notify();
-                                                        cx.stop_propagation();
-                                                    }
-                                                }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(2.0))
-                                                    .h(px(16.0))
-                                                    .rounded_sm()
-                                                    .bg(rgb(0x0a0a0a)),
-                                            ),
-                                    ),
+                                    .child(trim_drag_handle(
+                                        "trim-handle-end",
+                                        TrimDragMode::End,
+                                        cx,
+                                    )),
                             )
                             .when_some(playhead_x, |track, px_x| {
                                 track.child(
@@ -4512,7 +4322,7 @@ impl DownloadAnyApp {
                             .items_center()
                             .justify_center()
                             .gap_2()
-                            .font_family(mono_font)
+                            .font_family(MONO_FONT)
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if is_previewing {
@@ -4589,7 +4399,7 @@ impl DownloadAnyApp {
                                             .bg(rgb(0x181818))
                                             .border_1()
                                             .border_color(rgb(0x2c2c2c))
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_xs()
                                             .text_color(rgb(0xc8c8c8))
                                             .when(!busy, |el| {
@@ -4608,7 +4418,7 @@ impl DownloadAnyApp {
                                             .py_2()
                                             .rounded_xl()
                                             .bg(if busy { rgb(0x2a2a2a) } else { rgb(0xf2f2f2) })
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(if busy {
@@ -4635,11 +4445,6 @@ impl DownloadAnyApp {
     }
 
     fn render_download_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(windows)]
-        let mono_font = "Consolas";
-        #[cfg(not(windows))]
-        let mono_font = "monospace";
-
         let is_running = self.status == DownloadStatus::Running;
 
         let card_content = match &self.status {
@@ -4713,7 +4518,7 @@ impl DownloadAnyApp {
                                             )
                                             .child(
                                                 div()
-                                                    .font_family(mono_font)
+                                                    .font_family(MONO_FONT)
                                                     .text_base()
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(rgb(0xf5f5f5))
@@ -4730,7 +4535,7 @@ impl DownloadAnyApp {
                                                 .bg(rgb(0x1a1c22))
                                                 .border_1()
                                                 .border_color(rgb(0x2e313b))
-                                                .font_family(mono_font)
+                                                .font_family(MONO_FONT)
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(0xe5e5e5))
@@ -4745,63 +4550,8 @@ impl DownloadAnyApp {
                                     .child(stage_detail),
                             ),
                     )
-                    .child(if is_determinate && self.progress_percent > 0.0 {
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .px_3p5()
-                            .py_3()
-                            .rounded_xl()
-                            .bg(rgb(0x141519))
-                            .border_1()
-                            .border_color(rgb(0x262626))
-                            .when_some(playlist_item_title.clone(), |card, title| {
-                                card.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(0xd4d4d4))
-                                        .truncate()
-                                        .child(title),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .font_family(mono_font)
-                                    .text_xs()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xf2f2f2))
-                                            .child(format!("{:.1}%", self.progress_percent)),
-                                    )
-                                    .when(!meta_text.is_empty(), |row| {
-                                        row.child(
-                                            div()
-                                                .text_color(rgb(0x8e8e8e))
-                                                .child(meta_text),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                Progress::new("download-modal-progress")
-                                    .value(self.progress_percent)
-                                    .color(rgb(0xf2f2f2)),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
+                    .child({
+                        let mut progress_box = div()
                             .w_full()
                             .min_w_0()
                             .flex()
@@ -4825,32 +4575,66 @@ impl DownloadAnyApp {
                                         .truncate()
                                         .child(title),
                                 )
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .font_family(mono_font)
-                                            .text_xs()
-                                            .text_color(rgb(0xd4d4d4))
-                                            .child("Procesando..."),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(0x7c7c7c))
-                                            .child("Esperá un momento"),
-                                    ),
-                            )
-                            .child(
-                                Progress::new("download-modal-progress-loading")
-                                    .loading(true)
-                                    .color(rgb(0xf2f2f2)),
-                            )
-                            .into_any_element()
+                            });
+
+                        if is_determinate && self.progress_percent > 0.0 {
+                            progress_box = progress_box
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .font_family(MONO_FONT)
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xf2f2f2))
+                                                .child(format!("{:.1}%", self.progress_percent)),
+                                        )
+                                        .when(!meta_text.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .text_color(rgb(0x8e8e8e))
+                                                    .child(meta_text),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    Progress::new("download-modal-progress")
+                                        .value(self.progress_percent)
+                                        .color(rgb(0xf2f2f2)),
+                                );
+                        } else {
+                            progress_box = progress_box
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .font_family(MONO_FONT)
+                                                .text_xs()
+                                                .text_color(rgb(0xd4d4d4))
+                                                .child("Procesando..."),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x7c7c7c))
+                                                .child("Esperá un momento"),
+                                        ),
+                                )
+                                .child(
+                                    Progress::new("download-modal-progress-loading")
+                                        .loading(true)
+                                        .color(rgb(0xf2f2f2)),
+                                );
+                        }
+                        progress_box
                     })
                     .child(
                         div()
@@ -4868,7 +4652,7 @@ impl DownloadAnyApp {
                                     .border_1()
                                     .border_color(rgb(0x6b242d))
                                     .hover(|s| s.bg(rgb(0x3b181d)))
-                                    .font_family(mono_font)
+                                    .font_family(MONO_FONT)
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xff8c97))
@@ -4880,13 +4664,8 @@ impl DownloadAnyApp {
                     )
                     .into_any_element()
             }
-            DownloadStatus::Success(_) => {
-                let dest_dir = if self.config.output_dir.trim().is_empty() {
-                    DownloadConfig::default_download_dir()
-                } else {
-                    PathBuf::from(self.config.output_dir.trim())
-                };
-                let dest_display = dest_dir.display().to_string();
+            DownloadStatus::Success => {
+                let dest_display = self.config.effective_output_dir().display().to_string();
 
                 let primary_summary = match self.last_saved_files.len() {
                     0 => "El archivo ya está disponible en tu carpeta de descargas.".to_string(),
@@ -4924,7 +4703,7 @@ impl DownloadAnyApp {
                                     )
                                     .child(
                                         div()
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_base()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(0xf5f5f5))
@@ -4991,7 +4770,7 @@ impl DownloadAnyApp {
                                     .border_1()
                                     .border_color(rgb(0x2c2c2c))
                                     .hover(|s| s.bg(rgb(0x242424)))
-                                    .font_family(mono_font)
+                                    .font_family(MONO_FONT)
                                     .text_xs()
                                     .text_color(rgb(0xd4d4d4))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -5008,7 +4787,7 @@ impl DownloadAnyApp {
                                     .cursor_pointer()
                                     .bg(rgb(0xf2f2f2))
                                     .hover(|s| s.bg(rgb(0xffffff)))
-                                    .font_family(mono_font)
+                                    .font_family(MONO_FONT)
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0a0a0a))
@@ -5048,7 +4827,7 @@ impl DownloadAnyApp {
                                     )
                                     .child(
                                         div()
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_base()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(0xff8c97))
@@ -5114,7 +4893,7 @@ impl DownloadAnyApp {
                                     .cursor_pointer()
                                     .bg(rgb(0xf2f2f2))
                                     .hover(|s| s.bg(rgb(0xffffff)))
-                                    .font_family(mono_font)
+                                    .font_family(MONO_FONT)
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0a0a0a))
@@ -5165,11 +4944,6 @@ impl DownloadAnyApp {
         info: &AvailableUpdatesInfo,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        #[cfg(windows)]
-        let mono_font = "Consolas";
-        #[cfg(not(windows))]
-        let mono_font = "monospace";
-
         let mut bullets: Vec<String> = Vec::new();
         if let Some(app_ver) = &info.app_latest_version {
             let formatted = if app_ver.starts_with('v') || app_ver.starts_with('V') {
@@ -5227,10 +5001,10 @@ impl DownloadAnyApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(svg_icon(ICON_UPDATES, 17.0, rgb(0xf5b942)))
+                                    .child(svg_icon(ICON_SPARKLES, 17.0, rgb(0xf5b942)))
                                     .child(
                                         div()
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_base()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(0xf5f5f5))
@@ -5316,7 +5090,7 @@ impl DownloadAnyApp {
                                     .border_1()
                                     .border_color(rgb(0x2c2c2c))
                                     .hover(|s| s.bg(rgb(0x242424)))
-                                    .font_family(mono_font)
+                                    .font_family(MONO_FONT)
                                     .text_xs()
                                     .text_color(rgb(0xc8c8c8))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -5333,7 +5107,7 @@ impl DownloadAnyApp {
                                     .cursor_pointer()
                                     .bg(rgb(0xf2f2f2))
                                     .hover(|s| s.bg(rgb(0xffffff)))
-                                    .font_family(mono_font)
+                                    .font_family(MONO_FONT)
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0a0a0a))
@@ -5352,11 +5126,6 @@ impl DownloadAnyApp {
         release: &ChangelogRelease,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        #[cfg(windows)]
-        let mono_font = "Consolas";
-        #[cfg(not(windows))]
-        let mono_font = "monospace";
-
         let version_badge = format!("v{}", release.version);
         let sections = release.sections.clone();
         let show_section_headers = sections.len() > 1;
@@ -5403,7 +5172,7 @@ impl DownloadAnyApp {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_base()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(0xf5f5f5))
@@ -5417,7 +5186,7 @@ impl DownloadAnyApp {
                                             .bg(rgb(0x1f1f1f))
                                             .border_1()
                                             .border_color(rgb(0x323232))
-                                            .font_family(mono_font)
+                                            .font_family(MONO_FONT)
                                             .text_xs()
                                             .text_color(rgb(0xd4d4d4))
                                             .child(version_badge),
@@ -5463,7 +5232,7 @@ impl DownloadAnyApp {
                                             .when(show_section_headers, |col| {
                                                 col.child(
                                                     div()
-                                                        .font_family(mono_font)
+                                                        .font_family(MONO_FONT)
                                                         .text_xs()
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(rgb(0x9a9a9a))
@@ -5511,7 +5280,7 @@ impl DownloadAnyApp {
                                     .cursor_pointer()
                                     .bg(rgb(0xf2f2f2))
                                     .hover(|s| s.bg(rgb(0xffffff)))
-                                    .font_family(mono_font)
+                                    .font_family(MONO_FONT)
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0a0a0a))
@@ -5523,6 +5292,35 @@ impl DownloadAnyApp {
                     ),
             )
     }
+}
+
+fn trim_drag_handle(
+    id: &'static str,
+    mode: TrimDragMode,
+    cx: &mut Context<DownloadAnyApp>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(TRIM_HANDLE_WIDTH))
+        .h_full()
+        .bg(rgb(0xf2f2f2))
+        .cursor_ew_resize()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.start_trim_drag(mode, f32::from(event.position.x), cx);
+            }),
+        )
+        .child(
+            div()
+                .w(px(2.0))
+                .h(px(16.0))
+                .rounded_sm()
+                .bg(rgb(0x0a0a0a)),
+        )
 }
 
 fn svg_icon(data: &'static [u8], size_px: f32, color: Rgba) -> impl IntoElement {

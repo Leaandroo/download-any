@@ -1,4 +1,5 @@
 use crate::config::CookiesBrowser;
+use crate::utils::{hidden_command, kill_process_tree};
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::io::{Read, Write};
@@ -8,20 +9,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use url::Url;
-
-#[cfg(windows)]
-fn hidden_command(program: &str) -> Command {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = Command::new(program);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
-
-#[cfg(not(windows))]
-fn hidden_command(program: &str) -> Command {
-    Command::new(program)
-}
 
 /// Returns the managed cookies file path (`<config_dir>/download-any/cookies.txt`).
 pub fn managed_cookies_path() -> Option<PathBuf> {
@@ -129,57 +116,50 @@ fn resolve_zen_arg() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_standard_browser_arg(name: &str) -> String {
-    let Some(home) = dirs::home_dir() else {
-        return name.to_string();
-    };
+fn linux_browser_dirs(name: &str) -> Option<(PathBuf, PathBuf)> {
+    let home = dirs::home_dir()?;
     let config = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
+    let flatpak = |app_id: &str, rel: &[&str]| {
+        let mut p = home.join(".var").join("app").join(app_id);
+        for seg in rel {
+            p = p.join(seg);
+        }
+        p
+    };
 
-    let (native_dir, flatpak_dir) = match name {
+    Some(match name {
         "firefox" => (
             home.join(".mozilla").join("firefox"),
-            home.join(".var")
-                .join("app")
-                .join("org.mozilla.firefox")
-                .join(".mozilla")
-                .join("firefox"),
+            flatpak("org.mozilla.firefox", &[".mozilla", "firefox"]),
         ),
         "brave" => (
             config.join("BraveSoftware").join("Brave-Browser"),
-            home.join(".var")
-                .join("app")
-                .join("com.brave.Browser")
-                .join("config")
-                .join("BraveSoftware")
-                .join("Brave-Browser"),
+            flatpak(
+                "com.brave.Browser",
+                &["config", "BraveSoftware", "Brave-Browser"],
+            ),
         ),
         "chrome" => (
             config.join("google-chrome"),
-            home.join(".var")
-                .join("app")
-                .join("com.google.Chrome")
-                .join("config")
-                .join("google-chrome"),
+            flatpak("com.google.Chrome", &["config", "google-chrome"]),
         ),
         "chromium" => (
             config.join("chromium"),
-            home.join(".var")
-                .join("app")
-                .join("org.chromium.Chromium")
-                .join("config")
-                .join("chromium"),
+            flatpak("org.chromium.Chromium", &["config", "chromium"]),
         ),
         "edge" => (
             config.join("microsoft-edge"),
-            home.join(".var")
-                .join("app")
-                .join("com.microsoft.Edge")
-                .join("config")
-                .join("microsoft-edge"),
+            flatpak("com.microsoft.Edge", &["config", "microsoft-edge"]),
         ),
-        _ => return name.to_string(),
-    };
+        _ => return None,
+    })
+}
 
+#[cfg(target_os = "linux")]
+fn resolve_standard_browser_arg(name: &str) -> String {
+    let Some((native_dir, flatpak_dir)) = linux_browser_dirs(name) else {
+        return name.to_string();
+    };
     if !native_dir.is_dir() && flatpak_dir.is_dir() {
         format!("{name}:{}", flatpak_dir.to_string_lossy())
     } else {
@@ -337,108 +317,27 @@ fn detect_most_recent_browser_arg() -> Option<String> {
 
     #[cfg(target_os = "linux")]
     {
-        if let Some(home) = dirs::home_dir() {
-            let cfg = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
-            let firefox_dirs = [
-                (home.join(".mozilla").join("firefox"), "firefox".to_string()),
-                (
-                    home.join(".var")
-                        .join("app")
-                        .join("org.mozilla.firefox")
-                        .join(".mozilla")
-                        .join("firefox"),
-                    format!(
-                        "firefox:{}",
-                        home.join(".var")
-                            .join("app")
-                            .join("org.mozilla.firefox")
-                            .join(".mozilla")
-                            .join("firefox")
-                            .to_string_lossy()
-                    ),
-                ),
-            ];
-            for (dir, arg) in firefox_dirs {
-                if dir.is_dir() {
-                    consider(newest_firefox_cookies_mtime(&dir), arg);
+        for (name, is_firefox) in [
+            ("firefox", true),
+            ("brave", false),
+            ("chrome", false),
+            ("chromium", false),
+            ("edge", false),
+        ] {
+            if let Some((native_dir, flatpak_dir)) = linux_browser_dirs(name) {
+                let mtime_of = |dir: &Path| {
+                    if is_firefox {
+                        newest_firefox_cookies_mtime(dir)
+                    } else {
+                        newest_chromium_cookies_mtime(dir)
+                    }
+                };
+                if native_dir.is_dir() {
+                    consider(mtime_of(&native_dir), name.to_string());
                 }
-            }
-
-            let chromium_dirs = [
-                (cfg.join("BraveSoftware").join("Brave-Browser"), "brave".to_string()),
-                (
-                    home.join(".var")
-                        .join("app")
-                        .join("com.brave.Browser")
-                        .join("config")
-                        .join("BraveSoftware")
-                        .join("Brave-Browser"),
-                    format!(
-                        "brave:{}",
-                        home.join(".var")
-                            .join("app")
-                            .join("com.brave.Browser")
-                            .join("config")
-                            .join("BraveSoftware")
-                            .join("Brave-Browser")
-                            .to_string_lossy()
-                    ),
-                ),
-                (cfg.join("google-chrome"), "chrome".to_string()),
-                (
-                    home.join(".var")
-                        .join("app")
-                        .join("com.google.Chrome")
-                        .join("config")
-                        .join("google-chrome"),
-                    format!(
-                        "chrome:{}",
-                        home.join(".var")
-                            .join("app")
-                            .join("com.google.Chrome")
-                            .join("config")
-                            .join("google-chrome")
-                            .to_string_lossy()
-                    ),
-                ),
-                (cfg.join("chromium"), "chromium".to_string()),
-                (
-                    home.join(".var")
-                        .join("app")
-                        .join("org.chromium.Chromium")
-                        .join("config")
-                        .join("chromium"),
-                    format!(
-                        "chromium:{}",
-                        home.join(".var")
-                            .join("app")
-                            .join("org.chromium.Chromium")
-                            .join("config")
-                            .join("chromium")
-                            .to_string_lossy()
-                    ),
-                ),
-                (cfg.join("microsoft-edge"), "edge".to_string()),
-                (
-                    home.join(".var")
-                        .join("app")
-                        .join("com.microsoft.Edge")
-                        .join("config")
-                        .join("microsoft-edge"),
-                    format!(
-                        "edge:{}",
-                        home.join(".var")
-                            .join("app")
-                            .join("com.microsoft.Edge")
-                            .join("config")
-                            .join("microsoft-edge")
-                            .to_string_lossy()
-                    ),
-                ),
-            ];
-            for (dir, arg) in chromium_dirs {
-                if dir.is_dir() {
-                    consider(newest_chromium_cookies_mtime(&dir), arg);
+                if flatpak_dir.is_dir() {
+                    let arg = format!("{name}:{}", flatpak_dir.to_string_lossy());
+                    consider(mtime_of(&flatpak_dir), arg);
                 }
             }
         }
@@ -498,8 +397,6 @@ fn detect_most_recent_browser_arg() -> Option<String> {
 pub struct LoginSession {
     child: Mutex<Option<Child>>,
     port: u16,
-    #[allow(dead_code)]
-    profile_dir: PathBuf,
 }
 
 impl LoginSession {
@@ -508,17 +405,7 @@ impl LoginSession {
         if let Ok(mut guard) = self.child.lock()
             && let Some(mut child) = guard.take()
         {
-            #[cfg(windows)]
-            {
-                let pid = child.id().to_string();
-                let _ = hidden_command("taskkill")
-                    .args(["/PID", &pid, "/T", "/F"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            let _ = child.kill();
+            kill_process_tree(&mut child);
             let _ = child.wait();
         }
     }
@@ -661,7 +548,6 @@ pub fn start_login_browser(initial_url: &str) -> Result<LoginSession> {
     Ok(LoginSession {
         child: Mutex::new(Some(child)),
         port,
-        profile_dir,
     })
 }
 

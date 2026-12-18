@@ -1,9 +1,10 @@
+use crate::utils::{hidden_command, open_path_in_os};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_ITEMS: usize = 500;
@@ -13,7 +14,6 @@ pub struct DownloadItem {
     pub path: PathBuf,
     pub file_name: String,
     pub size_bytes: u64,
-    pub platform: String,
     pub downloaded_at_unix: u64,
 }
 
@@ -43,7 +43,7 @@ fn is_valid_thumbnail(path: &Path) -> bool {
 }
 
 fn run_ffmpeg_thumbnail(ffmpeg_path: &Path, file_path: &Path, thumb_path: &Path, seek_1s: bool) {
-    let mut cmd = Command::new(ffmpeg_path);
+    let mut cmd = hidden_command(ffmpeg_path);
     cmd.args(["-y", "-loglevel", "error"]);
     if seek_1s {
         cmd.args(["-ss", "00:00:01"]);
@@ -60,13 +60,6 @@ fn run_ffmpeg_thumbnail(ffmpeg_path: &Path, file_path: &Path, thumb_path: &Path,
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
 
     let _ = cmd.status();
 }
@@ -175,7 +168,6 @@ pub fn list_downloads_in_dir(dir: &Path) -> Vec<DownloadItem> {
             path,
             file_name,
             size_bytes: meta.len(),
-            platform: String::new(),
             downloaded_at_unix,
         });
     }
@@ -311,37 +303,7 @@ pub fn cleanup_expired_downloads_in_dir(dir: &Path, max_age_secs: u64) -> usize 
 }
 
 pub fn open_downloaded_file(path: &Path) {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = Command::new("xdg-open")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("open")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
+    open_path_in_os(path, false);
 }
 
 #[cfg(test)]

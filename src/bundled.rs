@@ -1,6 +1,6 @@
+use crate::utils::remove_stale_old_for;
 use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
-use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -178,12 +178,6 @@ impl BundledRuntime {
     }
 }
 
-fn remove_stale_old_for(ytdlp_path: &Path) {
-    let mut old_os: OsString = ytdlp_path.as_os_str().to_os_string();
-    old_os.push(".old");
-    let _ = fs::remove_file(PathBuf::from(old_os));
-}
-
 fn is_valid_binary(path: &Path) -> bool {
     fs::metadata(path)
         .map(|m| m.is_file() && m.len() > 1024)
@@ -338,11 +332,11 @@ fn finish_atomic_replace(tmp: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_raw_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
+fn write_atomic_with(target: &Path, write_fn: impl FnOnce(&mut File) -> io::Result<()>) -> Result<()> {
     let tmp = unique_temp_path(target);
     let write_res = (|| -> io::Result<()> {
         let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
+        write_fn(&mut f)?;
         f.sync_all()?;
         Ok(())
     })();
@@ -355,22 +349,16 @@ fn write_raw_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
     finish_atomic_replace(&tmp, target)
 }
 
+fn write_raw_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_with(target, |f| f.write_all(bytes))
+}
+
 fn write_gzip_atomic(target: &Path, gz_bytes: &[u8]) -> Result<()> {
-    let tmp = unique_temp_path(target);
-    let write_res = (|| -> io::Result<()> {
+    write_atomic_with(target, |f| {
         let mut decoder = GzDecoder::new(gz_bytes);
-        let mut f = File::create(&tmp)?;
-        io::copy(&mut decoder, &mut f)?;
-        f.sync_all()?;
+        io::copy(&mut decoder, f)?;
         Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-
-    finish_atomic_replace(&tmp, target)
+    })
 }
 
 #[cfg(unix)]

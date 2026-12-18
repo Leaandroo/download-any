@@ -205,6 +205,10 @@ impl AutoDeleteAfter {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadConfig {
     pub mode: DownloadMode,
@@ -218,6 +222,7 @@ pub struct DownloadConfig {
     pub subtitle_langs: String,
     pub embed_thumbnail: bool,
     pub embed_metadata: bool,
+    #[serde(skip, default = "default_true")]
     pub no_playlist: bool,
     pub sponsorblock_remove: bool,
     pub cookies_browser: CookiesBrowser,
@@ -281,6 +286,15 @@ impl DownloadConfig {
         }
 
         PathBuf::from("Downloads")
+    }
+
+    pub fn effective_output_dir(&self) -> PathBuf {
+        let trimmed = self.output_dir.trim();
+        if trimmed.is_empty() {
+            Self::default_download_dir()
+        } else {
+            PathBuf::from(trimmed)
+        }
     }
 
     pub fn config_file_path() -> Option<PathBuf> {

@@ -1,10 +1,10 @@
+use crate::utils::{hidden_command, remove_stale_old_for};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 const GITHUB_LATEST_RELEASE_API: &str =
@@ -14,46 +14,26 @@ const GITHUB_RELEASES_FALLBACK_URL: &str =
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppUpdateOutcome {
-    UpToDate {
-        current: String,
-    },
+    UpToDate,
     Updated {
         version: String,
     },
     ManualDownloadNeeded {
-        version: String,
         url: String,
         reason: String,
     },
 }
 
-#[cfg(windows)]
 fn curl_command() -> Command {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = Command::new("curl");
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut cmd = hidden_command("curl");
     cmd.stdin(Stdio::null());
     cmd
-}
-
-#[cfg(not(windows))]
-fn curl_command() -> Command {
-    let mut cmd = Command::new("curl");
-    cmd.stdin(Stdio::null());
-    cmd
-}
-
-fn old_exe_path(exe: &Path) -> PathBuf {
-    let mut raw: OsString = exe.as_os_str().to_os_string();
-    raw.push(".old");
-    PathBuf::from(raw)
 }
 
 /// Removes a stale `<current_exe>.old` left behind after a Windows self-replacement.
 pub fn cleanup_stale_old_exe() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = fs::remove_file(old_exe_path(&exe));
+        remove_stale_old_for(&exe);
     }
 }
 
@@ -285,9 +265,7 @@ pub fn check_and_apply_app_update(on_log: &mut impl FnMut(String)) -> Result<App
     let current = env!("CARGO_PKG_VERSION");
     if !is_newer_version(current, tag_name) {
         on_log(format!("Download Any está al día (v{current})."));
-        return Ok(AppUpdateOutcome::UpToDate {
-            current: current.to_string(),
-        });
+        return Ok(AppUpdateOutcome::UpToDate);
     }
 
     on_log(format!(
@@ -296,7 +274,6 @@ pub fn check_and_apply_app_update(on_log: &mut impl FnMut(String)) -> Result<App
 
     let Some(expected_name) = expected_asset_name() else {
         return Ok(AppUpdateOutcome::ManualDownloadNeeded {
-            version: tag_name.to_string(),
             url: html_url.to_string(),
             reason: format!(
                 "Hay una nueva versión ({tag_name}), pero tu sistema requiere descarga manual."
@@ -321,7 +298,6 @@ pub fn check_and_apply_app_update(on_log: &mut impl FnMut(String)) -> Result<App
 
     let Some(download_url) = binary_url else {
         return Ok(AppUpdateOutcome::ManualDownloadNeeded {
-            version: tag_name.to_string(),
             url: html_url.to_string(),
             reason: format!(
                 "Hay una nueva versión ({tag_name}), pero todavía no está publicado el binario para este sistema."
@@ -359,7 +335,6 @@ pub fn check_and_apply_app_update(on_log: &mut impl FnMut(String)) -> Result<App
                 exe_dir.display()
             ));
             return Ok(AppUpdateOutcome::ManualDownloadNeeded {
-                version: tag_name.to_string(),
                 url: html_url.to_string(),
                 reason: format!(
                     "Hay una nueva versión ({tag_name}), pero la carpeta de la app no tiene permisos de escritura."
@@ -414,7 +389,7 @@ pub fn check_and_apply_app_update(on_log: &mut impl FnMut(String)) -> Result<App
 
     #[cfg(windows)]
     {
-        let old_path = old_exe_path(&current_exe);
+        let old_path = crate::utils::old_path_for(&current_exe);
         let _ = fs::remove_file(&old_path);
         if let Err(err) = fs::rename(&current_exe, &old_path) {
             let _ = fs::remove_file(&tmp_path);
