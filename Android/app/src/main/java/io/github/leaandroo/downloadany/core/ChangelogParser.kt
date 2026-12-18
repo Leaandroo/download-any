@@ -82,7 +82,6 @@ object ChangelogParser {
         } else {
             listOf(first)
         }
-        if (grouped.isEmpty()) return null
         return ChangelogRelease(
             version = first.version,
             sections = grouped,

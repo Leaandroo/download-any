@@ -34,7 +34,6 @@ class ConfigStore(context: Context) {
                 ?: defaults.subtitleLangs,
             embedThumbnail = prefs.getBoolean(KEY_EMBED_THUMBNAIL, defaults.embedThumbnail),
             embedMetadata = prefs.getBoolean(KEY_EMBED_METADATA, defaults.embedMetadata),
-            noPlaylist = prefs.getBoolean(KEY_NO_PLAYLIST, defaults.noPlaylist),
             sponsorblockRemove = prefs.getBoolean(
                 KEY_SPONSORBLOCK_REMOVE,
                 defaults.sponsorblockRemove,
@@ -66,7 +65,6 @@ class ConfigStore(context: Context) {
             putString(KEY_SUBTITLE_LANGS, config.subtitleLangs)
             putBoolean(KEY_EMBED_THUMBNAIL, config.embedThumbnail)
             putBoolean(KEY_EMBED_METADATA, config.embedMetadata)
-            putBoolean(KEY_NO_PLAYLIST, config.noPlaylist)
             putBoolean(KEY_SPONSORBLOCK_REMOVE, config.sponsorblockRemove)
             putString(KEY_RATE_LIMIT, config.rateLimit)
             putString(KEY_EXTRA_ARGS, config.extraArgs)
@@ -98,7 +96,6 @@ class ConfigStore(context: Context) {
         private const val KEY_SUBTITLE_LANGS = "subtitle_langs"
         private const val KEY_EMBED_THUMBNAIL = "embed_thumbnail"
         private const val KEY_EMBED_METADATA = "embed_metadata"
-        private const val KEY_NO_PLAYLIST = "no_playlist"
         private const val KEY_SPONSORBLOCK_REMOVE = "sponsorblock_remove"
         private const val KEY_RATE_LIMIT = "rate_limit"
         private const val KEY_EXTRA_ARGS = "extra_args"

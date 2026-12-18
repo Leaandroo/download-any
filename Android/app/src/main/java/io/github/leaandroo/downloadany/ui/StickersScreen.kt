@@ -1,8 +1,14 @@
 package io.github.leaandroo.downloadany.ui
 
+import android.content.Context
 import android.graphics.BitmapFactory
-import android.media.MediaMetadataRetriever
+import android.graphics.ImageDecoder
+import android.graphics.drawable.AnimatedImageDrawable
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.media.MediaPlayer
+import android.os.Build
+import android.widget.ImageView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -32,13 +38,13 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EmojiEmotions
-import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -64,7 +70,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import io.github.leaandroo.downloadany.core.DownloadHistoryStore
+import io.github.leaandroo.downloadany.stickers.StickerConverter
 import io.github.leaandroo.downloadany.stickers.StickerEntry
 import io.github.leaandroo.downloadany.stickers.StickerPackState
 import io.github.leaandroo.downloadany.stickers.StickerPackStore
@@ -78,8 +86,6 @@ import io.github.leaandroo.downloadany.ui.theme.StatusGreen
 import io.github.leaandroo.downloadany.ui.theme.StatusGreenBg
 import io.github.leaandroo.downloadany.ui.theme.StatusGreenBorder
 import io.github.leaandroo.downloadany.ui.theme.StatusRed
-import io.github.leaandroo.downloadany.ui.theme.StatusRedBg
-import io.github.leaandroo.downloadany.ui.theme.StatusRedBorder
 import io.github.leaandroo.downloadany.ui.theme.SurfaceDark
 import io.github.leaandroo.downloadany.ui.theme.TextMuted
 import io.github.leaandroo.downloadany.ui.theme.TextPrimary
@@ -97,56 +103,17 @@ fun StickersScreen(
     pack: StickerPackState,
     feedback: Pair<Boolean, String>?,
     onAddToWhatsApp: (StickerPackState) -> Unit,
+    onPickFromDevice: () -> Unit,
     onRemoveSticker: (String) -> Unit,
     onRenamePack: (String) -> Unit,
     onDismissFeedback: () -> Unit,
     onGoToDownload: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameInput by remember { mutableStateOf(pack.name) }
+    var previewTarget by remember { mutableStateOf<StickerEntry?>(null) }
     var detailsTarget by remember { mutableStateOf<StickerEntry?>(null) }
-    var playingStickerId by remember { mutableStateOf<String?>(null) }
-    val mediaPlayerHolder = remember { arrayOfNulls<MediaPlayer>(1) }
-
-    fun stopAudio() {
-        runCatching {
-            mediaPlayerHolder[0]?.stop()
-            mediaPlayerHolder[0]?.release()
-        }
-        mediaPlayerHolder[0] = null
-        playingStickerId = null
-    }
-
-    fun toggleAudio(entry: StickerEntry) {
-        val soundFile = entry.soundFileName ?: return
-        if (playingStickerId == entry.id) {
-            stopAudio()
-            return
-        }
-        stopAudio()
-        val file = File(StickerPackStore.packDir(context), soundFile)
-        if (!file.isFile) return
-        runCatching {
-            val mp = MediaPlayer().apply {
-                setDataSource(file.absolutePath)
-                setOnCompletionListener {
-                    stopAudio()
-                }
-                prepare()
-                start()
-            }
-            mediaPlayerHolder[0] = mp
-            playingStickerId = entry.id
-        }.onFailure {
-            stopAudio()
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose { stopAudio() }
-    }
 
     LaunchedEffect(feedback) {
         if (feedback != null) {
@@ -157,6 +124,7 @@ fun StickersScreen(
 
     val count = pack.stickers.size
     val canExport = count >= StickerPackStore.MIN_STICKERS_FOR_WHATSAPP
+    val packFull = count >= StickerPackStore.MAX_STICKERS_PER_PACK
 
     Column(
         modifier = modifier
@@ -276,38 +244,55 @@ fun StickersScreen(
             }
         }
 
-        if (feedback != null) {
-            val (ok, msg) = feedback
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                color = if (ok) StatusGreenBg else StatusRedBg,
-                border = BorderStroke(1.dp, if (ok) StatusGreenBorder else StatusRedBorder),
+        // Create sticker directly from a local video/GIF on the device
+        Surface(
+            onClick = { if (!packFull) onPickFromDevice() },
+            enabled = !packFull,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = if (!canExport && !packFull) PillWhite else SurfaceDark,
+            border = if (!canExport && !packFull) null else BorderStroke(1.dp, BorderDark),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = msg,
-                        color = if (ok) StatusGreen else StatusRed,
-                        fontSize = 12.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(
-                        onClick = onDismissFeedback,
-                        modifier = Modifier.size(24.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Cerrar aviso",
-                            tint = if (ok) StatusGreen else StatusRed,
-                            modifier = Modifier.size(14.dp),
-                        )
-                    }
-                }
+                Icon(
+                    imageVector = Icons.Rounded.VideoLibrary,
+                    contentDescription = null,
+                    tint = when {
+                        packFull -> TextMuted
+                        !canExport -> OnPillWhite
+                        else -> TextPrimary
+                    },
+                    modifier = Modifier.size(17.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (packFull) {
+                        "Paquete lleno (${StickerPackStore.MAX_STICKERS_PER_PACK}/${StickerPackStore.MAX_STICKERS_PER_PACK})"
+                    } else {
+                        "Crear desde un archivo"
+                    },
+                    color = when {
+                        packFull -> TextMuted
+                        !canExport -> OnPillWhite
+                        else -> TextPrimary
+                    },
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                )
             }
+        }
+
+        if (feedback != null) {
+            FeedbackBanner(
+                isSuccess = feedback.first,
+                message = feedback.second,
+                onDismiss = onDismissFeedback,
+            )
         }
 
         if (pack.stickers.isEmpty()) {
@@ -337,7 +322,7 @@ fun StickersScreen(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "Activá \"Sticker para WhatsApp\" al descargar un video o tocá \"Sticker\" en cualquier video de la pestaña Descargas.",
+                        text = "Elegí un video o GIF de tu celular, activá \"Sticker para WhatsApp\" al descargar o tocá \"Sticker\" en la pestaña Descargas.",
                         color = TextMuted,
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
@@ -347,11 +332,12 @@ fun StickersScreen(
                     Surface(
                         onClick = onGoToDownload,
                         shape = RoundedCornerShape(10.dp),
-                        color = PillWhite,
+                        color = SurfaceDark,
+                        border = BorderStroke(1.dp, BorderDark),
                     ) {
                         Text(
                             text = "Ir a Descargar",
-                            color = OnPillWhite,
+                            color = TextSecondary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             fontFamily = FontFamily.Monospace,
@@ -371,17 +357,29 @@ fun StickersScreen(
                 items(pack.stickers, key = { it.id }) { entry ->
                     StickerGridCard(
                         entry = entry,
-                        isPlaying = playingStickerId == entry.id,
-                        onToggleAudio = { toggleAudio(entry) },
+                        onPreview = { previewTarget = entry },
                         onLongPress = { detailsTarget = entry },
                         onDelete = {
-                            if (playingStickerId == entry.id) stopAudio()
+                            if (previewTarget?.id == entry.id) previewTarget = null
+                            if (detailsTarget?.id == entry.id) detailsTarget = null
                             onRemoveSticker(entry.id)
                         },
                     )
                 }
             }
         }
+    }
+
+    val activePreview = previewTarget
+    if (activePreview != null) {
+        StickerPreviewDialog(
+            entry = activePreview,
+            onShowDetails = {
+                previewTarget = null
+                detailsTarget = activePreview
+            },
+            onDismiss = { previewTarget = null },
+        )
     }
 
     val inspectedSticker = detailsTarget
@@ -393,67 +391,16 @@ fun StickersScreen(
     }
 
     if (showRenameDialog) {
-        AlertDialog(
-            onDismissRequest = { showRenameDialog = false },
-            containerColor = SurfaceDark,
-            titleContentColor = TextPrimary,
-            textContentColor = TextSecondary,
-            title = {
-                Text(
-                    text = "Nombre del paquete",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                )
+        RenameTextDialog(
+            title = "Nombre del paquete",
+            value = renameInput,
+            onValueChange = { renameInput = it },
+            placeholder = "Download Any",
+            onConfirm = {
+                onRenamePack(renameInput)
+                showRenameDialog = false
             },
-            text = {
-                OutlinedTextField(
-                    value = renameInput,
-                    onValueChange = { renameInput = it },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text(text = "Download Any", color = TextMuted) },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = TextPrimary,
-                        unfocusedTextColor = TextPrimary,
-                        focusedContainerColor = InputDark,
-                        unfocusedContainerColor = InputDark,
-                        focusedBorderColor = PillWhite,
-                        unfocusedBorderColor = BorderDark,
-                        cursorColor = PillWhite,
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                )
-            },
-            confirmButton = {
-                Surface(
-                    onClick = {
-                        onRenamePack(renameInput)
-                        showRenameDialog = false
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    color = PillWhite,
-                ) {
-                    Text(
-                        text = "Guardar",
-                        color = OnPillWhite,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRenameDialog = false }) {
-                    Text(
-                        text = "Cancelar",
-                        color = TextMuted,
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-            },
+            onDismiss = { showRenameDialog = false },
         )
     }
 }
@@ -462,8 +409,7 @@ fun StickersScreen(
 @Composable
 private fun StickerGridCard(
     entry: StickerEntry,
-    isPlaying: Boolean,
-    onToggleAudio: () -> Unit,
+    onPreview: () -> Unit,
     onLongPress: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -485,15 +431,12 @@ private fun StickerGridCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .combinedClickable(
-                onClick = { if (hasAudio) onToggleAudio() },
+                onClick = onPreview,
                 onLongClick = onLongPress,
             ),
         shape = RoundedCornerShape(14.dp),
         color = CardDark,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (isPlaying) StatusGreenBorder else BorderDark,
-        ),
+        border = BorderStroke(width = 1.dp, color = BorderDark),
     ) {
         Column(
             modifier = Modifier.padding(10.dp),
@@ -556,21 +499,17 @@ private fun StickerGridCard(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Icon(
-                        imageVector = when {
-                            isPlaying -> Icons.Rounded.Stop
-                            hasAudio -> Icons.AutoMirrored.Rounded.VolumeUp
-                            else -> Icons.AutoMirrored.Rounded.VolumeOff
+                        imageVector = if (hasAudio) {
+                            Icons.AutoMirrored.Rounded.VolumeUp
+                        } else {
+                            Icons.AutoMirrored.Rounded.VolumeOff
                         },
                         contentDescription = null,
                         tint = if (hasAudio) StatusGreen else TextMuted,
                         modifier = Modifier.size(14.dp),
                     )
                     Text(
-                        text = when {
-                            isPlaying -> "Reproduciendo"
-                            hasAudio -> "Con audio"
-                            else -> "Sin audio"
-                        },
+                        text = if (hasAudio) "Con audio" else "Sin audio",
                         color = if (hasAudio) StatusGreen else TextMuted,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
@@ -588,6 +527,325 @@ private fun StickerGridCard(
             }
         }
     }
+}
+
+private fun loadAnimatedOrStaticDrawable(context: Context, file: File): Drawable? {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val decoded = runCatching {
+            val source = ImageDecoder.createSource(file)
+            ImageDecoder.decodeDrawable(source)
+        }.getOrNull()
+        if (decoded != null) return decoded
+    }
+    return runCatching {
+        BitmapFactory.decodeFile(file.absolutePath)?.let { bmp ->
+            BitmapDrawable(context.resources, bmp)
+        }
+    }.getOrNull()
+}
+
+@Composable
+private fun StickerPreviewDialog(
+    entry: StickerEntry,
+    onShowDetails: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val hasAudio = entry.soundFileName != null
+
+    val drawable by produceState<Drawable?>(initialValue = null, key1 = entry.imageFileName) {
+        value = withContext(Dispatchers.IO) {
+            val file = File(StickerPackStore.packDir(context), entry.imageFileName)
+            if (!file.isFile) return@withContext null
+            loadAnimatedOrStaticDrawable(context, file)
+        }
+    }
+
+    var isPlaying by remember(entry.id) { mutableStateOf(true) }
+    var isMuted by remember(entry.id) { mutableStateOf(false) }
+    val mediaPlayerHolder = remember(entry.id) { arrayOfNulls<MediaPlayer>(1) }
+
+    fun releaseAudio() {
+        runCatching {
+            mediaPlayerHolder[0]?.stop()
+            mediaPlayerHolder[0]?.release()
+        }
+        mediaPlayerHolder[0] = null
+    }
+
+    fun startAudioSynced(currentDrawable: Drawable?) {
+        val soundFile = entry.soundFileName ?: return
+        releaseAudio()
+        val file = File(StickerPackStore.packDir(context), soundFile)
+        if (!file.isFile) return
+        runCatching {
+            val mp = MediaPlayer().apply {
+                setDataSource(file.absolutePath)
+                val vol = if (isMuted) 0f else 1f
+                setVolume(vol, vol)
+                setOnCompletionListener { player ->
+                    if (!isPlaying) return@setOnCompletionListener
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        (currentDrawable as? AnimatedImageDrawable)?.let { anim ->
+                            anim.stop()
+                            anim.start()
+                        }
+                    }
+                    runCatching {
+                        player.seekTo(0)
+                        player.start()
+                    }
+                }
+                prepare()
+                start()
+            }
+            mediaPlayerHolder[0] = mp
+        }.onFailure {
+            releaseAudio()
+        }
+    }
+
+    LaunchedEffect(entry.id, drawable, isPlaying) {
+        val currentDrawable = drawable ?: return@LaunchedEffect
+        if (isPlaying) {
+            if (hasAudio) {
+                startAudioSynced(currentDrawable)
+            }
+        } else {
+            releaseAudio()
+        }
+    }
+
+    LaunchedEffect(isMuted) {
+        val vol = if (isMuted) 0f else 1f
+        runCatching { mediaPlayerHolder[0]?.setVolume(vol, vol) }
+    }
+
+    DisposableEffect(entry.id) {
+        onDispose { releaseAudio() }
+    }
+
+    DisposableEffect(drawable) {
+        val current = drawable
+        onDispose {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { (current as? AnimatedImageDrawable)?.stop() }
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardDark,
+        shape = RoundedCornerShape(16.dp),
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Vista previa",
+                    color = TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 17.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (hasAudio) StatusGreenBg else SurfaceDark,
+                    border = BorderStroke(
+                        1.dp,
+                        if (hasAudio) StatusGreenBorder else BorderDark,
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (hasAudio) {
+                                Icons.AutoMirrored.Rounded.VolumeUp
+                            } else {
+                                Icons.AutoMirrored.Rounded.VolumeOff
+                            },
+                            contentDescription = null,
+                            tint = if (hasAudio) StatusGreen else TextMuted,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = if (hasAudio) "Con audio" else "Sin audio",
+                            color = if (hasAudio) StatusGreen else TextMuted,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(InputDark),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val activeDrawable = drawable
+                    if (activeDrawable != null) {
+                        AndroidView(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(10.dp),
+                            factory = { ctx ->
+                                ImageView(ctx).apply {
+                                    scaleType = ImageView.ScaleType.FIT_CENTER
+                                    adjustViewBounds = true
+                                }
+                            },
+                            update = { imageView ->
+                                if (imageView.drawable !== activeDrawable) {
+                                    imageView.setImageDrawable(activeDrawable)
+                                }
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                    val anim = activeDrawable as? AnimatedImageDrawable
+                                    if (anim != null) {
+                                        anim.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+                                        if (isPlaying) {
+                                            if (!anim.isRunning) {
+                                                imageView.post {
+                                                    if (isPlaying) anim.start()
+                                                }
+                                            }
+                                        } else if (anim.isRunning) {
+                                            anim.stop()
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.EmojiEmotions,
+                            contentDescription = null,
+                            tint = TextMuted,
+                            modifier = Modifier.size(36.dp),
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        onClick = { isPlaying = !isPlaying },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        color = SurfaceDark,
+                        border = BorderStroke(1.dp, BorderDark),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                tint = TextPrimary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isPlaying) "Pausar" else "Reproducir",
+                                color = TextPrimary,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
+
+                    if (hasAudio) {
+                        Surface(
+                            onClick = { isMuted = !isMuted },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isMuted) SurfaceDark else StatusGreenBg,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isMuted) BorderDark else StatusGreenBorder,
+                            ),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                Icon(
+                                    imageVector = if (isMuted) {
+                                        Icons.AutoMirrored.Rounded.VolumeOff
+                                    } else {
+                                        Icons.AutoMirrored.Rounded.VolumeUp
+                                    },
+                                    contentDescription = null,
+                                    tint = if (isMuted) TextMuted else StatusGreen,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isMuted) "Silenciado" else "Sonido",
+                                    color = if (isMuted) TextMuted else StatusGreen,
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onShowDetails) {
+                Icon(
+                    imageVector = Icons.Rounded.Info,
+                    contentDescription = null,
+                    tint = TextMuted,
+                    modifier = Modifier.size(15.dp),
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = "Detalles",
+                    color = TextMuted,
+                    fontSize = 13.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        },
+        confirmButton = {
+            Surface(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(10.dp),
+                color = PillWhite,
+            ) {
+                Text(
+                    text = "Cerrar",
+                    color = OnPillWhite,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                )
+            }
+        },
+    )
 }
 
 private data class ProbedStickerSpecs(
@@ -616,24 +874,11 @@ private fun StickerDetailsDialog(
             val w = opts.outWidth.takeIf { it > 0 } ?: 512
             val h = opts.outHeight.takeIf { it > 0 } ?: 512
 
-            var audioDurMs = 0L
             val soundName = entry.soundFileName
-            if (!soundName.isNullOrBlank()) {
-                val soundFile = File(dir, soundName)
-                if (soundFile.isFile) {
-                    val mmr = MediaMetadataRetriever()
-                    try {
-                        mmr.setDataSource(soundFile.absolutePath)
-                        audioDurMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                            ?.toLongOrNull()
-                            ?.coerceAtLeast(0L)
-                            ?: 0L
-                    } catch (_: Throwable) {
-                        audioDurMs = 0L
-                    } finally {
-                        runCatching { mmr.release() }
-                    }
-                }
+            val audioDurMs = if (!soundName.isNullOrBlank()) {
+                StickerConverter.probeDurationMs(File(dir, soundName))
+            } else {
+                0L
             }
             ProbedStickerSpecs(w, h, audioDurMs)
         }

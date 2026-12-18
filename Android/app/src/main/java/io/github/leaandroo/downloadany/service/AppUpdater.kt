@@ -13,50 +13,7 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
 
-fun parseSemver(raw: String): Triple<Int, Int, Int>? {
-    val trimmed = raw.trim()
-    if (trimmed.isEmpty()) return null
-
-    val withoutPrefix = if (trimmed.startsWith('v', ignoreCase = true)) {
-        trimmed.substring(1)
-    } else {
-        trimmed
-    }
-
-    val core = withoutPrefix
-        .substringBefore('-')
-        .substringBefore('+')
-        .trim()
-    if (core.isEmpty()) return null
-
-    val parts = core.split('.')
-    if (parts.size !in 2..3) return null
-
-    val major = parts[0].toIntOrNull()?.takeIf { it >= 0 } ?: return null
-    val minor = parts[1].toIntOrNull()?.takeIf { it >= 0 } ?: return null
-    val patch = if (parts.size == 3) {
-        parts[2].toIntOrNull()?.takeIf { it >= 0 } ?: return null
-    } else {
-        0
-    }
-
-    return Triple(major, minor, patch)
-}
-
-fun isNewerVersion(current: String, remote: String): Boolean {
-    val currentSemver = parseSemver(current) ?: return false
-    val remoteSemver = parseSemver(remote) ?: return false
-
-    if (remoteSemver.first != currentSemver.first) {
-        return remoteSemver.first > currentSemver.first
-    }
-    if (remoteSemver.second != currentSemver.second) {
-        return remoteSemver.second > currentSemver.second
-    }
-    return remoteSemver.third > currentSemver.third
-}
-
-fun parseDotVersion(raw: String): List<Int>? {
+private fun parseNumericVersionParts(raw: String): List<Int>? {
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return null
 
@@ -82,6 +39,27 @@ fun parseDotVersion(raw: String): List<Int>? {
     }
     return parsed
 }
+
+fun parseSemver(raw: String): Triple<Int, Int, Int>? {
+    val parts = parseNumericVersionParts(raw) ?: return null
+    if (parts.size > 3) return null
+    return Triple(parts[0], parts[1], parts.getOrElse(2) { 0 })
+}
+
+fun isNewerVersion(current: String, remote: String): Boolean {
+    val currentSemver = parseSemver(current) ?: return false
+    val remoteSemver = parseSemver(remote) ?: return false
+
+    if (remoteSemver.first != currentSemver.first) {
+        return remoteSemver.first > currentSemver.first
+    }
+    if (remoteSemver.second != currentSemver.second) {
+        return remoteSemver.second > currentSemver.second
+    }
+    return remoteSemver.third > currentSemver.third
+}
+
+fun parseDotVersion(raw: String): List<Int>? = parseNumericVersionParts(raw)
 
 fun isNewerYtDlpVersion(current: String, remote: String): Boolean {
     val currentParts = parseDotVersion(current) ?: return false
@@ -128,7 +106,7 @@ fun parseSha256ForAsset(sumsText: String, assetName: String): String? {
 }
 
 sealed class AppUpdateCheckResult {
-    data class UpToDate(val currentVersion: String) : AppUpdateCheckResult()
+    data object UpToDate : AppUpdateCheckResult()
     data class ApkDownloaded(val version: String, val apkPath: String) : AppUpdateCheckResult()
     data class ManualDownload(val version: String, val releaseUrl: String) : AppUpdateCheckResult()
 }
@@ -189,7 +167,7 @@ object AppUpdater {
 
         if (!isNewerVersion(currentVersion, tagName)) {
             onLog("La app ya está en la última versión (v$currentVersion).")
-            return AppUpdateCheckResult.UpToDate(currentVersion)
+            return AppUpdateCheckResult.UpToDate
         }
 
         val assets = mutableListOf<ReleaseAsset>()

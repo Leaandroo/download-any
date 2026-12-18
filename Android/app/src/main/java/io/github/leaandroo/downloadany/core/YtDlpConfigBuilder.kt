@@ -12,10 +12,9 @@ enum class DetectedPlatform(val label: String) {
     Invalid("Enlace inválido");
 
     companion object {
-        fun detect(rawUrl: String): DetectedPlatform {
+        internal fun parseUriWithDefaultScheme(rawUrl: String): URI? {
             val trimmed = rawUrl.trim()
-            if (trimmed.isEmpty()) return Invalid
-
+            if (trimmed.isEmpty()) return null
             val normalized = if (
                 trimmed.startsWith("http://", ignoreCase = true) ||
                 trimmed.startsWith("https://", ignoreCase = true)
@@ -24,12 +23,33 @@ enum class DetectedPlatform(val label: String) {
             } else {
                 "https://$trimmed"
             }
-
-            val host = try {
-                URI(normalized).host?.lowercase(Locale.ROOT)
+            return try {
+                URI(normalized)
             } catch (_: Exception) {
                 null
-            } ?: return Invalid
+            }
+        }
+
+        internal fun isTwitterProxyHost(hostLower: String): Boolean {
+            return hostLower == "fxtwitter.com" ||
+                hostLower.endsWith(".fxtwitter.com") ||
+                hostLower == "vxtwitter.com" ||
+                hostLower.endsWith(".vxtwitter.com")
+        }
+
+        internal fun isTwitterHost(hostLower: String): Boolean {
+            return hostLower == "x.com" ||
+                hostLower.endsWith(".x.com") ||
+                hostLower == "twitter.com" ||
+                hostLower.endsWith(".twitter.com") ||
+                isTwitterProxyHost(hostLower) ||
+                hostLower == "twimg.com" ||
+                hostLower.endsWith(".twimg.com")
+        }
+
+        fun detect(rawUrl: String): DetectedPlatform {
+            val host = parseUriWithDefaultScheme(rawUrl)?.host?.lowercase(Locale.ROOT)
+                ?: return Invalid
 
             return when {
                 host == "youtu.be" ||
@@ -38,16 +58,7 @@ enum class DetectedPlatform(val label: String) {
                     host == "youtube-nocookie.com" ||
                     host.endsWith(".youtube-nocookie.com") -> YouTube
 
-                host == "x.com" ||
-                    host.endsWith(".x.com") ||
-                    host == "twitter.com" ||
-                    host.endsWith(".twitter.com") ||
-                    host == "fxtwitter.com" ||
-                    host.endsWith(".fxtwitter.com") ||
-                    host == "vxtwitter.com" ||
-                    host.endsWith(".vxtwitter.com") ||
-                    host == "twimg.com" ||
-                    host.endsWith(".twimg.com") -> Twitter
+                isTwitterHost(host) -> Twitter
 
                 host == "instagram.com" ||
                     host.endsWith(".instagram.com") ||
@@ -132,22 +143,8 @@ object YtDlpConfigBuilder {
             )
         }
 
-        val withScheme = if (
-            trimmed.startsWith("http://", ignoreCase = true) ||
-            trimmed.startsWith("https://", ignoreCase = true)
-        ) {
-            trimmed
-        } else {
-            "https://$trimmed"
-        }
-
-        val parsed = try {
-            URI(withScheme)
-        } catch (e: Exception) {
-            return Result.failure(
-                IllegalArgumentException("La URL no es válida: $trimmed", e),
-            )
-        }
+        val parsed = DetectedPlatform.parseUriWithDefaultScheme(trimmed)
+            ?: return Result.failure(IllegalArgumentException("La URL no es válida: $trimmed"))
 
         val host = parsed.host?.lowercase(Locale.ROOT)
         if (host.isNullOrBlank() || !host.contains('.')) {
@@ -156,21 +153,8 @@ object YtDlpConfigBuilder {
             )
         }
 
-        val isTwitter = host == "x.com" ||
-            host.endsWith(".x.com") ||
-            host == "twitter.com" ||
-            host.endsWith(".twitter.com") ||
-            host == "fxtwitter.com" ||
-            host == "www.fxtwitter.com" ||
-            host == "vxtwitter.com" ||
-            host == "www.vxtwitter.com"
-
-        val targetHost = if (
-            host == "fxtwitter.com" ||
-            host == "www.fxtwitter.com" ||
-            host == "vxtwitter.com" ||
-            host == "www.vxtwitter.com"
-        ) {
+        val isTwitter = DetectedPlatform.isTwitterHost(host)
+        val targetHost = if (DetectedPlatform.isTwitterProxyHost(host)) {
             "x.com"
         } else {
             parsed.host
@@ -247,6 +231,7 @@ object YtDlpConfigBuilder {
         config: DownloadConfig,
         workDirPath: String,
         cookiesFilePath: String? = null,
+        overridePlaylistItem: Int? = null,
     ): List<Pair<String, String?>> {
         val options = mutableListOf<Pair<String, String?>>()
 
@@ -330,7 +315,9 @@ object YtDlpConfigBuilder {
         // enabled when the user explicitly toggles YouTube playlist downloads.
         val allowYoutubePlaylist =
             !config.noPlaylist && DetectedPlatform.detect(url) == DetectedPlatform.YouTube
-        if (!allowYoutubePlaylist) {
+        if (overridePlaylistItem != null) {
+            options.add("--playlist-items" to overridePlaylistItem.toString())
+        } else if (!allowYoutubePlaylist) {
             options.add("--no-playlist" to null)
             options.add("--playlist-items" to "1")
         } else {
@@ -412,9 +399,10 @@ object YtDlpConfigBuilder {
         config: DownloadConfig,
         workDirPath: String,
         cookiesFilePath: String? = null,
+        overridePlaylistItem: Int? = null,
     ): YoutubeDLRequest {
         val request = YoutubeDLRequest(url)
-        for ((flag, value) in buildOptions(url, config, workDirPath, cookiesFilePath)) {
+        for ((flag, value) in buildOptions(url, config, workDirPath, cookiesFilePath, overridePlaylistItem)) {
             if (value != null) {
                 request.addOption(flag, value)
             } else {

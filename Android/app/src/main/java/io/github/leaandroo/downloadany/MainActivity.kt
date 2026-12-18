@@ -13,7 +13,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -61,8 +60,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -82,6 +79,7 @@ import io.github.leaandroo.downloadany.ui.AboutScreen
 import io.github.leaandroo.downloadany.ui.DownloadScreen
 import io.github.leaandroo.downloadany.ui.DownloadViewModel
 import io.github.leaandroo.downloadany.ui.DownloadsScreen
+import io.github.leaandroo.downloadany.ui.ErrorLogsDrawer
 import io.github.leaandroo.downloadany.ui.SettingsScreen
 import io.github.leaandroo.downloadany.ui.StickerTrimDialog
 import io.github.leaandroo.downloadany.ui.StickersScreen
@@ -135,6 +133,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val pickVideoForStickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            if (activeDestination == AppDestination.Download) {
+                activeDestination = AppDestination.Stickers
+            }
+            viewModel.createStickerFromDevice(uri)
+        }
+    }
+
+    private fun launchStickerMediaPicker() {
+        runCatching {
+            pickVideoForStickerLauncher.launch(arrayOf("video/*", "image/gif"))
+        }.onFailure {
+            viewModel.setStickerFeedback(
+                false,
+                "No se pudo abrir el selector de archivos del dispositivo.",
+            )
+        }
+    }
+
     private val addStickerPackLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -185,7 +205,7 @@ class MainActivity : ComponentActivity() {
                 val stickerFeedback by viewModel.stickerFeedback.collectAsStateWithLifecycle()
                 val stickerBusy by viewModel.stickerBusy.collectAsStateWithLifecycle()
                 val stickerProgressText by viewModel.stickerProgressText.collectAsStateWithLifecycle()
-                val pendingDownloadTrim by viewModel.pendingDownloadTrim.collectAsStateWithLifecycle()
+                val pendingStickerTrim by viewModel.pendingStickerTrim.collectAsStateWithLifecycle()
                 val pendingVideoTrim by viewModel.pendingVideoTrim.collectAsStateWithLifecycle()
                 val pendingRenameFallback by viewModel.pendingRenameFallback.collectAsStateWithLifecycle()
                 val videoTrimBusy by viewModel.videoTrimBusy.collectAsStateWithLifecycle()
@@ -241,6 +261,7 @@ class MainActivity : ComponentActivity() {
                             },
                             onYoutubePlaylistChange = viewModel::setYoutubePlaylist,
                             onWhatsAppStickerChange = viewModel::setAsWhatsAppSticker,
+                            onPickVideoForSticker = ::launchStickerMediaPicker,
                             onStartDownload = viewModel::startDownload,
                             onCancelDownload = viewModel::cancelDownload,
                             onChooseFolder = { openFolderLauncher.launch(null) },
@@ -266,6 +287,7 @@ class MainActivity : ComponentActivity() {
                             pack = stickerPack,
                             feedback = stickerFeedback,
                             onAddToWhatsApp = ::exportStickerPackToWhatsApp,
+                            onPickFromDevice = ::launchStickerMediaPicker,
                             onRemoveSticker = viewModel::removeSticker,
                             onRenamePack = viewModel::renameStickerPack,
                             onDismissFeedback = viewModel::dismissStickerFeedback,
@@ -469,7 +491,7 @@ class MainActivity : ComponentActivity() {
                     StickerTrimDialog(
                         sourceUri = Uri.fromFile(File(pendingEngineTrim.sourceFilePath)),
                         durationMs = pendingEngineTrim.durationMs,
-                        onConfirm = { startSec, durSec ->
+                        onConfirm = { startSec, durSec, _ ->
                             viewModel.confirmEngineStickerTrim(
                                 sourceFilePath = pendingEngineTrim.sourceFilePath,
                                 startSeconds = startSec,
@@ -482,16 +504,16 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                val activeDownloadTrim = pendingDownloadTrim
-                if (activeDownloadTrim != null) {
+                val activeStickerTrim = pendingStickerTrim
+                if (activeStickerTrim != null) {
                     StickerTrimDialog(
-                        sourceUri = Uri.parse(activeDownloadTrim.item.uriString),
-                        durationMs = activeDownloadTrim.durationMs,
-                        onConfirm = { startSec, durSec ->
-                            viewModel.confirmDownloadStickerTrim(startSec, durSec)
+                        sourceUri = activeStickerTrim.sourceUri,
+                        durationMs = activeStickerTrim.durationMs,
+                        onConfirm = { startSec, durSec, _ ->
+                            viewModel.confirmStickerTrim(startSec, durSec)
                         },
                         onDismiss = {
-                            viewModel.cancelDownloadStickerTrim()
+                            viewModel.cancelStickerTrim()
                         },
                     )
                 }
@@ -502,14 +524,10 @@ class MainActivity : ComponentActivity() {
                         sourceUri = Uri.parse(activeVideoTrim.item.uriString),
                         durationMs = activeVideoTrim.durationMs,
                         title = "Editar video",
-                        confirmLabel = "Guardar recorte",
                         maxDurationSeconds = null,
                         hintText = "Arrastrá los bordes para elegir inicio y fin, o el centro para mover el tramo.",
                         initialFileName = activeVideoTrim.item.fileName,
-                        onConfirm = { startSec, durSec ->
-                            viewModel.confirmVideoTrim(startSec, durSec)
-                        },
-                        onConfirmWithRename = { startSec, durSec, newName ->
+                        onConfirm = { startSec, durSec, newName ->
                             viewModel.confirmVideoTrim(startSec, durSec, newName)
                         },
                         onDismiss = {
@@ -689,9 +707,6 @@ class MainActivity : ComponentActivity() {
 
                 val errorStatus = engineState.downloadStatus as? DownloadStatus.Error
                 if (errorStatus != null && !errorStatus.isCancelled) {
-                    val clipboardManager = LocalClipboardManager.current
-                    var showTechnicalLogs by remember(errorStatus) { mutableStateOf(false) }
-                    var logsCopied by remember(errorStatus) { mutableStateOf(false) }
                     val bodyText = if (errorStatus.errorLogSaved) {
                         "${errorStatus.message}\n\nMás detalles en error-log.txt."
                     } else {
@@ -722,81 +737,12 @@ class MainActivity : ComponentActivity() {
                                 )
 
                                 if (engineState.logs.isNotEmpty()) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Surface(
-                                            onClick = { showTechnicalLogs = !showTechnicalLogs },
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = SurfaceDark,
-                                            border = BorderStroke(1.dp, BorderDark),
-                                        ) {
-                                            Text(
-                                                text = if (showTechnicalLogs) {
-                                                    "Ocultar registro ▲"
-                                                } else {
-                                                    "Ver registro ▼"
-                                                },
-                                                color = TextSecondary,
-                                                fontSize = 11.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                                            )
-                                        }
-
-                                        Surface(
-                                            onClick = {
-                                                clipboardManager.setText(
-                                                    AnnotatedString(engineState.logs.joinToString("\n")),
-                                                )
-                                                logsCopied = true
-                                            },
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = if (logsCopied) PillWhite else SurfaceDark,
-                                            border = BorderStroke(
-                                                1.dp,
-                                                if (logsCopied) PillWhite else BorderDark,
-                                            ),
-                                        ) {
-                                            Text(
-                                                text = if (logsCopied) "Copiado ✓" else "Copiar registro",
-                                                color = if (logsCopied) OnPillWhite else TextSecondary,
-                                                fontSize = 11.sp,
-                                                fontWeight = if (logsCopied) FontWeight.SemiBold else FontWeight.Normal,
-                                                fontFamily = FontFamily.Monospace,
-                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                                            )
-                                        }
-                                    }
-
-                                    AnimatedVisibility(visible = showTechnicalLogs) {
-                                        val recentLogs = remember(engineState.logs) {
-                                            engineState.logs.takeLast(80)
-                                        }
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .heightIn(max = 170.dp)
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .background(InputDark)
-                                                .border(1.dp, BorderDark, RoundedCornerShape(10.dp))
-                                                .verticalScroll(rememberScrollState())
-                                                .padding(10.dp),
-                                            verticalArrangement = Arrangement.spacedBy(3.dp),
-                                        ) {
-                                            recentLogs.forEach { line ->
-                                                Text(
-                                                    text = line,
-                                                    color = Color(0xFF9A9A9A),
-                                                    fontSize = 11.sp,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    lineHeight = 15.sp,
-                                                )
-                                            }
-                                        }
-                                    }
+                                    ErrorLogsDrawer(
+                                        logs = engineState.logs,
+                                        showCardWrapper = false,
+                                        showLineCount = false,
+                                        resetKey = errorStatus,
+                                    )
                                 }
                             }
                         },
@@ -830,7 +776,7 @@ class MainActivity : ComponentActivity() {
                     completedStatus == null &&
                     !hasActiveErrorDialog &&
                     pendingVideoTrim == null &&
-                    pendingDownloadTrim == null &&
+                    pendingStickerTrim == null &&
                     pendingEngineTrim == null
                 ) {
                     val updateLines = buildList {

@@ -67,12 +67,8 @@ import io.github.leaandroo.downloadany.core.DownloadHistoryItem
 import io.github.leaandroo.downloadany.core.DownloadHistoryStore
 import io.github.leaandroo.downloadany.ui.theme.BorderDark
 import io.github.leaandroo.downloadany.ui.theme.CardDark
-import io.github.leaandroo.downloadany.ui.theme.InputDark
 import io.github.leaandroo.downloadany.ui.theme.OnPillWhite
 import io.github.leaandroo.downloadany.ui.theme.PillWhite
-import io.github.leaandroo.downloadany.ui.theme.PlatformInstagram
-import io.github.leaandroo.downloadany.ui.theme.PlatformTwitter
-import io.github.leaandroo.downloadany.ui.theme.PlatformYouTube
 import io.github.leaandroo.downloadany.ui.theme.PureBlack
 import io.github.leaandroo.downloadany.ui.theme.StatusGreen
 import io.github.leaandroo.downloadany.ui.theme.StatusGreenBg
@@ -260,41 +256,11 @@ fun DownloadsScreen(
         }
 
         if (feedback != null) {
-            val (isSuccess, message) = feedback
-            val bgColor = if (isSuccess) StatusGreenBg else StatusRedBg
-            val borderColor = if (isSuccess) StatusGreenBorder else StatusRedBorder
-            val textColor = if (isSuccess) StatusGreen else StatusRed
-
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onDismissFeedback() },
-                shape = RoundedCornerShape(12.dp),
-                color = bgColor,
-                border = BorderStroke(1.dp, borderColor),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = message,
-                        color = textColor,
-                        fontSize = 13.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Cerrar aviso",
-                        tint = textColor,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-            }
+            FeedbackBanner(
+                isSuccess = feedback.first,
+                message = feedback.second,
+                onDismiss = onDismissFeedback,
+            )
         }
 
         if (downloads.isEmpty()) {
@@ -365,79 +331,17 @@ fun DownloadsScreen(
 
     val currentRenameTarget = renameTarget
     if (currentRenameTarget != null) {
-        AlertDialog(
-            onDismissRequest = { renameTarget = null },
-            containerColor = SurfaceDark,
-            titleContentColor = TextPrimary,
-            textContentColor = TextSecondary,
-            title = {
-                Text(
-                    text = "Renombrar archivo",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                )
+        RenameTextDialog(
+            title = "Renombrar archivo",
+            value = renameInput,
+            onValueChange = { renameInput = it },
+            placeholder = "Nuevo nombre",
+            helperText = "Si no escribís una extensión, se mantiene la original.",
+            onConfirm = {
+                onRename(currentRenameTarget, renameInput)
+                renameTarget = null
             },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Si no escribís una extensión, se mantiene la original.",
-                        color = TextMuted,
-                        fontSize = 12.sp,
-                    )
-                    OutlinedTextField(
-                        value = renameInput,
-                        onValueChange = { renameInput = it },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        placeholder = {
-                            Text(
-                                text = "Nuevo nombre",
-                                color = TextMuted,
-                            )
-                        },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary,
-                            focusedContainerColor = InputDark,
-                            unfocusedContainerColor = InputDark,
-                            focusedBorderColor = PillWhite,
-                            unfocusedBorderColor = BorderDark,
-                            cursorColor = PillWhite,
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                    )
-                }
-            },
-            confirmButton = {
-                Surface(
-                    onClick = {
-                        onRename(currentRenameTarget, renameInput)
-                        renameTarget = null
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    color = PillWhite,
-                ) {
-                    Text(
-                        text = "Guardar",
-                        color = OnPillWhite,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { renameTarget = null }) {
-                    Text(
-                        text = "Cancelar",
-                        color = TextMuted,
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-            },
+            onDismiss = { renameTarget = null },
         )
     }
 
@@ -522,13 +426,6 @@ private fun DownloadItemCard(
         .substringAfterLast('.', "")
         .uppercase(Locale.ROOT)
         .take(6)
-
-    val platformColor = when (item.platform) {
-        "YouTube" -> PlatformYouTube
-        "Twitter" -> PlatformTwitter
-        "Instagram" -> PlatformInstagram
-        else -> TextMuted
-    }
 
     Surface(
         modifier = Modifier
@@ -617,18 +514,6 @@ private fun DownloadItemCard(
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                 )
                             }
-                        }
-
-                        if (item.platform.isNotBlank()) {
-                            Text(
-                                text = item.platform,
-                                color = platformColor,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                fontFamily = FontFamily.Monospace,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
                         }
                     }
                 }
