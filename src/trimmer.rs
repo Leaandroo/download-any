@@ -1,37 +1,16 @@
+use crate::utils::{hidden_command, is_gif_path, unique_numbered_path};
 use anyhow::{Context, Result, bail};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const PREVIEW_WIDTH: u32 = 460;
 pub const PREVIEW_HEIGHT: u32 = 190;
-pub const PREVIEW_FPS: u32 = 24;
+const PREVIEW_FPS: u32 = 24;
 const PREVIEW_FRAME_BYTES: usize = (PREVIEW_WIDTH as usize) * (PREVIEW_HEIGHT as usize) * 4;
-
-#[cfg(windows)]
-fn hidden_command(program: &Path) -> Command {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = Command::new(program);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
-
-#[cfg(not(windows))]
-fn hidden_command(program: &Path) -> Command {
-    Command::new(program)
-}
-
-pub fn ffprobe_path_from_ffmpeg_dir(ffmpeg_dir: &Path) -> PathBuf {
-    #[cfg(windows)]
-    let name = "ffprobe.exe";
-    #[cfg(not(windows))]
-    let name = "ffprobe";
-    ffmpeg_dir.join(name)
-}
 
 pub fn format_mm_ss(seconds: f64) -> String {
     let total = seconds.max(0.0).round() as u64;
@@ -41,9 +20,8 @@ pub fn format_mm_ss(seconds: f64) -> String {
 }
 
 /// Probes total media duration in seconds using the bundled `ffprobe`.
-pub fn probe_duration_secs(ffmpeg_dir: &Path, input_path: &Path) -> Result<f64> {
-    let ffprobe = ffprobe_path_from_ffmpeg_dir(ffmpeg_dir);
-    let output = hidden_command(&ffprobe)
+pub fn probe_duration_secs(ffprobe_path: &Path, input_path: &Path) -> Result<f64> {
+    let output = hidden_command(ffprobe_path)
         .args([
             "-v",
             "error",
@@ -55,7 +33,7 @@ pub fn probe_duration_secs(ffmpeg_dir: &Path, input_path: &Path) -> Result<f64> 
         .arg(input_path)
         .stdin(Stdio::null())
         .output()
-        .with_context(|| format!("No se pudo ejecutar ffprobe en {}", ffprobe.display()))?;
+        .with_context(|| format!("No se pudo ejecutar ffprobe en {}", ffprobe_path.display()))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -79,6 +57,8 @@ pub fn extract_preview_frame_png(
     timestamp_secs: f64,
 ) -> Option<Vec<u8>> {
     let ts = format!("{:.2}", timestamp_secs.max(0.0));
+    let scale_filter =
+        format!("scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:force_original_aspect_ratio=decrease");
     let output = hidden_command(ffmpeg_path)
         .args(["-y", "-loglevel", "error", "-ss", &ts, "-i"])
         .arg(input_path)
@@ -86,7 +66,7 @@ pub fn extract_preview_frame_png(
             "-frames:v",
             "1",
             "-vf",
-            "scale=460:190:force_original_aspect_ratio=decrease",
+            &scale_filter,
             "-f",
             "image2pipe",
             "-vcodec",
@@ -500,10 +480,7 @@ pub fn start_trim_preview(
     let safe_dur = duration_secs.max(0.5);
     let start_arg = format!("{safe_start:.3}");
     let dur_arg = format!("{safe_dur:.3}");
-    let is_gif = input_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+    let is_gif = is_gif_path(input_path);
 
     let cancel = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
@@ -639,20 +616,7 @@ pub fn build_unique_trimmed_path(input_path: &Path, is_gif: bool) -> PathBuf {
         .filter(|s| !s.is_empty())
         .unwrap_or("video");
     let ext = if is_gif { "gif" } else { "mp4" };
-
-    let mut candidate = parent.join(format!("{stem}_recorte.{ext}"));
-    if !candidate.exists() {
-        return candidate;
-    }
-
-    let mut counter = 1u32;
-    loop {
-        candidate = parent.join(format!("{stem}_recorte ({counter}).{ext}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-        counter += 1;
-    }
+    unique_numbered_path(parent, &format!("{stem}_recorte"), ext, None)
 }
 
 /// Trims a video or GIF to `[start_secs, start_secs + duration_secs]` using bundled `ffmpeg`.
@@ -666,10 +630,7 @@ pub fn trim_video(
         bail!("El archivo de origen ya no existe.");
     }
 
-    let is_gif = input_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+    let is_gif = is_gif_path(input_path);
 
     let out_path = build_unique_trimmed_path(input_path, is_gif);
     let start_arg = format!("{:.2}", start_secs.max(0.0));

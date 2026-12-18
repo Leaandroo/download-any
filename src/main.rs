@@ -8,6 +8,7 @@ mod history;
 mod trimmer;
 mod ui;
 mod updater;
+mod utils;
 mod ytdlp;
 
 use gpui::*;
@@ -28,6 +29,22 @@ fn load_window_icon() -> Option<Arc<image::RgbaImage>> {
 }
 
 #[cfg(target_os = "linux")]
+fn sync_file_bytes(path: &std::path::Path, bytes: &[u8]) -> bool {
+    let needs_write = std::fs::read(path)
+        .map(|existing| existing != bytes)
+        .unwrap_or(true);
+    if !needs_write {
+        return false;
+    }
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    std::fs::write(path, bytes).is_ok()
+}
+
+#[cfg(target_os = "linux")]
 fn ensure_linux_desktop_icon() {
     let Some(data_dir) = dirs::data_local_dir() else {
         return;
@@ -45,41 +62,23 @@ fn ensure_linux_desktop_icon() {
             .join("download-any.png"),
     );
 
-    let app_data_dir = data_dir.join("download-any");
-    let icon_path = app_data_dir.join("icon.png");
-    let mut updated = false;
-
-    let needs_icon = std::fs::read(&icon_path)
-        .map(|existing| existing != APP_ICON_PNG)
-        .unwrap_or(true);
-    if needs_icon && std::fs::create_dir_all(&app_data_dir).is_ok() {
-        if std::fs::write(&icon_path, APP_ICON_PNG).is_ok() {
-            updated = true;
-        }
-    }
+    let icon_path = data_dir.join("download-any").join("icon.png");
+    let mut updated = sync_file_bytes(&icon_path, APP_ICON_PNG);
 
     // Also install under hicolor as `download_any.png` (matching the binary name without `-`)
     // so KDE Plasma System Monitor resolves the real icon in its Processes tab.
-    let hicolor_dir = data_dir
+    let hicolor_icon = data_dir
         .join("icons")
         .join("hicolor")
         .join("512x512")
-        .join("apps");
-    let hicolor_icon = hicolor_dir.join("download_any.png");
-    let needs_hicolor = std::fs::read(&hicolor_icon)
-        .map(|existing| existing != APP_ICON_PNG)
-        .unwrap_or(true);
-    if needs_hicolor && std::fs::create_dir_all(&hicolor_dir).is_ok() {
-        if std::fs::write(&hicolor_icon, APP_ICON_PNG).is_ok() {
-            updated = true;
-        }
-    }
+        .join("apps")
+        .join("download_any.png");
+    updated |= sync_file_bytes(&hicolor_icon, APP_ICON_PNG);
 
-    let apps_dir = data_dir.join("applications");
-    let desktop_path = apps_dir.join(format!("{LINUX_APP_ID}.desktop"));
-    if let Ok(exe) = std::env::current_exe()
-        && std::fs::create_dir_all(&apps_dir).is_ok()
-    {
+    let desktop_path = data_dir
+        .join("applications")
+        .join(format!("{LINUX_APP_ID}.desktop"));
+    if let Ok(exe) = std::env::current_exe() {
         let exe_escaped = exe.to_string_lossy().replace('"', "\\\"");
         let icon_abs = icon_path.to_string_lossy();
         let content = format!(
@@ -93,12 +92,7 @@ fn ensure_linux_desktop_icon() {
              Terminal=false\n\
              Categories=AudioVideo;Network;\n"
         );
-        let needs_desktop = std::fs::read_to_string(&desktop_path)
-            .map(|existing| existing != content)
-            .unwrap_or(true);
-        if needs_desktop && std::fs::write(&desktop_path, content).is_ok() {
-            updated = true;
-        }
+        updated |= sync_file_bytes(&desktop_path, content.as_bytes());
     }
 
     if updated {
