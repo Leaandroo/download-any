@@ -102,14 +102,12 @@ private enum class TrimDragTarget {
 fun StickerTrimDialog(
     sourceUri: Uri,
     durationMs: Long,
-    onConfirm: (startSeconds: Float, durationSeconds: Float) -> Unit,
+    onConfirm: (startSeconds: Float, durationSeconds: Float, newFileName: String?) -> Unit,
     onDismiss: () -> Unit,
     title: String = "Elegir tramo del sticker",
-    confirmLabel: String = "Crear sticker",
     maxDurationSeconds: Float? = StickerConverter.MAX_DURATION_SECONDS.toFloat(),
     hintText: String = "Arrastrá los bordes para ajustar inicio y fin (máx. 10s), o el centro para mover el tramo.",
     initialFileName: String? = null,
-    onConfirmWithRename: ((startSeconds: Float, durationSeconds: Float, newFileName: String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -133,31 +131,18 @@ fun StickerTrimDialog(
     val selectedDurationSec = (endSeconds - startSeconds).coerceIn(minWindowSec, maxWindowSec)
 
     val trimmedName = fileNameInput.trim()
-    val fileNameError: String? = if (initialFileName != null) {
-        when {
-            trimmedName.isEmpty() -> "Ingresá un nombre para el archivo."
-            trimmedName.contains('/') ||
-                trimmedName.contains('\\') ||
-                trimmedName.contains("..") ||
-                trimmedName.contains('\u0000') -> "El nombre no puede contener barras ni \"..\"."
-            trimmedName == "." || trimmedName.trimEnd('.').isEmpty() ->
-                "El nombre del archivo no es válido."
-            else -> null
-        }
+    val sanitizedResult = if (initialFileName != null) {
+        DownloadHistoryStore.sanitizeNewFileName(trimmedName, initialFileName)
     } else {
         null
     }
+    val fileNameError: String? = sanitizedResult?.exceptionOrNull()?.message
+    val sanitizedName: String? = sanitizedResult?.getOrNull()
 
     val startMs = (startSeconds * 1000f).toLong()
     val endMs = (endSeconds * 1000f).toLong()
     val isTrimmed = startMs > 50L || endMs < safeDurationMs - 50L
-    val sanitizedName = if (initialFileName != null && fileNameError == null) {
-        DownloadHistoryStore.sanitizeNewFileName(trimmedName, initialFileName).getOrNull()
-    } else {
-        null
-    }
     val isRenamed = initialFileName != null &&
-        fileNameError == null &&
         sanitizedName != null &&
         sanitizedName != initialFileName
 
@@ -168,7 +153,7 @@ fun StickerTrimDialog(
             else -> "Guardar"
         }
     } else {
-        confirmLabel
+        "Crear sticker"
     }
     val canConfirm = if (initialFileName != null) {
         fileNameError == null && (isTrimmed || isRenamed)
@@ -485,18 +470,7 @@ fun StickerTrimDialog(
                                     fontSize = 13.sp,
                                 )
                             },
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = TextPrimary,
-                                unfocusedTextColor = TextPrimary,
-                                errorTextColor = TextPrimary,
-                                focusedContainerColor = InputDark,
-                                unfocusedContainerColor = InputDark,
-                                errorContainerColor = InputDark,
-                                focusedBorderColor = PillWhite,
-                                unfocusedBorderColor = BorderDark,
-                                errorBorderColor = StatusRed,
-                                cursorColor = PillWhite,
-                            ),
+                            colors = darkOutlinedTextFieldColors(),
                             shape = RoundedCornerShape(10.dp),
                         )
                         Text(
@@ -528,11 +502,11 @@ fun StickerTrimDialog(
             Button(
                 onClick = {
                     stopPreview()
-                    if (onConfirmWithRename != null && initialFileName != null) {
-                        onConfirmWithRename(startSeconds, selectedDurationSec, trimmedName)
-                    } else {
-                        onConfirm(startSeconds, selectedDurationSec)
-                    }
+                    onConfirm(
+                        startSeconds,
+                        selectedDurationSec,
+                        if (initialFileName != null) trimmedName else null,
+                    )
                 },
                 enabled = canConfirm,
                 colors = ButtonDefaults.buttonColors(

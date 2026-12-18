@@ -222,10 +222,6 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         DownloadEngine.clearLogs()
     }
 
-    fun dismissUpdateStatus() {
-        DownloadEngine.dismissUpdateStatus()
-    }
-
     fun dismissDownloadStatus() {
         DownloadEngine.dismissDownloadStatus()
     }
@@ -248,15 +244,20 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun renameDownload(item: DownloadHistoryItem, newName: String) {
+    fun renameDownload(
+        item: DownloadHistoryItem,
+        newName: String,
+        successMessage: (DownloadHistoryItem) -> String = { "Archivo renombrado." },
+    ) {
         viewModelScope.launch(Dispatchers.IO) {
-            val result = DownloadHistoryStore.rename(getApplication(), item, newName)
+            val app = getApplication<Application>()
+            val result = DownloadHistoryStore.rename(app, item, newName)
             _downloads.value = DownloadHistoryStore.listDownloadsInFolder(
-                context = getApplication(),
+                context = app,
                 outputTreeUri = _config.value.outputTreeUri,
             )
             _downloadsFeedback.value = result.fold(
-                onSuccess = { true to "Archivo renombrado." },
+                onSuccess = { renamed -> true to successMessage(renamed) },
                 onFailure = { err ->
                     false to (err.message?.takeIf { it.isNotBlank() } ?: "No se pudo renombrar el archivo.")
                 },
@@ -384,19 +385,8 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
         if (!isTrimmed) {
             val targetName = sanitizedName?.takeIf { it != pending.item.fileName } ?: return
-            viewModelScope.launch(Dispatchers.IO) {
-                val app = getApplication<Application>()
-                val result = DownloadHistoryStore.rename(app, pending.item, targetName)
-                _downloads.value = DownloadHistoryStore.listDownloadsInFolder(
-                    context = app,
-                    outputTreeUri = _config.value.outputTreeUri,
-                )
-                _downloadsFeedback.value = result.fold(
-                    onSuccess = { renamed -> true to "Archivo renombrado a ${renamed.fileName}." },
-                    onFailure = { err ->
-                        false to (err.message?.takeIf { it.isNotBlank() } ?: "No se pudo renombrar el archivo.")
-                    },
-                )
+            renameDownload(pending.item, targetName) { renamed ->
+                "Archivo renombrado a ${renamed.fileName}."
             }
             return
         }

@@ -27,11 +27,10 @@ object StickerConverter {
     const val MAX_DURATION_SECONDS = 10
     const val TRIM_THRESHOLD_MS = 10_500L
 
-    fun probeDurationMs(file: File): Long {
-        if (!file.isFile) return 0L
+    private inline fun probeDurationMsWith(configure: (MediaMetadataRetriever) -> Unit): Long {
         val retriever = MediaMetadataRetriever()
         return try {
-            retriever.setDataSource(file.absolutePath)
+            configure(retriever)
             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()
                 ?.coerceAtLeast(0L)
@@ -43,22 +42,77 @@ object StickerConverter {
         }
     }
 
+    fun probeDurationMs(file: File): Long {
+        if (!file.isFile) return 0L
+        return probeDurationMsWith { it.setDataSource(file.absolutePath) }
+    }
+
     fun probeDurationMs(context: Context, uri: Uri): Long {
         if (uri.scheme == "file") {
             val path = uri.path ?: return 0L
             return probeDurationMs(File(path))
         }
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(context, uri)
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull()
-                ?.coerceAtLeast(0L)
-                ?: 0L
-        } catch (_: Throwable) {
-            0L
-        } finally {
-            runCatching { retriever.release() }
+        return probeDurationMsWith { it.setDataSource(context, uri) }
+    }
+
+    private data class FfmpegEnvironment(
+        val ffmpegBin: File,
+        val extraLibDirs: List<String>,
+    )
+
+    private fun prepareFfmpegEnvironment(context: Context): Result<FfmpegEnvironment> {
+        val appContext = context.applicationContext
+        val ffmpegBin = File(appContext.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+        val packagesRoot = File(appContext.noBackupFilesDir, "youtubedl-android/packages")
+        val ffmpegLibDir = File(packagesRoot, "ffmpeg/usr/lib")
+        val pythonLibDir = File(packagesRoot, "python/usr/lib")
+        if (!pythonLibDir.isDirectory) {
+            runCatching { YoutubeDL.getInstance().init(appContext) }
+        }
+        if (!ffmpegLibDir.isDirectory) {
+            runCatching { FFmpeg.getInstance().init(appContext) }
+        }
+        if (!ffmpegBin.isFile) {
+            return Result.failure(IOException("No se encontró el motor FFmpeg embebido."))
+        }
+        val extraLibDirs = buildList {
+            add(ffmpegLibDir.absolutePath)
+            add(pythonLibDir.absolutePath)
+            packagesRoot.listFiles()?.forEach { pkgDir ->
+                val usrLib = File(pkgDir, "usr/lib")
+                if (usrLib.isDirectory) {
+                    add(usrLib.absolutePath)
+                }
+            }
+            add(appContext.applicationInfo.nativeLibraryDir)
+        }.distinct()
+        return Result.success(FfmpegEnvironment(ffmpegBin = ffmpegBin, extraLibDirs = extraLibDirs))
+    }
+
+    private fun copyUriToTempFile(context: Context, sourceUri: Uri, destFile: File): Result<File> {
+        val copied = when (sourceUri.scheme) {
+            "file" -> {
+                val srcFile = sourceUri.path?.let { File(it) }
+                if (srcFile != null && srcFile.isFile) {
+                    srcFile.copyTo(destFile, overwrite = true)
+                    true
+                } else {
+                    false
+                }
+            }
+            else -> {
+                context.applicationContext.contentResolver.openInputStream(sourceUri)?.use { input ->
+                    destFile.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                    true
+                } ?: false
+            }
+        }
+        return if (copied && destFile.isFile && destFile.length() > 0L) {
+            Result.success(destFile)
+        } else {
+            Result.failure(IOException("No se pudo leer el archivo seleccionado."))
         }
     }
 
@@ -92,27 +146,8 @@ object StickerConverter {
         }
         val tempInput = File(workDir, "src_${UUID.randomUUID()}.media")
         return try {
-            val copied = when (sourceUri.scheme) {
-                "file" -> {
-                    val srcFile = sourceUri.path?.let { File(it) }
-                    if (srcFile != null && srcFile.isFile) {
-                        srcFile.copyTo(tempInput, overwrite = true)
-                        true
-                    } else {
-                        false
-                    }
-                }
-                else -> {
-                    context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                        tempInput.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
-                        true
-                    } ?: false
-                }
-            }
-            if (!copied || !tempInput.isFile || tempInput.length() == 0L) {
-                return Result.failure(IOException("No se pudo leer el archivo seleccionado."))
+            copyUriToTempFile(context, sourceUri, tempInput).getOrElse { err ->
+                return Result.failure(err)
             }
             convertFile(
                 context = context,
@@ -144,31 +179,9 @@ object StickerConverter {
             return Result.failure(IOException("No se pudo crear la carpeta temporal de stickers."))
         }
 
-        val appContext = context.applicationContext
-        val ffmpegBin = File(appContext.applicationInfo.nativeLibraryDir, "libffmpeg.so")
-        val packagesRoot = File(appContext.noBackupFilesDir, "youtubedl-android/packages")
-        val ffmpegLibDir = File(packagesRoot, "ffmpeg/usr/lib")
-        val pythonLibDir = File(packagesRoot, "python/usr/lib")
-        if (!pythonLibDir.isDirectory) {
-            runCatching { YoutubeDL.getInstance().init(appContext) }
+        val (ffmpegBin, extraLibDirs) = prepareFfmpegEnvironment(context).getOrElse { err ->
+            return Result.failure(err)
         }
-        if (!ffmpegLibDir.isDirectory) {
-            runCatching { FFmpeg.getInstance().init(appContext) }
-        }
-        if (!ffmpegBin.isFile) {
-            return Result.failure(IOException("No se encontró el motor FFmpeg embebido."))
-        }
-        val extraLibDirs = buildList {
-            add(ffmpegLibDir.absolutePath)
-            add(pythonLibDir.absolutePath)
-            packagesRoot.listFiles()?.forEach { pkgDir ->
-                val usrLib = File(pkgDir, "usr/lib")
-                if (usrLib.isDirectory) {
-                    add(usrLib.absolutePath)
-                }
-            }
-            add(appContext.applicationInfo.nativeLibraryDir)
-        }.distinct()
 
         val safeStart = startSeconds.coerceAtLeast(0f)
         val startArg = if (safeStart > 0.05f) {
@@ -326,56 +339,14 @@ object StickerConverter {
         if (!workDir.exists() && !workDir.mkdirs()) {
             return Result.failure(IOException("No se pudo crear la carpeta temporal de recorte."))
         }
-        val appContext = context.applicationContext
-        val ffmpegBin = File(appContext.applicationInfo.nativeLibraryDir, "libffmpeg.so")
-        val packagesRoot = File(appContext.noBackupFilesDir, "youtubedl-android/packages")
-        val ffmpegLibDir = File(packagesRoot, "ffmpeg/usr/lib")
-        val pythonLibDir = File(packagesRoot, "python/usr/lib")
-        if (!pythonLibDir.isDirectory) {
-            runCatching { YoutubeDL.getInstance().init(appContext) }
+        val (ffmpegBin, extraLibDirs) = prepareFfmpegEnvironment(context).getOrElse { err ->
+            return Result.failure(err)
         }
-        if (!ffmpegLibDir.isDirectory) {
-            runCatching { FFmpeg.getInstance().init(appContext) }
-        }
-        if (!ffmpegBin.isFile) {
-            return Result.failure(IOException("No se encontró el motor FFmpeg embebido."))
-        }
-
-        val extraLibDirs = buildList {
-            add(ffmpegLibDir.absolutePath)
-            add(pythonLibDir.absolutePath)
-            packagesRoot.listFiles()?.forEach { pkgDir ->
-                val usrLib = File(pkgDir, "usr/lib")
-                if (usrLib.isDirectory) {
-                    add(usrLib.absolutePath)
-                }
-            }
-            add(appContext.applicationInfo.nativeLibraryDir)
-        }.distinct()
 
         val tempInput = File(workDir, "trim_src_${UUID.randomUUID()}.media")
         return try {
-            val copied = when (sourceUri.scheme) {
-                "file" -> {
-                    val srcFile = sourceUri.path?.let { File(it) }
-                    if (srcFile != null && srcFile.isFile) {
-                        srcFile.copyTo(tempInput, overwrite = true)
-                        true
-                    } else {
-                        false
-                    }
-                }
-                else -> {
-                    appContext.contentResolver.openInputStream(sourceUri)?.use { input ->
-                        tempInput.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
-                        true
-                    } ?: false
-                }
-            }
-            if (!copied || !tempInput.isFile || tempInput.length() == 0L) {
-                return Result.failure(IOException("No se pudo leer el archivo seleccionado."))
+            copyUriToTempFile(context, sourceUri, tempInput).getOrElse { err ->
+                return Result.failure(err)
             }
 
             val isGif = originalFileName.lowercase(Locale.ROOT).endsWith(".gif")

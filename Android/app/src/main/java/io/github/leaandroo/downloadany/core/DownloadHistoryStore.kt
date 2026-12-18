@@ -20,7 +20,6 @@ data class DownloadHistoryItem(
     val fileName: String,
     val sizeBytes: Long,
     val mimeType: String,
-    val platform: String,
     val downloadedAtMillis: Long,
 )
 
@@ -32,7 +31,7 @@ data class DownloadHistoryItem(
 object DownloadHistoryStore {
 
     private const val MAX_ITEMS = 500
-    private const val DOWNLOADS_SUBFOLDER = "DownloadAny"
+    internal const val DOWNLOADS_SUBFOLDER = "DownloadAny"
 
     private val lock = Any()
 
@@ -170,15 +169,15 @@ object DownloadHistoryStore {
         return deletedCount
     }
 
+    internal fun isTempDownloadArtifact(name: String): Boolean {
+        val lower = name.lowercase(Locale.ROOT)
+        return lower.endsWith(".part") || lower.endsWith(".ytdl") || lower.endsWith(".temp")
+    }
+
     private fun isSupportedMediaFileName(name: String, mimeType: String?): Boolean {
         if (name.isBlank() || name.startsWith(".")) return false
         val lower = name.lowercase(Locale.ROOT)
-        if (
-            lower == "error-log.txt" ||
-            lower.endsWith(".part") ||
-            lower.endsWith(".ytdl") ||
-            lower.endsWith(".temp")
-        ) {
+        if (lower == "error-log.txt" || isTempDownloadArtifact(lower)) {
             return false
         }
         val mime = mimeType?.lowercase(Locale.ROOT).orEmpty()
@@ -192,8 +191,9 @@ object DownloadHistoryStore {
         )
     }
 
-    private fun guessMimeFromName(name: String): String {
+    internal fun guessMimeFromName(name: String): String {
         val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (ext.isEmpty()) return "application/octet-stream"
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when (ext) {
             "mp4" -> "video/mp4"
             "mkv" -> "video/x-matroska"
@@ -204,6 +204,8 @@ object DownloadHistoryStore {
             "opus" -> "audio/opus"
             "flac" -> "audio/flac"
             "wav" -> "audio/wav"
+            "vtt" -> "text/vtt"
+            "srt" -> "application/x-subrip"
             else -> "application/octet-stream"
         }
     }
@@ -235,7 +237,6 @@ object DownloadHistoryStore {
                             fileName = name,
                             sizeBytes = size,
                             mimeType = mime,
-                            platform = "",
                             downloadedAtMillis = child.lastModified().takeIf { it > 0L }
                                 ?: System.currentTimeMillis(),
                         ),
@@ -315,7 +316,6 @@ object DownloadHistoryStore {
                                     fileName = name,
                                     sizeBytes = size,
                                     mimeType = mime,
-                                    platform = "",
                                     downloadedAtMillis = if (tsSec > 0L) {
                                         tsSec * 1000L
                                     } else {
@@ -352,7 +352,6 @@ object DownloadHistoryStore {
                         fileName = file.name,
                         sizeBytes = size,
                         mimeType = mime,
-                        platform = "",
                         downloadedAtMillis = file.lastModified().takeIf { it > 0L }
                             ?: System.currentTimeMillis(),
                     ),
@@ -367,16 +366,6 @@ object DownloadHistoryStore {
         context: Context,
         item: DownloadHistoryItem,
     ): DownloadHistoryItem? {
-        if (item.uriString.startsWith("file://")) {
-            val path = Uri.parse(item.uriString).path ?: return null
-            val file = File(path)
-            if (!file.exists() || !file.isFile) return null
-            return item.copy(
-                fileName = file.name,
-                sizeBytes = file.length().coerceAtLeast(0L),
-            )
-        }
-
         val uri = runCatching { Uri.parse(item.uriString) }.getOrNull() ?: return null
         val queried = runCatching {
             context.contentResolver.query(

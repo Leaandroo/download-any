@@ -33,17 +33,10 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_CANCEL -> {
-                DownloadEngine.cancelDownload()
-                stopServiceCleanly()
-                return START_NOT_STICKY
-            }
-
-            ACTION_STOP -> {
-                stopServiceCleanly()
-                return START_NOT_STICKY
-            }
+        if (intent?.action == ACTION_CANCEL) {
+            DownloadEngine.cancelDownload()
+            stopServiceCleanly()
+            return START_NOT_STICKY
         }
 
         val initialNotification = buildNotification(DownloadEngine.state.value)
@@ -174,7 +167,6 @@ class DownloadForegroundService : Service() {
 
         const val ACTION_START = "io.github.leaandroo.downloadany.action.START"
         const val ACTION_CANCEL = "io.github.leaandroo.downloadany.action.CANCEL"
-        const val ACTION_STOP = "io.github.leaandroo.downloadany.action.STOP"
 
         fun start(context: Context) {
             val appContext = context.applicationContext

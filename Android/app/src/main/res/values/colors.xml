@@ -1,6 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="bg_black">#000000</color>
-    <color name="bg_surface">#141414</color>
-    <color name="fg_primary">#F2F2F2</color>
 </resources>

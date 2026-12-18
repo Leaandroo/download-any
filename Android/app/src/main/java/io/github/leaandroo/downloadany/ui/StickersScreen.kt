@@ -1,7 +1,6 @@
 package io.github.leaandroo.downloadany.ui
 
 import android.graphics.BitmapFactory
-import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -65,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.leaandroo.downloadany.core.DownloadHistoryStore
+import io.github.leaandroo.downloadany.stickers.StickerConverter
 import io.github.leaandroo.downloadany.stickers.StickerEntry
 import io.github.leaandroo.downloadany.stickers.StickerPackState
 import io.github.leaandroo.downloadany.stickers.StickerPackStore
@@ -277,37 +277,11 @@ fun StickersScreen(
         }
 
         if (feedback != null) {
-            val (ok, msg) = feedback
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                color = if (ok) StatusGreenBg else StatusRedBg,
-                border = BorderStroke(1.dp, if (ok) StatusGreenBorder else StatusRedBorder),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = msg,
-                        color = if (ok) StatusGreen else StatusRed,
-                        fontSize = 12.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(
-                        onClick = onDismissFeedback,
-                        modifier = Modifier.size(24.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Cerrar aviso",
-                            tint = if (ok) StatusGreen else StatusRed,
-                            modifier = Modifier.size(14.dp),
-                        )
-                    }
-                }
-            }
+            FeedbackBanner(
+                isSuccess = feedback.first,
+                message = feedback.second,
+                onDismiss = onDismissFeedback,
+            )
         }
 
         if (pack.stickers.isEmpty()) {
@@ -393,67 +367,16 @@ fun StickersScreen(
     }
 
     if (showRenameDialog) {
-        AlertDialog(
-            onDismissRequest = { showRenameDialog = false },
-            containerColor = SurfaceDark,
-            titleContentColor = TextPrimary,
-            textContentColor = TextSecondary,
-            title = {
-                Text(
-                    text = "Nombre del paquete",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                )
+        RenameTextDialog(
+            title = "Nombre del paquete",
+            value = renameInput,
+            onValueChange = { renameInput = it },
+            placeholder = "Download Any",
+            onConfirm = {
+                onRenamePack(renameInput)
+                showRenameDialog = false
             },
-            text = {
-                OutlinedTextField(
-                    value = renameInput,
-                    onValueChange = { renameInput = it },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text(text = "Download Any", color = TextMuted) },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = TextPrimary,
-                        unfocusedTextColor = TextPrimary,
-                        focusedContainerColor = InputDark,
-                        unfocusedContainerColor = InputDark,
-                        focusedBorderColor = PillWhite,
-                        unfocusedBorderColor = BorderDark,
-                        cursorColor = PillWhite,
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                )
-            },
-            confirmButton = {
-                Surface(
-                    onClick = {
-                        onRenamePack(renameInput)
-                        showRenameDialog = false
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    color = PillWhite,
-                ) {
-                    Text(
-                        text = "Guardar",
-                        color = OnPillWhite,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRenameDialog = false }) {
-                    Text(
-                        text = "Cancelar",
-                        color = TextMuted,
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-            },
+            onDismiss = { showRenameDialog = false },
         )
     }
 }
@@ -616,24 +539,11 @@ private fun StickerDetailsDialog(
             val w = opts.outWidth.takeIf { it > 0 } ?: 512
             val h = opts.outHeight.takeIf { it > 0 } ?: 512
 
-            var audioDurMs = 0L
             val soundName = entry.soundFileName
-            if (!soundName.isNullOrBlank()) {
-                val soundFile = File(dir, soundName)
-                if (soundFile.isFile) {
-                    val mmr = MediaMetadataRetriever()
-                    try {
-                        mmr.setDataSource(soundFile.absolutePath)
-                        audioDurMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                            ?.toLongOrNull()
-                            ?.coerceAtLeast(0L)
-                            ?: 0L
-                    } catch (_: Throwable) {
-                        audioDurMs = 0L
-                    } finally {
-                        runCatching { mmr.release() }
-                    }
-                }
+            val audioDurMs = if (!soundName.isNullOrBlank()) {
+                StickerConverter.probeDurationMs(File(dir, soundName))
+            } else {
+                0L
             }
             ProbedStickerSpecs(w, h, audioDurMs)
         }

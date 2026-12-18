@@ -458,7 +458,6 @@ class YtDlpConfigBuilderTest {
             fileName = "old.mp4",
             sizeBytes = 100L,
             mimeType = "video/mp4",
-            platform = "YouTube",
             downloadedAtMillis = now - 90_000_000L,
         )
         val freshItem = DownloadHistoryItem(
@@ -467,7 +466,6 @@ class YtDlpConfigBuilderTest {
             fileName = "fresh.mp4",
             sizeBytes = 100L,
             mimeType = "video/mp4",
-            platform = "YouTube",
             downloadedAtMillis = now - 3_600_000L,
         )
         val expired = DownloadHistoryStore.filterExpiredItems(
@@ -476,5 +474,18 @@ class YtDlpConfigBuilderTest {
             nowMillis = now,
         )
         assertEquals(listOf(oldItem), expired)
+    }
+
+    @Test
+    fun `twitter retry overridePlaylistItem replaces no-playlist cleanly`() {
+        val opts = YtDlpConfigBuilder.buildOptions(
+            url = "https://x.com/user/status/1234567890",
+            config = DownloadConfig(),
+            workDirPath = "/tmp/work",
+            overridePlaylistItem = 2,
+        )
+        assertFalse(opts.any { it.first == "--no-playlist" })
+        val playlistItems = opts.filter { it.first == "--playlist-items" }
+        assertEquals(listOf("--playlist-items" to "2"), playlistItems)
     }
 }
