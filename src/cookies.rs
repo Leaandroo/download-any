@@ -1,5 +1,5 @@
 use crate::config::CookiesBrowser;
-use crate::utils::{hidden_command, kill_process_tree};
+use crate::utils::{configure_process_group, hidden_command, kill_process_tree};
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::io::{Read, Write};
@@ -533,15 +533,17 @@ pub fn start_login_browser(initial_url: &str) -> Result<LoginSession> {
     fs::create_dir_all(&profile_dir)
         .with_context(|| format!("No se pudo crear el perfil de sesión en {}", profile_dir.display()))?;
 
-    let child = Command::new(&browser_exe)
-        .arg(format!("--user-data-dir={}", profile_dir.to_string_lossy()))
+    let mut cmd = Command::new(&browser_exe);
+    cmd.arg(format!("--user-data-dir={}", profile_dir.to_string_lossy()))
         .arg(format!("--remote-debugging-port={port}"))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg(initial_url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    configure_process_group(&mut cmd);
+    let child = cmd
         .spawn()
         .with_context(|| format!("No se pudo abrir el navegador ({})", browser_exe.display()))?;
 

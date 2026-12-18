@@ -1,6 +1,9 @@
 use crate::bundled::BundledRuntime;
 use crate::config::{AudioFormat, DownloadConfig, DownloadMode, VideoContainer};
-use crate::utils::{hidden_command, is_gif_path, kill_process_tree, unique_numbered_path};
+use crate::utils::{
+    configure_process_group, hidden_command, is_gif_path, kill_process_tree,
+    terminate_process_tree, unique_numbered_path,
+};
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -849,7 +852,74 @@ pub fn parse_media_url_is_twitter_gif(line: &str) -> Option<bool> {
     Some(is_twitter_gif_url(rest))
 }
 
-fn convert_video_to_gif(ffmpeg_path: &Path, input_path: &Path) -> Result<PathBuf> {
+fn run_cancellable_output(
+    mut cmd: Command,
+    child_slot: &Arc<Mutex<Option<Child>>>,
+    cancelled: &Arc<AtomicBool>,
+) -> std::io::Result<Option<std::process::Output>> {
+    if cancelled.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
+    configure_process_group(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    {
+        if let Ok(mut guard) = child_slot.lock() {
+            if cancelled.load(Ordering::SeqCst) {
+                kill_process_tree(&mut child);
+                let _ = child.wait();
+                return Ok(None);
+            }
+            *guard = Some(child);
+        }
+    }
+
+    let stderr_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr {
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+        }
+        buf
+    });
+    let mut stdout_buf = Vec::new();
+    if let Some(mut s) = stdout {
+        let _ = std::io::Read::read_to_end(&mut s, &mut stdout_buf);
+    }
+    let stderr_buf = stderr_handle.join().unwrap_or_default();
+
+    let status = child_slot
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+        .and_then(|mut c| c.wait().ok());
+
+    if cancelled.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
+
+    let Some(status) = status else {
+        return Ok(None);
+    };
+
+    Ok(Some(std::process::Output {
+        status,
+        stdout: stdout_buf,
+        stderr: stderr_buf,
+    }))
+}
+
+fn convert_video_to_gif(
+    ffmpeg_path: &Path,
+    input_path: &Path,
+    child_slot: &Arc<Mutex<Option<Child>>>,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<Option<PathBuf>> {
     let parent = input_path.parent().unwrap_or_else(|| Path::new("."));
     let stem = input_path
         .file_stem()
@@ -859,8 +929,8 @@ fn convert_video_to_gif(ffmpeg_path: &Path, input_path: &Path) -> Result<PathBuf
 
     let gif_path = unique_numbered_path(parent, stem, "gif", Some(input_path));
 
-    let output = hidden_command(ffmpeg_path)
-        .args(["-y", "-i"])
+    let mut cmd = hidden_command(ffmpeg_path);
+    cmd.args(["-y", "-i"])
         .arg(input_path)
         .args([
             "-vf",
@@ -868,10 +938,17 @@ fn convert_video_to_gif(ffmpeg_path: &Path, input_path: &Path) -> Result<PathBuf
             "-loop",
             "0",
         ])
-        .arg(&gif_path)
-        .stdin(Stdio::null())
-        .output()
+        .arg(&gif_path);
+
+    let output = run_cancellable_output(cmd, child_slot, cancelled)
         .with_context(|| format!("No se pudo ejecutar ffmpeg en {}", ffmpeg_path.display()))?;
+
+    let Some(output) = output else {
+        if gif_path != input_path {
+            let _ = std::fs::remove_file(&gif_path);
+        }
+        return Ok(None);
+    };
 
     if !output.status.success() || !gif_path.is_file() {
         let _ = std::fs::remove_file(&gif_path);
@@ -883,7 +960,7 @@ fn convert_video_to_gif(ffmpeg_path: &Path, input_path: &Path) -> Result<PathBuf
         let _ = std::fs::remove_file(input_path);
     }
 
-    Ok(gif_path)
+    Ok(Some(gif_path))
 }
 
 #[derive(Clone)]
@@ -902,11 +979,42 @@ impl CancelHandle {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(child) = guard.as_mut()
-        {
-            kill_process_tree(child);
+        let has_running_child = if let Ok(mut guard) = self.child.lock() {
+            if let Some(child) = guard.as_mut() {
+                terminate_process_tree(child);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        #[cfg(unix)]
+        if has_running_child {
+            let child_slot = self.child.clone();
+            std::thread::spawn(move || {
+                for _ in 0..14 {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    let Ok(mut guard) = child_slot.lock() else {
+                        return;
+                    };
+                    let Some(child) = guard.as_mut() else {
+                        return;
+                    };
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                }
+                if let Ok(mut guard) = child_slot.lock()
+                    && let Some(child) = guard.as_mut()
+                {
+                    kill_process_tree(child);
+                }
+            });
         }
+        #[cfg(not(unix))]
+        let _ = has_running_child;
     }
 }
 
@@ -1149,7 +1257,11 @@ fn build_unique_gif_path(target_dir: &Path, gif_url: &str) -> std::path::PathBuf
     unique_numbered_path(target_dir, &stem, "gif", None)
 }
 
-fn resolve_direct_gif_url(url: &str) -> Option<String> {
+fn resolve_direct_gif_url(
+    url: &str,
+    child_slot: &Arc<Mutex<Option<Child>>>,
+    cancelled: &Arc<AtomicBool>,
+) -> Option<String> {
     if is_direct_gif_url(url) {
         return Some(url.to_string());
     }
@@ -1157,20 +1269,18 @@ fn resolve_direct_gif_url(url: &str) -> Option<String> {
         return None;
     }
 
-    let output = hidden_command(Path::new("curl"))
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "30",
-            "-A",
-            "Mozilla/5.0",
-            url,
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = hidden_command(Path::new("curl"));
+    cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "30",
+        "-A",
+        "Mozilla/5.0",
+        url,
+    ]);
+    let output = run_cancellable_output(cmd, child_slot, cancelled).ok()??;
     if !output.status.success() {
         return None;
     }
@@ -1223,7 +1333,7 @@ pub fn start_download(
                 false,
             )));
         }
-        if let Some(direct_gif_url) = resolve_direct_gif_url(&url) {
+        if let Some(direct_gif_url) = resolve_direct_gif_url(&url, &child_slot, &cancelled) {
             let preview = format!("curl -fsSL {direct_gif_url}");
             let _ = tx.send(DownloadEvent::Started {
                 command_preview: preview.clone(),
@@ -1248,24 +1358,30 @@ pub fn start_download(
                 dest_path.display()
             )));
 
-            let output = hidden_command(Path::new("curl"))
-                .args([
-                    "-fsSL",
-                    "--connect-timeout",
-                    "15",
-                    "--max-time",
-                    "120",
-                    "-A",
-                    "Mozilla/5.0",
-                    "-o",
-                ])
-                .arg(&dest_path)
-                .arg(&direct_gif_url)
-                .stdin(Stdio::null())
-                .output();
+            let mut cmd = hidden_command(Path::new("curl"));
+            cmd.args([
+                "-fsSL",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "120",
+                "-A",
+                "Mozilla/5.0",
+                "-o",
+            ])
+            .arg(&dest_path)
+            .arg(&direct_gif_url);
+            let output = run_cancellable_output(cmd, &child_slot, &cancelled);
 
             match output {
-                Ok(out) if out.status.success() && dest_path.is_file() => {
+                Ok(None) => {
+                    let _ = std::fs::remove_file(&dest_path);
+                    let _ = tx.send(DownloadEvent::Finished {
+                        success: false,
+                        message: "Descarga cancelada.".to_string(),
+                    });
+                }
+                Ok(Some(out)) if out.status.success() && dest_path.is_file() => {
                     let _ = tx.send(DownloadEvent::Progress {
                         percent: 100.0,
                         speed: String::new(),
@@ -1278,7 +1394,7 @@ pub fn start_download(
                         message: "¡Descarga completada!".to_string(),
                     });
                 }
-                Ok(out) => {
+                Ok(Some(out)) => {
                     let _ = std::fs::remove_file(&dest_path);
                     let err_text = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     let logs = if err_text.is_empty() {
@@ -1300,6 +1416,13 @@ pub fn start_download(
                     });
                 }
             }
+            return;
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = tx.send(DownloadEvent::Finished {
+                success: false,
+                message: "Descarga cancelada.".to_string(),
+            });
             return;
         }
 
@@ -1333,6 +1456,7 @@ pub fn start_download(
             }
 
             let mut cmd = ytdlp_command(&runtime.ytdlp_path);
+            configure_process_group(&mut cmd);
             cmd.args(&current_args)
                 .env("PYTHONUNBUFFERED", "1")
                 .stdin(Stdio::null())
@@ -1459,6 +1583,13 @@ pub fn start_download(
             match exit_status {
                 Some(status) if status.success() => {
                     for saved_path in deferred_gif_files {
+                        if cancelled.load(Ordering::SeqCst) {
+                            let _ = tx.send(DownloadEvent::Finished {
+                                success: false,
+                                message: "Descarga cancelada.".to_string(),
+                            });
+                            return;
+                        }
                         let already_gif = is_gif_path(&saved_path);
                         let final_path = if already_gif {
                             saved_path
@@ -1472,8 +1603,20 @@ pub fn start_download(
                                 "GIF de Twitter detectado: convirtiendo automáticamente a .gif..."
                                     .to_string(),
                             ));
-                            match convert_video_to_gif(&runtime.ffmpeg_path, &saved_path) {
-                                Ok(gif_path) => gif_path,
+                            match convert_video_to_gif(
+                                &runtime.ffmpeg_path,
+                                &saved_path,
+                                &child_slot,
+                                &cancelled,
+                            ) {
+                                Ok(Some(gif_path)) => gif_path,
+                                Ok(None) => {
+                                    let _ = tx.send(DownloadEvent::Finished {
+                                        success: false,
+                                        message: "Descarga cancelada.".to_string(),
+                                    });
+                                    return;
+                                }
                                 Err(err) => {
                                     let _ = tx.send(DownloadEvent::Log(format!(
                                         "Aviso: no se pudo convertir a GIF ({err}), se conserva el archivo original."
@@ -2584,5 +2727,266 @@ mod tests {
             None,
         );
         assert!(yt_args.contains(&"before_dl:ITEM_TITLE|%(title)s".to_string()));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn find_live_procs_matching(needle: &str) -> Vec<(u32, String)> {
+        let mut found = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return found;
+        };
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid == std::process::id() {
+                continue;
+            }
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                && let Some(after) = stat.rfind(')')
+                && matches!(
+                    stat[after + 1..].trim_start().chars().next(),
+                    Some('Z' | 'X' | 'x')
+                )
+            {
+                continue;
+            }
+            let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+            if text.contains(needle) {
+                found.push((pid, text));
+            }
+        }
+        found
+    }
+
+    #[test]
+    #[ignore]
+    fn e2e_offline_trimmer_gif_and_history() {
+        let rt = BundledRuntime::prepare().expect("bundled runtime");
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let dir = std::env::temp_dir().join(format!("download-any-e2e-offline-{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Generate a 5-second test MP4 with video + audio using bundled ffmpeg
+        let mp4 = dir.join("sample_video.mp4");
+        let gen_out = hidden_command(&rt.ffmpeg_path)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=5:size=320x240:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=5",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&mp4)
+            .output()
+            .expect("run ffmpeg testsrc");
+        assert!(
+            gen_out.status.success(),
+            "ffmpeg generate failed: {}",
+            String::from_utf8_lossy(&gen_out.stderr)
+        );
+
+        // 2. Probe duration via bundled ffprobe
+        let dur = crate::trimmer::probe_duration_secs(&rt.ffprobe_path, &mp4)
+            .expect("probe duration");
+        assert!(
+            (dur - 5.0).abs() < 0.5,
+            "expected ~5.0s duration, got {dur}"
+        );
+
+        // 3. Extract PNG preview frame
+        let png = crate::trimmer::extract_preview_frame_png(&rt.ffmpeg_path, &mp4, 1.5)
+            .expect("extract preview PNG");
+        assert!(png.starts_with(b"\x89PNG"), "preview frame must be valid PNG");
+
+        // 4. Trim MP4 (1.0s..3.0s) and verify duration + collision numbering
+        let trimmed1 =
+            crate::trimmer::trim_video(&rt.ffmpeg_path, &mp4, 1.0, 2.0).expect("trim mp4 #1");
+        assert!(trimmed1.is_file());
+        let trimmed_dur = crate::trimmer::probe_duration_secs(&rt.ffprobe_path, &trimmed1)
+            .expect("probe trimmed mp4");
+        assert!(
+            (trimmed_dur - 2.0).abs() < 0.6,
+            "expected ~2.0s trimmed duration, got {trimmed_dur}"
+        );
+        let trimmed2 =
+            crate::trimmer::trim_video(&rt.ffmpeg_path, &mp4, 0.5, 1.5).expect("trim mp4 #2");
+        assert!(
+            trimmed2
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("(1)"),
+            "second trim should be numbered: {}",
+            trimmed2.display()
+        );
+
+        // 5. Convert trimmed2 to GIF and trim the resulting GIF
+        let child_slot = Arc::new(Mutex::new(None));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let gif = convert_video_to_gif(&rt.ffmpeg_path, &trimmed2, &child_slot, &cancelled)
+            .expect("convert to gif")
+            .expect("not cancelled");
+        assert!(gif.is_file());
+        assert!(!trimmed2.exists(), "source mp4 should be removed after gif conversion");
+        let gif_bytes = std::fs::read(&gif).unwrap();
+        assert!(gif_bytes.starts_with(b"GIF8"), "output must be a real GIF");
+
+        let trimmed_gif =
+            crate::trimmer::trim_video(&rt.ffmpeg_path, &gif, 0.0, 0.8).expect("trim gif");
+        assert!(trimmed_gif.is_file());
+        assert!(std::fs::read(&trimmed_gif).unwrap().starts_with(b"GIF8"));
+
+        // 6. History scan, real ffmpeg thumbnail generation, rename, delete
+        let items = crate::history::list_downloads_in_dir(&dir);
+        assert_eq!(items.len(), 4, "expected mp4, trimmed1, gif, trimmed_gif");
+
+        let thumb = crate::history::ensure_thumbnail(&mp4, &rt.ffmpeg_path)
+            .expect("generate real ffmpeg thumbnail");
+        assert!(std::fs::read(&thumb).unwrap().starts_with(b"\x89PNG"));
+
+        let renamed = crate::history::rename_download(&trimmed1, "clip_renombrado")
+            .expect("rename download");
+        assert_eq!(
+            renamed.file_name().unwrap().to_string_lossy(),
+            "clip_renombrado.mp4"
+        );
+        crate::history::delete_download(&renamed).expect("delete download");
+        assert!(!renamed.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&thumb);
+    }
+
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn e2e_offline_cancel_real_ytdlp_process_tree() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let rt = BundledRuntime::prepare().expect("bundled runtime");
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let dir = std::env::temp_dir().join(format!("download-any-e2e-cancel-{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local server");
+        let port = listener.local_addr().unwrap().port();
+        let connected = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let connected_srv = connected.clone();
+        let stop_srv = stop_server.clone();
+
+        let server_thread = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !stop_srv.load(Ordering::SeqCst) && Instant::now() < deadline {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req = [0u8; 1024];
+                    let _ = stream.read(&mut req);
+                    connected_srv.store(true, Ordering::SeqCst);
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 50000000\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(header.as_bytes()).is_err() {
+                        continue;
+                    }
+                    let chunk = vec![0u8; 1024];
+                    while !stop_srv.load(Ordering::SeqCst) {
+                        if stream.write_all(&chunk).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+
+        let marker = format!("cancel_test_{ts}.mp4");
+        let url = format!("http://127.0.0.1:{port}/{marker}");
+        let cfg = DownloadConfig {
+            output_dir: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        let handle = start_download(rt, url, cfg, tx);
+
+        // Wait until PyInstaller yt-dlp has forked Python and started downloading
+        let wait_conn = Instant::now() + Duration::from_secs(15);
+        while !connected.load(Ordering::SeqCst) && Instant::now() < wait_conn {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(
+            connected.load(Ordering::SeqCst),
+            "yt-dlp never connected to local test server"
+        );
+        // Let it dribble a few chunks so yt-dlp is deep inside its download loop
+        std::thread::sleep(Duration::from_millis(300));
+
+        let cancel_started = Instant::now();
+        handle.cancel();
+
+        let mut finished_msg = None;
+        let finish_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < finish_deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(DownloadEvent::Finished { success, message }) => {
+                    assert!(!success, "cancelled download must report success=false");
+                    finished_msg = Some(message);
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let elapsed = cancel_started.elapsed();
+        assert_eq!(
+            finished_msg.as_deref(),
+            Some("Descarga cancelada."),
+            "expected cancellation finished event"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancellation took too long: {elapsed:?}"
+        );
+
+        // Give OS a brief moment to clean up process entries and check /proc
+        std::thread::sleep(Duration::from_millis(200));
+        let survivors = find_live_procs_matching(&marker);
+        stop_server.store(true, Ordering::SeqCst);
+        let _ = server_thread.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            survivors.is_empty(),
+            "yt-dlp child processes survived cancellation: {survivors:?}"
+        );
+        eprintln!("PASS: real PyInstaller yt-dlp cancelled in {elapsed:?} with 0 surviving processes");
     }
 }
