@@ -1,5 +1,10 @@
 # Novedades
 
+## 0.5.3
+- Vista previa de cualquier sticker en Android
+- Opción para crear stickers desde videos o GIFs guardados en el celular
+- Limpieza y optimización general del código en PC y Android
+
 ## 0.5.2
 - Indicador de avance por elemento descargar playlists
 - Vista previa de video y audio al recortar videos en PC
