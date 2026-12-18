@@ -36,6 +36,12 @@ data class PendingDownloadTrim(
     val durationMs: Long,
 )
 
+data class PendingStickerTrim(
+    val sourceUri: Uri,
+    val durationMs: Long,
+    val notifyDownloadsFeedback: Boolean,
+)
+
 data class AvailableUpdatesInfo(
     val appLatestVersion: String? = null,
     val ytDlpLatestVersion: String? = null,
@@ -78,8 +84,8 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val _stickerProgressText = MutableStateFlow("")
     val stickerProgressText: StateFlow<String> = _stickerProgressText.asStateFlow()
 
-    private val _pendingDownloadTrim = MutableStateFlow<PendingDownloadTrim?>(null)
-    val pendingDownloadTrim: StateFlow<PendingDownloadTrim?> = _pendingDownloadTrim.asStateFlow()
+    private val _pendingStickerTrim = MutableStateFlow<PendingStickerTrim?>(null)
+    val pendingStickerTrim: StateFlow<PendingStickerTrim?> = _pendingStickerTrim.asStateFlow()
 
     private val _pendingVideoTrim = MutableStateFlow<PendingDownloadTrim?>(null)
     val pendingVideoTrim: StateFlow<PendingDownloadTrim?> = _pendingVideoTrim.asStateFlow()
@@ -314,38 +320,69 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun createStickerFromDownload(item: DownloadHistoryItem) {
-        if (_stickerBusy.value) return
+        startStickerCreationFromUri(
+            sourceUri = Uri.parse(item.uriString),
+            notifyDownloadsFeedback = true,
+        )
+    }
+
+    fun createStickerFromDevice(sourceUri: Uri) {
+        startStickerCreationFromUri(
+            sourceUri = sourceUri,
+            notifyDownloadsFeedback = false,
+        )
+    }
+
+    private fun startStickerCreationFromUri(
+        sourceUri: Uri,
+        notifyDownloadsFeedback: Boolean,
+    ) {
+        if (_stickerBusy.value || _videoTrimBusy.value) return
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
-            val uri = Uri.parse(item.uriString)
-            val durationMs = StickerConverter.probeDurationMs(app, uri)
+            val currentPack = StickerPackStore.loadPack(app)
+            if (currentPack.stickers.size >= StickerPackStore.MAX_STICKERS_PER_PACK) {
+                val msg = "El paquete llegó al máximo de ${StickerPackStore.MAX_STICKERS_PER_PACK} stickers de WhatsApp. Borrá alguno para agregar más."
+                if (notifyDownloadsFeedback) {
+                    _downloadsFeedback.value = false to msg
+                }
+                _stickerFeedback.value = false to msg
+                return@launch
+            }
+            val durationMs = StickerConverter.probeDurationMs(app, sourceUri)
             if (durationMs > StickerConverter.TRIM_THRESHOLD_MS) {
-                _pendingDownloadTrim.value = PendingDownloadTrim(item = item, durationMs = durationMs)
+                _pendingStickerTrim.value = PendingStickerTrim(
+                    sourceUri = sourceUri,
+                    durationMs = durationMs,
+                    notifyDownloadsFeedback = notifyDownloadsFeedback,
+                )
             } else {
-                convertDownloadItemToSticker(
-                    item = item,
+                convertUriToSticker(
+                    sourceUri = sourceUri,
                     startSeconds = 0f,
                     durationSeconds = StickerConverter.MAX_DURATION_SECONDS.toFloat(),
+                    notifyDownloadsFeedback = notifyDownloadsFeedback,
                 )
             }
         }
     }
 
-    fun confirmDownloadStickerTrim(startSeconds: Float, durationSeconds: Float) {
-        val pending = _pendingDownloadTrim.value ?: return
-        _pendingDownloadTrim.value = null
+    fun confirmStickerTrim(startSeconds: Float, durationSeconds: Float) {
+        val pending = _pendingStickerTrim.value ?: return
+        _pendingStickerTrim.value = null
         if (_stickerBusy.value) return
         viewModelScope.launch(Dispatchers.IO) {
-            convertDownloadItemToSticker(
-                item = pending.item,
+            convertUriToSticker(
+                sourceUri = pending.sourceUri,
                 startSeconds = startSeconds,
                 durationSeconds = durationSeconds,
+                notifyDownloadsFeedback = pending.notifyDownloadsFeedback,
             )
         }
     }
 
-    fun cancelDownloadStickerTrim() {
-        _pendingDownloadTrim.value = null
+    fun cancelStickerTrim() {
+        _pendingStickerTrim.value = null
     }
 
     fun consumePendingRenameFallback() {
@@ -461,20 +498,20 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         DownloadEngine.cancelPendingStickerTrim(sourceFilePath)
     }
 
-    private fun convertDownloadItemToSticker(
-        item: DownloadHistoryItem,
+    private fun convertUriToSticker(
+        sourceUri: Uri,
         startSeconds: Float,
         durationSeconds: Float,
+        notifyDownloadsFeedback: Boolean,
     ) {
         _stickerBusy.value = true
         _stickerProgressText.value = "Optimizando animación y audio para WhatsApp..."
         val app = getApplication<Application>()
         val workDir = File(app.cacheDir, "sticker-work/${UUID.randomUUID()}")
         try {
-            val uri = Uri.parse(item.uriString)
             val converted = StickerConverter.convertFromUri(
                 context = app,
-                sourceUri = uri,
+                sourceUri = sourceUri,
                 workDir = workDir,
                 startSeconds = startSeconds,
                 requestedDurationSeconds = durationSeconds,
@@ -483,7 +520,10 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             }.getOrElse { err ->
                 val msg = err.message?.takeIf { it.isNotBlank() }
                     ?: "No se pudo convertir el archivo a sticker."
-                _downloadsFeedback.value = false to msg
+                if (notifyDownloadsFeedback) {
+                    _downloadsFeedback.value = false to msg
+                }
+                _stickerFeedback.value = false to msg
                 return
             }
             val entry = StickerPackStore.addSticker(
@@ -497,7 +537,10 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             ).getOrElse { err ->
                 val msg = err.message?.takeIf { it.isNotBlank() }
                     ?: "No se pudo agregar el sticker al paquete."
-                _downloadsFeedback.value = false to msg
+                if (notifyDownloadsFeedback) {
+                    _downloadsFeedback.value = false to msg
+                }
+                _stickerFeedback.value = false to msg
                 return
             }
             _stickerPack.value = StickerPackStore.loadPack(app)
@@ -506,7 +549,9 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             } else {
                 "Sticker agregado a tu paquete de WhatsApp."
             }
-            _downloadsFeedback.value = true to label
+            if (notifyDownloadsFeedback) {
+                _downloadsFeedback.value = true to label
+            }
             _stickerFeedback.value = true to label
         } finally {
             workDir.deleteRecursively()

@@ -27,6 +27,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
@@ -36,7 +37,7 @@ import androidx.compose.material.icons.rounded.EmojiEmotions
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.KeyboardDoubleArrowRight
 import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material.icons.rounded.VolumeOff
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -102,6 +103,7 @@ fun DownloadScreen(
     onModeChange: (DownloadMode) -> Unit,
     onYoutubePlaylistChange: (Boolean) -> Unit,
     onWhatsAppStickerChange: (Boolean) -> Unit,
+    onPickVideoForSticker: () -> Unit,
     onStartDownload: () -> Unit,
     onCancelDownload: () -> Unit,
     onChooseFolder: () -> Unit,
@@ -368,7 +370,7 @@ fun DownloadScreen(
                         val (icon, accent) = when (mode) {
                             DownloadMode.VideoAndAudio -> Icons.Rounded.AutoAwesome to AccentAmber
                             DownloadMode.AudioOnly -> Icons.Rounded.MusicNote to AccentViolet
-                            DownloadMode.VideoOnly -> Icons.Rounded.VolumeOff to AccentCoral
+                            DownloadMode.VideoOnly -> Icons.AutoMirrored.Rounded.VolumeOff to AccentCoral
                         }
                         Row(
                             modifier = Modifier
@@ -434,11 +436,11 @@ fun DownloadScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Android-exclusive WhatsApp animated sticker with audio toggle
-            Row(
+            // Android-exclusive WhatsApp animated sticker with audio toggle + local file picker
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Start,
-                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Surface(
                     onClick = { onWhatsAppStickerChange(!asWhatsAppSticker) },
@@ -467,6 +469,37 @@ fun DownloadScreen(
                             fontWeight = if (asWhatsAppSticker) FontWeight.SemiBold else FontWeight.Normal,
                             fontFamily = FontFamily.Monospace,
                         )
+                    }
+                }
+
+                AnimatedVisibility(visible = asWhatsAppSticker) {
+                    Surface(
+                        onClick = onPickVideoForSticker,
+                        enabled = !isRunning && !isUpdating,
+                        shape = RoundedCornerShape(10.dp),
+                        color = SurfaceDark,
+                        border = BorderStroke(1.dp, BorderDark),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.VideoLibrary,
+                                contentDescription = null,
+                                tint = TextSecondary,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                text = "Elegir archivo",
+                                color = TextSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }

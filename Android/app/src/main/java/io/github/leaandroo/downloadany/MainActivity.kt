@@ -133,6 +133,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val pickVideoForStickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            if (activeDestination == AppDestination.Download) {
+                activeDestination = AppDestination.Stickers
+            }
+            viewModel.createStickerFromDevice(uri)
+        }
+    }
+
+    private fun launchStickerMediaPicker() {
+        runCatching {
+            pickVideoForStickerLauncher.launch(arrayOf("video/*", "image/gif"))
+        }.onFailure {
+            viewModel.setStickerFeedback(
+                false,
+                "No se pudo abrir el selector de archivos del dispositivo.",
+            )
+        }
+    }
+
     private val addStickerPackLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -183,7 +205,7 @@ class MainActivity : ComponentActivity() {
                 val stickerFeedback by viewModel.stickerFeedback.collectAsStateWithLifecycle()
                 val stickerBusy by viewModel.stickerBusy.collectAsStateWithLifecycle()
                 val stickerProgressText by viewModel.stickerProgressText.collectAsStateWithLifecycle()
-                val pendingDownloadTrim by viewModel.pendingDownloadTrim.collectAsStateWithLifecycle()
+                val pendingStickerTrim by viewModel.pendingStickerTrim.collectAsStateWithLifecycle()
                 val pendingVideoTrim by viewModel.pendingVideoTrim.collectAsStateWithLifecycle()
                 val pendingRenameFallback by viewModel.pendingRenameFallback.collectAsStateWithLifecycle()
                 val videoTrimBusy by viewModel.videoTrimBusy.collectAsStateWithLifecycle()
@@ -239,6 +261,7 @@ class MainActivity : ComponentActivity() {
                             },
                             onYoutubePlaylistChange = viewModel::setYoutubePlaylist,
                             onWhatsAppStickerChange = viewModel::setAsWhatsAppSticker,
+                            onPickVideoForSticker = ::launchStickerMediaPicker,
                             onStartDownload = viewModel::startDownload,
                             onCancelDownload = viewModel::cancelDownload,
                             onChooseFolder = { openFolderLauncher.launch(null) },
@@ -264,6 +287,7 @@ class MainActivity : ComponentActivity() {
                             pack = stickerPack,
                             feedback = stickerFeedback,
                             onAddToWhatsApp = ::exportStickerPackToWhatsApp,
+                            onPickFromDevice = ::launchStickerMediaPicker,
                             onRemoveSticker = viewModel::removeSticker,
                             onRenamePack = viewModel::renameStickerPack,
                             onDismissFeedback = viewModel::dismissStickerFeedback,
@@ -480,16 +504,16 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                val activeDownloadTrim = pendingDownloadTrim
-                if (activeDownloadTrim != null) {
+                val activeStickerTrim = pendingStickerTrim
+                if (activeStickerTrim != null) {
                     StickerTrimDialog(
-                        sourceUri = Uri.parse(activeDownloadTrim.item.uriString),
-                        durationMs = activeDownloadTrim.durationMs,
+                        sourceUri = activeStickerTrim.sourceUri,
+                        durationMs = activeStickerTrim.durationMs,
                         onConfirm = { startSec, durSec, _ ->
-                            viewModel.confirmDownloadStickerTrim(startSec, durSec)
+                            viewModel.confirmStickerTrim(startSec, durSec)
                         },
                         onDismiss = {
-                            viewModel.cancelDownloadStickerTrim()
+                            viewModel.cancelStickerTrim()
                         },
                     )
                 }
@@ -752,7 +776,7 @@ class MainActivity : ComponentActivity() {
                     completedStatus == null &&
                     !hasActiveErrorDialog &&
                     pendingVideoTrim == null &&
-                    pendingDownloadTrim == null &&
+                    pendingStickerTrim == null &&
                     pendingEngineTrim == null
                 ) {
                     val updateLines = buildList {
