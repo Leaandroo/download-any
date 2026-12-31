@@ -307,6 +307,10 @@ fn unique_temp_path(target: &Path) -> PathBuf {
     }
 }
 
+// `set_readonly(false)` is only used inside the `#[cfg(windows)]` block below, where it merely
+// clears the read-only attribute. On Unix it would make the file world-writable, so it is
+// never compiled there.
+#[allow(clippy::permissions_set_readonly_false)]
 fn finish_atomic_replace(tmp: &Path, target: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -373,4 +377,122 @@ fn make_executable(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn make_executable(_path: &Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn make_temp_dir(prefix: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "download-any-bundled-test-{prefix}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn build_test_bundle_gz(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(BUNDLE_MAGIC).unwrap();
+        enc.write_all(&(entries.len() as u32).to_le_bytes()).unwrap();
+        for (rel, kind, data) in entries {
+            let rel_bytes = rel.as_bytes();
+            enc.write_all(&(rel_bytes.len() as u32).to_le_bytes()).unwrap();
+            enc.write_all(rel_bytes).unwrap();
+            enc.write_all(&[*kind]).unwrap();
+            enc.write_all(&(data.len() as u64).to_le_bytes()).unwrap();
+            enc.write_all(data).unwrap();
+        }
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn is_valid_binary_checks_file_existence_and_minimum_size() {
+        let dir = make_temp_dir("valid-bin");
+        let missing = dir.join("missing.exe");
+        let tiny = dir.join("tiny.exe");
+        let valid = dir.join("valid.exe");
+        let subdir = dir.join("subdir");
+
+        fs::write(&tiny, vec![0u8; 512]).unwrap();
+        fs::write(&valid, vec![0x7fu8; 2048]).unwrap();
+        fs::create_dir_all(&subdir).unwrap();
+
+        assert!(!is_valid_binary(&missing));
+        assert!(!is_valid_binary(&tiny));
+        assert!(!is_valid_binary(&subdir));
+        assert!(is_valid_binary(&valid));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_raw_and_gzip_atomic_create_and_replace_targets() {
+        let dir = make_temp_dir("atomic-write");
+        let raw_target = dir.join("tool.bin");
+
+        write_raw_atomic(&raw_target, b"first-version").unwrap();
+        assert_eq!(fs::read(&raw_target).unwrap(), b"first-version");
+
+        write_raw_atomic(&raw_target, b"second-version-longer").unwrap();
+        assert_eq!(fs::read(&raw_target).unwrap(), b"second-version-longer");
+        assert!(!unique_temp_path(&raw_target).exists());
+
+        let gz_target = dir.join("decompressed.bin");
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(b"hello compressed payload").unwrap();
+        let compressed = enc.finish().unwrap();
+
+        write_gzip_atomic(&gz_target, &compressed).unwrap();
+        assert_eq!(fs::read(&gz_target).unwrap(), b"hello compressed payload");
+
+        // Corrupted gzip must fail and clean up its temp file
+        let bad_target = dir.join("bad.bin");
+        assert!(write_gzip_atomic(&bad_target, b"not-gzip-data").is_err());
+        assert!(!bad_target.exists());
+        assert!(!unique_temp_path(&bad_target).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_bundle_atomic_unpacks_files_and_rejects_corrupt_archives() {
+        let dir = make_temp_dir("bundle");
+        let final_dir = dir.join("ffmpeg-test");
+        let payload_bin = vec![0xABu8; 2048];
+        let payload_dll = b"shared-library-bytes".as_slice();
+        let gz = build_test_bundle_gz(&[
+            ("bin/ffmpeg.exe", KIND_EXEC, &payload_bin),
+            ("bin/avutil.dll", KIND_FILE, payload_dll),
+        ]);
+
+        extract_bundle_atomic(&dir, &final_dir, &gz).unwrap();
+        assert!(final_dir.join(BUNDLE_COMPLETE_MARKER).is_file());
+        assert_eq!(fs::read(final_dir.join("bin/ffmpeg.exe")).unwrap(), payload_bin);
+        assert_eq!(fs::read(final_dir.join("bin/avutil.dll")).unwrap(), payload_dll);
+
+        // Invalid magic header must fail cleanly without creating target
+        let mut bad_enc = GzEncoder::new(Vec::new(), Compression::fast());
+        bad_enc.write_all(b"BADMAGIC").unwrap();
+        let bad_gz = bad_enc.finish().unwrap();
+        let bad_final = dir.join("ffmpeg-bad");
+        assert!(extract_bundle_atomic(&dir, &bad_final, &bad_gz).is_err());
+        assert!(!bad_final.exists());
+
+        // Unknown entry kind must fail cleanly
+        let unknown_kind_gz = build_test_bundle_gz(&[("bin/weird", 99, b"data")]);
+        let bad_kind_dir = dir.join("ffmpeg-bad-kind");
+        assert!(extract_bundle_atomic(&dir, &bad_kind_dir, &unknown_kind_gz).is_err());
+        assert!(!bad_kind_dir.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

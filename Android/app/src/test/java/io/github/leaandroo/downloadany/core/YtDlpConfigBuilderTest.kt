@@ -488,4 +488,40 @@ class YtDlpConfigBuilderTest {
         val playlistItems = opts.filter { it.first == "--playlist-items" }
         assertEquals(listOf("--playlist-items" to "2"), playlistItems)
     }
+
+    @Test
+    fun buildsOptionsForAudioOnlySubtitlesSponsorBlockAndGifDetection() {
+        val audioOpts = YtDlpConfigBuilder.buildOptions(
+            url = "https://youtu.be/abc",
+            config = DownloadConfig(
+                mode = DownloadMode.AudioOnly,
+                audioFormat = AudioFormat.Flac,
+                rateLimit = "3M",
+                sponsorblockRemove = true,
+            ),
+            workDirPath = "/tmp/work",
+        )
+        assertTrue(audioOpts.any { it.first == "-x" })
+        assertTrue(audioOpts.any { it.first == "--audio-format" && it.second == "flac" })
+        assertTrue(audioOpts.any { it.first == "--limit-rate" && it.second == "3M" })
+        assertTrue(audioOpts.any { it.first == "--sponsorblock-remove" })
+
+        val subOpts = YtDlpConfigBuilder.buildOptions(
+            url = "https://youtu.be/abc",
+            config = DownloadConfig(
+                downloadSubtitles = true,
+                embedSubtitles = true,
+                subtitleLangs = "es,en",
+            ),
+            workDirPath = "/tmp/work",
+        )
+        assertTrue(subOpts.any { it.first == "--write-subs" })
+        assertTrue(subOpts.any { it.first == "--embed-subs" })
+        assertTrue(subOpts.any { it.first == "--sub-langs" && it.second == "es,en" })
+
+        assertTrue(YtDlpConfigBuilder.isDirectGifUrl("https://media.giphy.com/media/1/giphy.gif?cid=a"))
+        assertFalse(YtDlpConfigBuilder.isDirectGifUrl("https://youtu.be/abc"))
+        assertTrue(YtDlpConfigBuilder.isGifPageHost("https://tenor.com/view/cat-123"))
+        assertTrue(YtDlpConfigBuilder.isGifPageHost("https://giphy.com/gifs/abc-123"))
+    }
 }

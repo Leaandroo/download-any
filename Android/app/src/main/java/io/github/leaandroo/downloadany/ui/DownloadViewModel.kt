@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.leaandroo.downloadany.BuildConfig
+import io.github.leaandroo.downloadany.core.AutoDeleteAfter
 import io.github.leaandroo.downloadany.core.ChangelogParser
 import io.github.leaandroo.downloadany.core.ChangelogRelease
 import io.github.leaandroo.downloadany.core.ConfigStore
@@ -26,6 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.UUID
@@ -143,6 +145,18 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             updated.autoDeleteAfter.maxAgeMillis != null
         ) {
             refreshDownloads()
+        }
+    }
+
+    suspend fun previewExpiredManagedCount(period: AutoDeleteAfter): Int {
+        val maxAge = period.maxAgeMillis ?: return 0
+        val currentConfig = _config.value
+        return withContext(Dispatchers.IO) {
+            DownloadHistoryStore.countExpiredManaged(
+                context = getApplication(),
+                outputTreeUri = currentConfig.outputTreeUri,
+                maxAgeMillis = maxAge,
+            )
         }
     }
 

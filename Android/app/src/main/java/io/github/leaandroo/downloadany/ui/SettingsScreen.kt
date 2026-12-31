@@ -31,11 +31,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,10 +64,13 @@ import io.github.leaandroo.downloadany.core.AudioFormat
 import io.github.leaandroo.downloadany.core.AutoDeleteAfter
 import io.github.leaandroo.downloadany.core.CookiesManager
 import io.github.leaandroo.downloadany.core.DownloadConfig
+import io.github.leaandroo.downloadany.core.DownloadHistoryStore
 import io.github.leaandroo.downloadany.core.DownloadMode
 import io.github.leaandroo.downloadany.core.VideoContainer
 import io.github.leaandroo.downloadany.core.VideoQuality
 import io.github.leaandroo.downloadany.core.YtDlpConfigBuilder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import io.github.leaandroo.downloadany.ui.theme.AccentAmber
 import io.github.leaandroo.downloadany.ui.theme.BorderDark
 import io.github.leaandroo.downloadany.ui.theme.CardDark
@@ -107,7 +115,27 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     var activeTab by remember { mutableStateOf(SettingsTab.Format) }
+    var pendingAutoDeleteConfirm by remember { mutableStateOf<AutoDeleteAfter?>(null) }
+    var pendingAutoDeletePreviewCount by remember { mutableStateOf<Int?>(null) }
+    val appContext = LocalContext.current
     val isAudioOnly = config.mode == DownloadMode.AudioOnly
+
+    LaunchedEffect(pendingAutoDeleteConfirm, config.outputTreeUri) {
+        val period = pendingAutoDeleteConfirm
+        val maxAge = period?.maxAgeMillis
+        if (maxAge == null) {
+            pendingAutoDeletePreviewCount = null
+        } else {
+            pendingAutoDeletePreviewCount = null
+            pendingAutoDeletePreviewCount = withContext(Dispatchers.IO) {
+                DownloadHistoryStore.countExpiredManaged(
+                    context = appContext,
+                    outputTreeUri = config.outputTreeUri,
+                    maxAgeMillis = maxAge,
+                )
+            }
+        }
+    }
 
     Column(
         modifier = modifier
@@ -462,14 +490,20 @@ fun SettingsScreen(
                                 label = period.label,
                                 selected = config.autoDeleteAfter == period,
                                 onClick = {
-                                    onUpdateConfig { it.copy(autoDeleteAfter = period) }
+                                    if (period == config.autoDeleteAfter) return@PillOptionButton
+                                    if (period == AutoDeleteAfter.Never) {
+                                        pendingAutoDeleteConfirm = null
+                                        onUpdateConfig { it.copy(autoDeleteAfter = period) }
+                                    } else {
+                                        pendingAutoDeleteConfirm = period
+                                    }
                                 },
                             )
                         }
                     }
 
                     Text(
-                        text = "Borra automáticamente los archivos descargados por la app cuando superan el tiempo elegido.",
+                        text = "Borra solo los archivos descargados o recortados por Download Any cuando superan el tiempo elegido. Nunca borra archivos personales previos de tu carpeta.",
                         color = TextMuted,
                         fontSize = 12.sp,
                         lineHeight = 17.sp,
@@ -622,6 +656,108 @@ fun SettingsScreen(
         }
 
         Spacer(modifier = Modifier.height(12.dp))
+    }
+
+    pendingAutoDeleteConfirm?.let { period ->
+        val folderDisplay = if (config.outputTreeUri.isBlank()) {
+            "${config.outputFolderLabel}/DownloadAny"
+        } else {
+            config.outputFolderLabel
+        }
+        val previewCount = pendingAutoDeletePreviewCount
+
+        AlertDialog(
+            onDismissRequest = { pendingAutoDeleteConfirm = null },
+            containerColor = CardDark,
+            shape = RoundedCornerShape(16.dp),
+            title = {
+                Text(
+                    text = "Confirmar limpieza automática",
+                    color = TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 17.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "Al activar «${period.label}», se borrarán de forma permanente los archivos descargados o recortados por Download Any en «$folderDisplay» que superen ese tiempo.",
+                        color = TextSecondary,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                    )
+                    Text(
+                        text = "Nunca se borrarán otros archivos personales que ya estuvieran en tu carpeta.",
+                        color = TextMuted,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                    if (previewCount != null) {
+                        val hasExpired = previewCount > 0
+                        val previewText = when (previewCount) {
+                            0 -> "Por ahora no hay archivos vencidos para borrar en esta carpeta."
+                            1 -> "Se borrará ahora mismo 1 archivo descargado por la app que ya supera ese tiempo."
+                            else -> "Se borrarán ahora mismo $previewCount archivos descargados por la app que ya superan ese tiempo."
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (hasExpired) Color(0xFF1F1A10) else InputDark)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (hasExpired) Color(0xFF4A3B1C) else BorderDark,
+                                    shape = RoundedCornerShape(10.dp),
+                                )
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                        ) {
+                            Text(
+                                text = previewText,
+                                color = if (hasExpired) AccentAmber else TextMuted,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                            )
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingAutoDeleteConfirm = null },
+                ) {
+                    Text(
+                        text = "Cancelar",
+                        color = TextMuted,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingAutoDeleteConfirm = null
+                        onUpdateConfig { it.copy(autoDeleteAfter = period) }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = PillWhite,
+                        contentColor = OnPillWhite,
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text(
+                        text = "Activar limpieza",
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                    )
+                }
+            },
+        )
     }
 }
 

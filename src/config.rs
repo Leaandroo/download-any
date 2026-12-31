@@ -327,3 +327,131 @@ impl DownloadConfig {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_uses_expected_safe_defaults() {
+        let cfg = DownloadConfig::default();
+        assert_eq!(cfg.mode, DownloadMode::VideoAndAudio);
+        assert_eq!(cfg.quality, VideoQuality::P1080);
+        assert_eq!(cfg.video_container, VideoContainer::Mp4);
+        assert_eq!(cfg.audio_format, AudioFormat::Mp3);
+        assert_eq!(cfg.output_template, "%(title)s [%(id)s].%(ext)s");
+        assert!(cfg.embed_thumbnail);
+        assert!(cfg.embed_metadata);
+        assert!(cfg.no_playlist);
+        assert!(!cfg.download_subtitles);
+        assert!(!cfg.embed_subtitles);
+        assert!(!cfg.sponsorblock_remove);
+        assert_eq!(cfg.cookies_browser, CookiesBrowser::None);
+        assert!(cfg.cookies_file.is_empty());
+        assert_eq!(cfg.auto_delete_after, AutoDeleteAfter::Never);
+        assert!(!cfg.output_dir.trim().is_empty());
+    }
+
+    #[test]
+    fn enum_metadata_and_mappings_are_consistent() {
+        assert_eq!(DownloadMode::ALL.len(), 3);
+        assert_eq!(DownloadMode::VideoAndAudio.label(), "Auto");
+        assert_eq!(DownloadMode::AudioOnly.label(), "Audio");
+        assert_eq!(DownloadMode::VideoOnly.label(), "Sin audio");
+
+        assert_eq!(VideoQuality::Best.max_height(), None);
+        assert_eq!(VideoQuality::P2160.max_height(), Some(2160));
+        assert_eq!(VideoQuality::P1440.max_height(), Some(1440));
+        assert_eq!(VideoQuality::P1080.max_height(), Some(1080));
+        assert_eq!(VideoQuality::P720.max_height(), Some(720));
+        assert_eq!(VideoQuality::P480.max_height(), Some(480));
+
+        assert_eq!(VideoContainer::Auto.ext(), None);
+        assert_eq!(VideoContainer::Mp4.ext(), Some("mp4"));
+        assert_eq!(VideoContainer::Mkv.ext(), Some("mkv"));
+        assert_eq!(VideoContainer::Webm.ext(), Some("webm"));
+        assert_eq!(VideoContainer::Gif.ext(), Some("gif"));
+
+        assert_eq!(AudioFormat::Mp3.ytdlp_value(), "mp3");
+        assert_eq!(AudioFormat::M4a.ytdlp_value(), "m4a");
+        assert_eq!(AudioFormat::Opus.ytdlp_value(), "opus");
+        assert_eq!(AudioFormat::Flac.ytdlp_value(), "flac");
+        assert_eq!(AudioFormat::Wav.ytdlp_value(), "wav");
+
+        assert_eq!(AutoDeleteAfter::Never.max_age_secs(), None);
+        assert_eq!(AutoDeleteAfter::OneDay.max_age_secs(), Some(86_400));
+        assert_eq!(AutoDeleteAfter::OneWeek.max_age_secs(), Some(7 * 86_400));
+        assert_eq!(AutoDeleteAfter::OneMonth.max_age_secs(), Some(30 * 86_400));
+
+        assert_eq!(CookiesBrowser::ALL.len(), 8);
+        assert!(CookiesBrowser::ALL.iter().all(|b| !b.label().is_empty()));
+    }
+
+    #[test]
+    fn config_json_roundtrip_skips_no_playlist_and_accepts_legacy_json() {
+        let cfg = DownloadConfig {
+            mode: DownloadMode::AudioOnly,
+            quality: VideoQuality::P720,
+            video_container: VideoContainer::Mkv,
+            audio_format: AudioFormat::Flac,
+            output_dir: "/tmp/custom-downloads".to_string(),
+            no_playlist: false,
+            sponsorblock_remove: true,
+            auto_delete_after: AutoDeleteAfter::OneWeek,
+            last_seen_changelog_version: "0.5.3".to_string(),
+            ..Default::default()
+        };
+
+        let json = serde_json::to_string(&cfg).expect("serialize config");
+        assert!(
+            !json.contains("no_playlist"),
+            "no_playlist must be skipped on serialization so playlist mode resets per session"
+        );
+
+        let restored: DownloadConfig = serde_json::from_str(&json).expect("deserialize config");
+        assert_eq!(restored.mode, DownloadMode::AudioOnly);
+        assert_eq!(restored.audio_format, AudioFormat::Flac);
+        assert_eq!(restored.output_dir, "/tmp/custom-downloads");
+        assert!(restored.no_playlist, "no_playlist must default to true");
+        assert_eq!(restored.auto_delete_after, AutoDeleteAfter::OneWeek);
+        assert_eq!(restored.last_seen_changelog_version, "0.5.3");
+
+        // Legacy config JSON missing newer fields (`cookies_file`, `auto_delete_after`, `last_seen_changelog_version`)
+        let legacy_json = r#"{
+            "mode": "VideoAndAudio",
+            "quality": "P1080",
+            "video_container": "Mp4",
+            "audio_format": "Mp3",
+            "output_dir": "/tmp/legacy",
+            "output_template": "%(title)s.%(ext)s",
+            "download_subtitles": false,
+            "embed_subtitles": false,
+            "subtitle_langs": "es",
+            "embed_thumbnail": true,
+            "embed_metadata": true,
+            "sponsorblock_remove": false,
+            "cookies_browser": "None",
+            "rate_limit": "",
+            "extra_args": ""
+        }"#;
+        let legacy: DownloadConfig =
+            serde_json::from_str(legacy_json).expect("deserialize legacy config");
+        assert_eq!(legacy.output_dir, "/tmp/legacy");
+        assert!(legacy.cookies_file.is_empty());
+        assert_eq!(legacy.auto_delete_after, AutoDeleteAfter::Never);
+        assert!(legacy.last_seen_changelog_version.is_empty());
+        assert!(legacy.no_playlist);
+    }
+
+    #[test]
+    fn effective_output_dir_falls_back_when_blank() {
+        let mut cfg = DownloadConfig {
+            output_dir: "   ".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.effective_output_dir(), DownloadConfig::default_download_dir());
+
+        cfg.output_dir = "  /tmp/my-folder  ".to_string();
+        assert_eq!(cfg.effective_output_dir(), PathBuf::from("/tmp/my-folder"));
+    }
+}

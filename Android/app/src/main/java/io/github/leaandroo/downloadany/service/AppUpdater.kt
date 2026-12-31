@@ -2,6 +2,10 @@ package io.github.leaandroo.downloadany.service
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.content.pm.Signature
+import android.os.Build
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -12,6 +16,12 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+
+private const val DEFAULT_FALLBACK_RELEASE_URL =
+    "https://github.com/Leaandroo/download-any/releases/latest"
+
+private fun isValidSha256Hex(value: String): Boolean =
+    value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
 
 private fun parseNumericVersionParts(raw: String): List<Int>? {
     val trimmed = raw.trim()
@@ -88,7 +98,7 @@ fun parseSha256ForAsset(sumsText: String, assetName: String): String? {
         if (splitIndex <= 0) continue
 
         val hash = line.substring(0, splitIndex).trim()
-        if (hash.length != 64 || !hash.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+        if (!isValidSha256Hex(hash)) {
             continue
         }
 
@@ -105,6 +115,143 @@ fun parseSha256ForAsset(sumsText: String, assetName: String): String? {
     return null
 }
 
+internal fun requireHttpsUrl(urlString: String): URL {
+    val trimmed = urlString.trim()
+    if (trimmed.isEmpty() || trimmed != urlString || trimmed.any { it.code < 0x20 || it.code == 0x7F }) {
+        throw IOException("URL de actualización inválida o vacía.")
+    }
+    val parsed = URL(trimmed)
+    if (!parsed.protocol.equals("https", ignoreCase = true)) {
+        throw IOException("Se rechazó una URL no HTTPS para actualización: $trimmed")
+    }
+    if (parsed.host.isNullOrBlank()) {
+        throw IOException("La URL HTTPS de actualización no contiene un host válido: $trimmed")
+    }
+    if (!parsed.userInfo.isNullOrEmpty()) {
+        throw IOException("Se rechazó una URL de actualización con credenciales incrustadas.")
+    }
+    return parsed
+}
+
+internal fun sanitizeGitHubReleaseUrl(
+    rawUrl: String?,
+    fallback: String = DEFAULT_FALLBACK_RELEASE_URL,
+): String {
+    val candidate = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return fallback
+    val parsed = runCatching { requireHttpsUrl(candidate) }.getOrNull() ?: return fallback
+    return if (parsed.host.equals("github.com", ignoreCase = true) && parsed.port == -1) {
+        candidate
+    } else {
+        fallback
+    }
+}
+
+internal fun verifySha256FailClosed(
+    sumsText: String?,
+    assetName: String,
+    actualSha256: String,
+): Result<String> {
+    if (sumsText.isNullOrBlank()) {
+        return Result.failure(
+            IOException("SHA256SUMS.txt está ausente o vacío. Actualización cancelada por seguridad."),
+        )
+    }
+    val expectedSha = parseSha256ForAsset(sumsText, assetName)
+        ?: return Result.failure(
+            IOException("SHA256SUMS.txt no contiene el hash SHA-256 de $assetName. Actualización cancelada por seguridad."),
+        )
+
+    val normalizedActual = actualSha256.trim()
+    if (!isValidSha256Hex(normalizedActual)) {
+        return Result.failure(
+            IOException("El hash SHA-256 calculado para $assetName no es válido."),
+        )
+    }
+
+    val lowerActual = normalizedActual.lowercase(Locale.ROOT)
+    if (lowerActual != expectedSha) {
+        return Result.failure(
+            IOException(
+                "La verificación SHA-256 falló para $assetName (esperado $expectedSha, obtenido $lowerActual).",
+            ),
+        )
+    }
+
+    return Result.success(lowerActual)
+}
+
+internal data class ApkSigningIdentity(
+    val packageName: String?,
+    val currentSignerDigests: Set<String>,
+    val historySignerDigests: Set<String> = currentSignerDigests,
+    val hasMultipleSigners: Boolean = false,
+)
+
+internal fun verifyApkSigningIdentity(
+    expectedPackageName: String,
+    installed: ApkSigningIdentity,
+    archive: ApkSigningIdentity,
+): Result<Unit> {
+    if (expectedPackageName.isBlank()) {
+        return Result.failure(IOException("El nombre de paquete esperado no puede estar vacío."))
+    }
+    if (archive.packageName != expectedPackageName) {
+        return Result.failure(
+            IOException(
+                "El APK descargado pertenece a un paquete distinto (${archive.packageName ?: "desconocido"}).",
+            ),
+        )
+    }
+    if (installed.currentSignerDigests.isEmpty() || archive.currentSignerDigests.isEmpty()) {
+        return Result.failure(
+            IOException("No se pudieron verificar los certificados de firma del APK."),
+        )
+    }
+    if (installed.currentSignerDigests.any { !isValidSha256Hex(it.trim()) } ||
+        archive.currentSignerDigests.any { !isValidSha256Hex(it.trim()) }
+    ) {
+        return Result.failure(
+            IOException("Se detectó un certificado de firma con formato SHA-256 inválido."),
+        )
+    }
+
+    val installedCurrent = installed.currentSignerDigests
+        .map { it.trim().lowercase(Locale.ROOT) }
+        .toSet()
+    val archiveCurrent = archive.currentSignerDigests
+        .map { it.trim().lowercase(Locale.ROOT) }
+        .toSet()
+    val archiveHistory = archive.historySignerDigests
+        .mapNotNull { digest ->
+            val trimmed = digest.trim()
+            if (isValidSha256Hex(trimmed)) trimmed.lowercase(Locale.ROOT) else null
+        }
+        .toSet()
+
+    val isMultiSigner = installed.hasMultipleSigners ||
+        archive.hasMultipleSigners ||
+        installedCurrent.size > 1 ||
+        archiveCurrent.size > 1
+
+    if (isMultiSigner) {
+        return if (archiveCurrent == installedCurrent) {
+            Result.success(Unit)
+        } else {
+            Result.failure(
+                IOException("El conjunto de firmas digitales del APK descargado no coincide con la app instalada."),
+            )
+        }
+    }
+
+    if (archiveCurrent == installedCurrent || installedCurrent.single() in archiveHistory) {
+        return Result.success(Unit)
+    }
+
+    return Result.failure(
+        IOException("La firma digital del APK descargado no coincide con la app instalada."),
+    )
+}
+
 sealed class AppUpdateCheckResult {
     data object UpToDate : AppUpdateCheckResult()
     data class ApkDownloaded(val version: String, val apkPath: String) : AppUpdateCheckResult()
@@ -115,8 +262,7 @@ object AppUpdater {
 
     private const val LATEST_RELEASE_URL =
         "https://api.github.com/repos/Leaandroo/download-any/releases/latest"
-    private const val FALLBACK_RELEASE_URL =
-        "https://github.com/Leaandroo/download-any/releases/latest"
+    private const val FALLBACK_RELEASE_URL = DEFAULT_FALLBACK_RELEASE_URL
     private const val USER_AGENT = "download-any-android"
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 60_000
@@ -159,7 +305,10 @@ object AppUpdater {
         )
         val releaseJson = JSONObject(responseText)
         val tagName = releaseJson.optString("tag_name").trim()
-        val htmlUrl = releaseJson.optString("html_url").trim().ifEmpty { FALLBACK_RELEASE_URL }
+        val htmlUrl = sanitizeGitHubReleaseUrl(
+            rawUrl = releaseJson.optString("html_url"),
+            fallback = FALLBACK_RELEASE_URL,
+        )
 
         if (tagName.isEmpty()) {
             throw IOException("GitHub no devolvió un número de versión válido.")
@@ -196,6 +345,26 @@ object AppUpdater {
             )
         }
 
+        val shaAsset = assets.firstOrNull {
+            it.name.equals("SHA256SUMS.txt", ignoreCase = true)
+        } ?: throw IOException(
+            "La release $tagName no incluye SHA256SUMS.txt. Actualización cancelada por seguridad.",
+        )
+
+        requireHttpsUrl(shaAsset.downloadUrl)
+        requireHttpsUrl(chosenApk.downloadUrl)
+
+        onLog("Descargando SHA256SUMS.txt para verificar integridad...")
+        val sumsText = fetchText(
+            urlString = shaAsset.downloadUrl,
+            acceptHeader = "text/plain",
+        )
+        if (parseSha256ForAsset(sumsText, chosenApk.name) == null) {
+            throw IOException(
+                "SHA256SUMS.txt no contiene el hash SHA-256 de ${chosenApk.name}. Actualización cancelada por seguridad.",
+            )
+        }
+
         val updatesDir = File(context.cacheDir, "updates")
         if (!updatesDir.exists() && !updatesDir.mkdirs()) {
             throw IOException("No se pudo crear la carpeta temporal de actualizaciones.")
@@ -212,27 +381,14 @@ object AppUpdater {
         try {
             downloadToFile(chosenApk.downloadUrl, apkFile)
 
-            val shaAsset = assets.firstOrNull {
-                it.name.equals("SHA256SUMS.txt", ignoreCase = true)
-            }
-            if (shaAsset != null) {
-                onLog("Verificando integridad SHA-256...")
-                val sumsText = fetchText(
-                    urlString = shaAsset.downloadUrl,
-                    acceptHeader = "text/plain",
-                )
-                val expectedSha = parseSha256ForAsset(sumsText, chosenApk.name)
-                if (expectedSha != null) {
-                    val actualSha = computeSha256(apkFile)
-                    if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                        apkFile.delete()
-                        throw IOException(
-                            "La verificación SHA-256 falló para ${chosenApk.name}.",
-                        )
-                    }
-                    onLog("Integridad SHA-256 verificada correctamente.")
-                }
-            }
+            onLog("Verificando integridad SHA-256...")
+            val actualSha = computeSha256(apkFile)
+            verifySha256FailClosed(sumsText, chosenApk.name, actualSha).getOrThrow()
+            onLog("Integridad SHA-256 verificada correctamente.")
+
+            onLog("Verificando firma digital del APK...")
+            verifyDownloadedApkSignature(context, apkFile)
+            onLog("Firma digital del APK verificada correctamente.")
         } catch (e: Exception) {
             apkFile.delete()
             throw e
@@ -243,6 +399,125 @@ object AppUpdater {
             version = tagName,
             apkPath = apkFile.absolutePath,
         )
+    }
+
+    private fun verifyDownloadedApkSignature(context: Context, apkFile: File) {
+        val packageManager = context.packageManager
+        val expectedPackage = context.packageName
+        val installedInfo = getPackageSigningInfo(packageManager, expectedPackage)
+        val archiveInfo = getArchiveSigningInfo(packageManager, apkFile.absolutePath)
+            ?: run {
+                apkFile.delete()
+                throw IOException(
+                    "El APK descargado no coincide con el paquete o la firma digital oficial de Download Any.",
+                )
+            }
+
+        val verification = verifyApkSigningIdentity(
+            expectedPackageName = expectedPackage,
+            installed = extractSigningIdentity(installedInfo),
+            archive = extractSigningIdentity(archiveInfo),
+        )
+        if (verification.isFailure) {
+            apkFile.delete()
+            throw IOException(
+                "El APK descargado no coincide con el paquete o la firma digital oficial de Download Any.",
+                verification.exceptionOrNull(),
+            )
+        }
+    }
+
+    private fun getPackageSigningInfo(
+        packageManager: PackageManager,
+        packageName: String,
+    ): PackageInfo =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(
+                packageName,
+                PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()),
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
+        }
+
+    private fun getArchiveSigningInfo(
+        packageManager: PackageManager,
+        apkPath: String,
+    ): PackageInfo? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageArchiveInfo(
+                apkPath,
+                PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()),
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNING_CERTIFICATES)
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNATURES)
+        }
+
+    private fun extractSigningIdentity(packageInfo: PackageInfo): ApkSigningIdentity {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = packageInfo.signingInfo
+            if (signingInfo != null) {
+                if (signingInfo.hasMultipleSigners()) {
+                    val current = signingInfo.apkContentsSigners
+                        .orEmpty()
+                        .map(::sha256SignatureDigest)
+                        .toSet()
+                    return ApkSigningIdentity(
+                        packageName = packageInfo.packageName,
+                        currentSignerDigests = current,
+                        historySignerDigests = current,
+                        hasMultipleSigners = true,
+                    )
+                } else {
+                    val current = signingInfo.apkContentsSigners
+                        .orEmpty()
+                        .map(::sha256SignatureDigest)
+                        .toSet()
+                    val history = signingInfo.signingCertificateHistory
+                        .orEmpty()
+                        .map(::sha256SignatureDigest)
+                        .toSet()
+                        .ifEmpty { current }
+                    return ApkSigningIdentity(
+                        packageName = packageInfo.packageName,
+                        currentSignerDigests = current,
+                        historySignerDigests = history,
+                        hasMultipleSigners = false,
+                    )
+                }
+            }
+            return ApkSigningIdentity(
+                packageName = packageInfo.packageName,
+                currentSignerDigests = emptySet(),
+                historySignerDigests = emptySet(),
+                hasMultipleSigners = false,
+            )
+        }
+
+        @Suppress("DEPRECATION")
+        val legacyDigests = packageInfo.signatures
+            .orEmpty()
+            .map(::sha256SignatureDigest)
+            .toSet()
+        return ApkSigningIdentity(
+            packageName = packageInfo.packageName,
+            currentSignerDigests = legacyDigests,
+            historySignerDigests = legacyDigests,
+            hasMultipleSigners = legacyDigests.size > 1,
+        )
+    }
+
+    private fun sha256SignatureDigest(signature: Signature): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(signature.toByteArray())
+        return digest.joinToString("") { "%02x".format(Locale.ROOT, it) }
     }
 
     fun createInstallIntent(context: Context, apkPath: String): Intent {
@@ -265,7 +540,8 @@ object AppUpdater {
         connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
         readTimeoutMs: Int = READ_TIMEOUT_MS,
     ): HttpURLConnection {
-        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+        val validatedUrl = requireHttpsUrl(urlString)
+        val conn = (validatedUrl.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
@@ -287,6 +563,9 @@ object AppUpdater {
         val conn = openConnection(urlString, acceptHeader, connectTimeoutMs, readTimeoutMs)
         try {
             val code = conn.responseCode
+            if (!conn.url.protocol.equals("https", ignoreCase = true)) {
+                throw IOException("Se rechazó una redirección no HTTPS al consultar actualizaciones.")
+            }
             if (code !in 200..299) {
                 throw IOException("Error HTTP $code al consultar actualizaciones.")
             }
@@ -300,6 +579,9 @@ object AppUpdater {
         val conn = openConnection(urlString, "application/octet-stream")
         try {
             val code = conn.responseCode
+            if (!conn.url.protocol.equals("https", ignoreCase = true)) {
+                throw IOException("Se rechazó una redirección no HTTPS al descargar el APK.")
+            }
             if (code !in 200..299) {
                 throw IOException("Error HTTP $code al descargar el APK.")
             }
@@ -323,6 +605,6 @@ object AppUpdater {
                 digest.update(buffer, 0, read)
             }
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        return digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
     }
 }

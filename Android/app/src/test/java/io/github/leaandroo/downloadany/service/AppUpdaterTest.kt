@@ -97,4 +97,214 @@ class AppUpdaterTest {
         assertFalse(isNewerYtDlpVersion("", "2026.03.13"))
         assertFalse(isNewerYtDlpVersion("2026.03.13", "invalid"))
     }
+
+    @Test
+    fun requireHttpsUrl_acceptsHttpsAndRejectsInvalidSchemes() {
+        val valid = requireHttpsUrl("https://github.com/Leaandroo/download-any/releases/latest")
+        assertEquals("https", valid.protocol)
+        assertEquals("github.com", valid.host)
+
+        val invalidUrls = listOf(
+            "http://github.com/Leaandroo/download-any",
+            "file:///etc/passwd",
+            "ftp://example.com/app.apk",
+            "",
+            "   ",
+            " https://github.com/foo",
+            "not a url",
+            "https://user:pass@github.com/foo",
+        )
+        for (bad in invalidUrls) {
+            assertTrue("Expected failure for '$bad'", runCatching { requireHttpsUrl(bad) }.isFailure)
+        }
+
+        assertEquals(
+            "https://github.com/Leaandroo/download-any/releases/tag/v1.0.0",
+            sanitizeGitHubReleaseUrl("https://github.com/Leaandroo/download-any/releases/tag/v1.0.0"),
+        )
+        assertEquals(
+            "https://github.com/Leaandroo/download-any/releases/latest",
+            sanitizeGitHubReleaseUrl("http://github.com/Leaandroo/download-any"),
+        )
+        assertEquals(
+            "https://github.com/Leaandroo/download-any/releases/latest",
+            sanitizeGitHubReleaseUrl("https://evil.example/releases"),
+        )
+        assertEquals(
+            "https://github.com/Leaandroo/download-any/releases/latest",
+            sanitizeGitHubReleaseUrl(null),
+        )
+    }
+
+    @Test
+    fun verifySha256FailClosed_enforcesPresenceAndMatch() {
+        val validHash = "0123456789abcdef".repeat(4)
+        val otherHash = "fedcba9876543210".repeat(4)
+        val sums = """
+            $validHash  download-any-android.apk
+            $otherHash  download-any-linux-x86_64
+        """.trimIndent()
+
+        // Missing or blank sums -> fail closed
+        assertTrue(verifySha256FailClosed(null, "download-any-android.apk", validHash).isFailure)
+        assertTrue(verifySha256FailClosed("   ", "download-any-android.apk", validHash).isFailure)
+
+        // Missing asset entry -> fail closed
+        assertTrue(verifySha256FailClosed(sums, "missing.apk", validHash).isFailure)
+
+        // Hash mismatch -> fail closed
+        assertTrue(verifySha256FailClosed(sums, "download-any-android.apk", otherHash).isFailure)
+
+        // Malformed actual hash -> fail closed
+        assertTrue(verifySha256FailClosed(sums, "download-any-android.apk", "not-hex").isFailure)
+        assertTrue(verifySha256FailClosed(sums, "download-any-android.apk", "").isFailure)
+
+        // Matching hash (case-insensitive) -> succeeds with normalized lowercase hash
+        val okLower = verifySha256FailClosed(sums, "download-any-android.apk", validHash)
+        assertTrue(okLower.isSuccess)
+        assertEquals(validHash, okLower.getOrNull())
+
+        val okUpper = verifySha256FailClosed(sums, "download-any-android.apk", validHash.uppercase())
+        assertTrue(okUpper.isSuccess)
+        assertEquals(validHash, okUpper.getOrNull())
+    }
+
+    @Test
+    fun verifyApkSigningIdentity_enforcesPackageAndSignerRules() {
+        val pkg = "io.github.leaandroo.downloadany"
+        val certA = "a".repeat(64)
+        val certB = "b".repeat(64)
+        val certC = "c".repeat(64)
+
+        val installedSingle = ApkSigningIdentity(
+            packageName = pkg,
+            currentSignerDigests = setOf(certA),
+        )
+
+        // Matching single signer (case-insensitive)
+        assertTrue(
+            verifyApkSigningIdentity(
+                expectedPackageName = pkg,
+                installed = installedSingle,
+                archive = ApkSigningIdentity(
+                    packageName = pkg,
+                    currentSignerDigests = setOf(certA.uppercase()),
+                ),
+            ).isSuccess,
+        )
+
+        // Mismatched single signer
+        assertTrue(
+            verifyApkSigningIdentity(
+                expectedPackageName = pkg,
+                installed = installedSingle,
+                archive = ApkSigningIdentity(
+                    packageName = pkg,
+                    currentSignerDigests = setOf(certB),
+                ),
+            ).isFailure,
+        )
+
+        // Wrong or null package name
+        assertTrue(
+            verifyApkSigningIdentity(
+                expectedPackageName = pkg,
+                installed = installedSingle,
+                archive = ApkSigningIdentity(
+                    packageName = "com.evil.impostor",
+                    currentSignerDigests = setOf(certA),
+                ),
+            ).isFailure,
+        )
+        assertTrue(
+            verifyApkSigningIdentity(
+                expectedPackageName = pkg,
+                installed = installedSingle,
+                archive = ApkSigningIdentity(
+                    packageName = null,
+                    currentSignerDigests = setOf(certA),
+                ),
+            ).isFailure,
+        )
+        assertTrue(
+            verifyApkSigningIdentity(
+                expectedPackageName = "   ",
+                installed = installedSingle,
+                archive = installedSingle,
+            ).isFailure,
+        )
+
+        // Empty installed or archive signers
+        assertTrue(
+            verifyApkSigningIdentity(
+                expectedPackageName = pkg,
+                installed = ApkSigningIdentity(pkg, emptySet()),
+                archive = installedSingle,
+            ).isFailure,
+        )
+        assertTrue(
+            verifyApkSigningIdentity(
+                expectedPackageName = pkg,
+                installed = installedSingle,
+                archive = ApkSigningIdentity(pkg, emptySet()),
+            ).isFailure,
+        )
+
+        // Valid Android v3 key-rotation lineage (archive signed with certB, history includes certA)
+        assertTrue(
+            verifyApkSigningIdentity(
+                expectedPackageName = pkg,
+                installed = installedSingle,
+                archive = ApkSigningIdentity(
+                    packageName = pkg,
+                    currentSignerDigests = setOf(certB),
+                    historySignerDigests = setOf(certA.uppercase(), certB),
+                    hasMultipleSigners = false,
+                ),
+            ).isSuccess,
+        )
+
+        // Multi-signer exact match succeeds
+        val installedMulti = ApkSigningIdentity(
+            packageName = pkg,
+            currentSignerDigests = setOf(certA, certB),
+            hasMultipleSigners = true,
+        )
+        assertTrue(
+            verifyApkSigningIdentity(
+                expectedPackageName = pkg,
+                installed = installedMulti,
+                archive = ApkSigningIdentity(
+                    packageName = pkg,
+                    currentSignerDigests = setOf(certB.uppercase(), certA),
+                    hasMultipleSigners = true,
+                ),
+            ).isSuccess,
+        )
+
+        // Multi-signer partial match fails
+        assertTrue(
+            verifyApkSigningIdentity(
+                expectedPackageName = pkg,
+                installed = installedMulti,
+                archive = ApkSigningIdentity(
+                    packageName = pkg,
+                    currentSignerDigests = setOf(certA, certC),
+                    hasMultipleSigners = true,
+                ),
+            ).isFailure,
+        )
+        assertTrue(
+            verifyApkSigningIdentity(
+                expectedPackageName = pkg,
+                installed = installedMulti,
+                archive = ApkSigningIdentity(
+                    packageName = pkg,
+                    currentSignerDigests = setOf(certA),
+                    historySignerDigests = setOf(certA, certB),
+                    hasMultipleSigners = false,
+                ),
+            ).isFailure,
+        )
+    }
 }

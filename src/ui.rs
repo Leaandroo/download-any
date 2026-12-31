@@ -5,8 +5,9 @@ use crate::config::{
     VideoQuality,
 };
 use crate::history::{
-    DownloadItem, cleanup_expired_downloads_in_dir, delete_download, format_file_size,
-    list_downloads_in_dir, open_downloaded_file, rename_download,
+    DownloadItem, cleanup_expired_downloads_in_dir, count_expired_managed_downloads_in_dir,
+    delete_download, format_file_size, list_downloads_in_dir, open_downloaded_file,
+    register_managed_download, rename_download,
 };
 use crate::utils::{is_gif_path, open_path_in_os};
 use crate::ytdlp::{
@@ -194,6 +195,10 @@ pub struct DownloadAnyApp {
 
     // Video trim modal
     trim_modal: Option<VideoTrimState>,
+
+    // Auto-delete confirmation modal
+    pending_auto_delete_confirm: Option<AutoDeleteAfter>,
+    pending_auto_delete_preview_count: usize,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -400,6 +405,8 @@ impl DownloadAnyApp {
             downloads_feedback: None,
             whats_new_modal,
             trim_modal: None,
+            pending_auto_delete_confirm: None,
+            pending_auto_delete_preview_count: 0,
             _subscriptions: vec![url_sub, tpl_sub, rename_sub],
         }
     }
@@ -790,6 +797,7 @@ impl DownloadAnyApp {
             |app, res, cx| {
                 match res {
                     Ok(out_path) => {
+                        register_managed_download(&out_path);
                         let saved_name = out_path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -1146,6 +1154,7 @@ impl DownloadAnyApp {
                                     app.push_log(line);
                                 }
                                 DownloadEvent::FileSaved(path) => {
+                                    register_managed_download(&path);
                                     app.last_saved_files.push(path);
                                     app.reload_downloads();
                                     app.ensure_download_thumbnails(cx);
@@ -2569,11 +2578,26 @@ impl DownloadAnyApp {
                             selected,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.config.auto_delete_after = period;
-                            this.config.save();
-                            this.run_auto_delete_if_enabled();
-                            this.reload_downloads();
-                            cx.notify();
+                            this.sync_inputs_to_config(cx);
+                            if period == this.config.auto_delete_after {
+                                cx.notify();
+                                return;
+                            }
+                            if period == AutoDeleteAfter::Never {
+                                this.config.auto_delete_after = period;
+                                this.config.save();
+                                this.pending_auto_delete_confirm = None;
+                                this.pending_auto_delete_preview_count = 0;
+                                cx.notify();
+                            } else {
+                                let dir = this.config.effective_output_dir();
+                                let preview_count = period.max_age_secs().map_or(0, |max_age| {
+                                    count_expired_managed_downloads_in_dir(&dir, max_age)
+                                });
+                                this.pending_auto_delete_preview_count = preview_count;
+                                this.pending_auto_delete_confirm = Some(period);
+                                cx.notify();
+                            }
                         }))
                     }),
                 );
@@ -2694,7 +2718,7 @@ impl DownloadAnyApp {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(0x7c7c7c))
-                                    .child("Borra automáticamente los archivos descargados por la app cuando superan el tiempo elegido."),
+                                    .child("Borra solo los archivos descargados o recortados por Download Any cuando superan el tiempo elegido. Nunca borra archivos personales previos de tu carpeta."),
                             ),
                     )
             }
@@ -5292,6 +5316,185 @@ impl DownloadAnyApp {
                     ),
             )
     }
+
+    fn render_auto_delete_confirm_modal(
+        &self,
+        period: AutoDeleteAfter,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let target_dir = self.config.effective_output_dir();
+        let dir_display = target_dir.display().to_string();
+        let count = self.pending_auto_delete_preview_count;
+        let preview_text = match count {
+            0 => "Por ahora no hay archivos vencidos para borrar en esta carpeta.".to_string(),
+            1 => "Se borrará ahora mismo 1 archivo descargado por la app que ya supera ese tiempo."
+                .to_string(),
+            n => format!(
+                "Se borrarán ahora mismo {n} archivos descargados por la app que ya superan ese tiempo."
+            ),
+        };
+        let period_label = period.label();
+
+        div()
+            .id("auto-delete-confirm-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x000000cc))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.pending_auto_delete_confirm = None;
+                this.pending_auto_delete_preview_count = 0;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("auto-delete-confirm-card")
+                    .w_full()
+                    .max_w(px(500.0))
+                    .rounded_2xl()
+                    .bg(rgb(0x111111))
+                    .border_1()
+                    .border_color(rgb(0x2a2a2a))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3p5()
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xf5f5f5))
+                                    .child("Confirmar limpieza automática"),
+                            )
+                            .child(
+                                div()
+                                    .id("auto-delete-confirm-close-x")
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded_lg()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0x222222)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_auto_delete_confirm = None;
+                                        this.pending_auto_delete_preview_count = 0;
+                                        cx.notify();
+                                    }))
+                                    .child(svg_icon(ICON_X, 14.0, rgb(0x9a9a9a))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(0xd8d8d8))
+                            .child(format!(
+                                "Al activar «{period_label}», Download Any borrará de forma permanente los archivos descargados o recortados por la app que superen ese tiempo en:"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(rgb(0x0a0a0a))
+                            .border_1()
+                            .border_color(rgb(0x222222))
+                            .font_family(MONO_FONT)
+                            .text_xs()
+                            .text_color(rgb(0xc8c8c8))
+                            .child(dir_display),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x9a9a9a))
+                            .child("Nunca se borrarán otros archivos personales que ya estuvieran en esa carpeta."),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px_3p5()
+                            .py_2p5()
+                            .rounded_xl()
+                            .bg(if count > 0 { rgb(0x1f1a10) } else { rgb(0x161616) })
+                            .border_1()
+                            .border_color(if count > 0 { rgb(0x4a3b1c) } else { rgb(0x262626) })
+                            .text_xs()
+                            .text_color(if count > 0 { rgb(0xf5b942) } else { rgb(0xb8b8b8) })
+                            .child(preview_text),
+                    )
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("auto-delete-confirm-cancel-btn")
+                                    .px_3p5()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .cursor_pointer()
+                                    .bg(rgb(0x181818))
+                                    .border_1()
+                                    .border_color(rgb(0x2c2c2c))
+                                    .hover(|s| s.bg(rgb(0x242424)))
+                                    .font_family(MONO_FONT)
+                                    .text_xs()
+                                    .text_color(rgb(0xc8c8c8))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_auto_delete_confirm = None;
+                                        this.pending_auto_delete_preview_count = 0;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancelar"),
+                            )
+                            .child(
+                                div()
+                                    .id("auto-delete-confirm-ok-btn")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .cursor_pointer()
+                                    .bg(rgb(0xf2f2f2))
+                                    .hover(|s| s.bg(rgb(0xffffff)))
+                                    .font_family(MONO_FONT)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0a0a0a))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.config.auto_delete_after = period;
+                                        this.config.save();
+                                        this.pending_auto_delete_confirm = None;
+                                        this.pending_auto_delete_preview_count = 0;
+                                        this.run_auto_delete_if_enabled();
+                                        this.reload_downloads();
+                                        cx.notify();
+                                    }))
+                                    .child("Activar limpieza"),
+                            ),
+                    ),
+            )
+    }
 }
 
 fn trim_drag_handle(
@@ -5439,6 +5642,7 @@ impl Render for DownloadAnyApp {
                     && self.whats_new_modal.is_none()
                     && !show_download_modal
                     && self.trim_modal.is_none()
+                    && self.pending_auto_delete_confirm.is_none()
             })
             .cloned();
 
@@ -5468,6 +5672,9 @@ impl Render for DownloadAnyApp {
             })
             .when_some(self.trim_modal.as_ref(), |root, trim| {
                 root.child(self.render_trim_modal(trim, cx))
+            })
+            .when_some(self.pending_auto_delete_confirm, |root, period| {
+                root.child(self.render_auto_delete_confirm_modal(period, cx))
             })
             .when(show_download_modal, |root| {
                 root.child(self.render_download_modal(cx))

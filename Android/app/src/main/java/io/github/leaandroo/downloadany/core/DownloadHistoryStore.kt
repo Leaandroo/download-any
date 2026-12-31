@@ -12,7 +12,10 @@ import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import java.io.File
+import java.io.FileOutputStream
+import java.net.URI
 import java.util.Locale
+import java.util.UUID
 
 data class DownloadHistoryItem(
     val id: String,
@@ -24,16 +27,492 @@ data class DownloadHistoryItem(
 )
 
 /**
- * Lists and manages media files directly from the user's selected downloads folder
- * (either the SAF folder chosen in Settings, or `Download/DownloadAny` by default)
- * without maintaining a separate local history registry.
+ * Lists and manages media files from the user's selected downloads folder
+ * (either the SAF folder chosen in Settings, or `Download/DownloadAny` by default),
+ * while maintaining a persistent, fail-closed manifest (`managed_downloads.json`)
+ * of app-owned files so auto-delete never removes pre-existing personal files.
  */
 object DownloadHistoryStore {
 
     private const val MAX_ITEMS = 500
     internal const val DOWNLOADS_SUBFOLDER = "DownloadAny"
+    private const val MANAGED_MANIFEST_FILE_NAME = "managed_downloads.json"
+    private const val MANIFEST_VERSION = 1
 
     private val lock = Any()
+
+    internal data class ManagedDownloadEntry(
+        val key: String,
+        val uriString: String,
+        val recordedAtMillis: Long,
+    )
+
+    private sealed class ManifestLoadResult {
+        data class Loaded(val entries: LinkedHashMap<String, ManagedDownloadEntry>) : ManifestLoadResult()
+        data object Missing : ManifestLoadResult()
+        data object Corrupt : ManifestLoadResult()
+    }
+
+    private object JsonNull
+
+    private class SimpleJsonParser(private val input: String) {
+        private var pos = 0
+
+        fun parseRoot(): Any? {
+            val value = parseValue() ?: return null
+            skipWhitespace()
+            return if (pos == input.length) value else null
+        }
+
+        private fun skipWhitespace() {
+            while (pos < input.length) {
+                when (input[pos]) {
+                    ' ', '\t', '\r', '\n' -> pos++
+                    else -> return
+                }
+            }
+        }
+
+        private fun parseValue(): Any? {
+            skipWhitespace()
+            if (pos >= input.length) return null
+            return when (input[pos]) {
+                '{' -> parseObject()
+                '[' -> parseArray()
+                '"' -> parseString()
+                '-', in '0'..'9' -> parseNumber()
+                't' -> if (input.startsWith("true", pos)) {
+                    pos += 4
+                    true
+                } else {
+                    null
+                }
+                'f' -> if (input.startsWith("false", pos)) {
+                    pos += 5
+                    false
+                } else {
+                    null
+                }
+                'n' -> if (input.startsWith("null", pos)) {
+                    pos += 4
+                    JsonNull
+                } else {
+                    null
+                }
+                else -> null
+            }
+        }
+
+        private fun parseObject(): Map<String, Any>? {
+            if (pos >= input.length || input[pos] != '{') return null
+            pos++
+            skipWhitespace()
+            val map = LinkedHashMap<String, Any>()
+            if (pos < input.length && input[pos] == '}') {
+                pos++
+                return map
+            }
+            while (true) {
+                skipWhitespace()
+                val key = parseString() ?: return null
+                skipWhitespace()
+                if (pos >= input.length || input[pos] != ':') return null
+                pos++
+                val value = parseValue() ?: return null
+                map[key] = value
+                skipWhitespace()
+                if (pos >= input.length) return null
+                when (input[pos]) {
+                    ',' -> pos++
+                    '}' -> {
+                        pos++
+                        return map
+                    }
+                    else -> return null
+                }
+            }
+        }
+
+        private fun parseArray(): List<Any>? {
+            if (pos >= input.length || input[pos] != '[') return null
+            pos++
+            skipWhitespace()
+            val list = ArrayList<Any>()
+            if (pos < input.length && input[pos] == ']') {
+                pos++
+                return list
+            }
+            while (true) {
+                val value = parseValue() ?: return null
+                list.add(value)
+                skipWhitespace()
+                if (pos >= input.length) return null
+                when (input[pos]) {
+                    ',' -> pos++
+                    ']' -> {
+                        pos++
+                        return list
+                    }
+                    else -> return null
+                }
+            }
+        }
+
+        private fun parseString(): String? {
+            if (pos >= input.length || input[pos] != '"') return null
+            pos++
+            val sb = StringBuilder()
+            while (pos < input.length) {
+                val ch = input[pos++]
+                when {
+                    ch == '"' -> return sb.toString()
+                    ch.code < 0x20 -> return null
+                    ch == '\\' -> {
+                        if (pos >= input.length) return null
+                        when (input[pos++]) {
+                            '"' -> sb.append('"')
+                            '\\' -> sb.append('\\')
+                            '/' -> sb.append('/')
+                            'b' -> sb.append('\b')
+                            'f' -> sb.append('\u000C')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            'u' -> {
+                                if (pos + 4 > input.length) return null
+                                val hex = input.substring(pos, pos + 4)
+                                val code = hex.toIntOrNull(16) ?: return null
+                                pos += 4
+                                sb.append(code.toChar())
+                            }
+                            else -> return null
+                        }
+                    }
+                    else -> sb.append(ch)
+                }
+            }
+            return null
+        }
+
+        private fun parseNumber(): Number? {
+            val start = pos
+            if (pos < input.length && input[pos] == '-') pos++
+            if (pos >= input.length) return null
+            if (input[pos] == '0') {
+                pos++
+            } else if (input[pos] in '1'..'9') {
+                while (pos < input.length && input[pos] in '0'..'9') pos++
+            } else {
+                return null
+            }
+
+            var isFloat = false
+            if (pos < input.length && input[pos] == '.') {
+                isFloat = true
+                pos++
+                val fracStart = pos
+                while (pos < input.length && input[pos] in '0'..'9') pos++
+                if (pos == fracStart) return null
+            }
+            if (pos < input.length && (input[pos] == 'e' || input[pos] == 'E')) {
+                isFloat = true
+                pos++
+                if (pos < input.length && (input[pos] == '+' || input[pos] == '-')) pos++
+                val expStart = pos
+                while (pos < input.length && input[pos] in '0'..'9') pos++
+                if (pos == expStart) return null
+            }
+
+            val raw = input.substring(start, pos)
+            return if (isFloat) raw.toDoubleOrNull() else raw.toLongOrNull()
+        }
+    }
+
+    private fun escapeJsonString(value: String): String = buildString(value.length + 8) {
+        append('"')
+        for (ch in value) {
+            when (ch) {
+                '"' -> append("\\\"")
+                '\\' -> append("\\\\")
+                '\b' -> append("\\b")
+                '\u000C' -> append("\\f")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (ch.code < 0x20) {
+                    append(String.format(Locale.US, "\\u%04x", ch.code))
+                } else {
+                    append(ch)
+                }
+            }
+        }
+        append('"')
+    }
+
+    private fun serializeManifestJson(entries: Map<String, ManagedDownloadEntry>): String {
+        val sorted = entries.values.sortedBy { it.key }
+        return buildString {
+            append("{\n  \"version\": ")
+            append(MANIFEST_VERSION)
+            append(",\n  \"entries\": [")
+            sorted.forEachIndexed { index, entry ->
+                if (index > 0) append(',')
+                append("\n    {\"key\":")
+                append(escapeJsonString(entry.key))
+                append(",\"uri\":")
+                append(escapeJsonString(entry.uriString))
+                append(",\"recordedAtMillis\":")
+                append(entry.recordedAtMillis)
+                append('}')
+            }
+            if (sorted.isNotEmpty()) append('\n')
+            append("  ]\n}\n")
+        }
+    }
+
+    private fun parseManifestJson(raw: String): LinkedHashMap<String, ManagedDownloadEntry>? {
+        val root = SimpleJsonParser(raw).parseRoot() as? Map<*, *> ?: return null
+        val version = root["version"] as? Long ?: return null
+        if (version != MANIFEST_VERSION.toLong()) return null
+        val rawEntries = root["entries"] as? List<*> ?: return null
+
+        val result = LinkedHashMap<String, ManagedDownloadEntry>(rawEntries.size)
+        for (item in rawEntries) {
+            val map = item as? Map<*, *> ?: return null
+            val key = (map["key"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val uri = map["uri"] as? String ?: return null
+            val recordedAtMillis = (map["recordedAtMillis"] as? Long)
+                ?.takeIf { it >= 0L }
+                ?: return null
+            result[key] = ManagedDownloadEntry(
+                key = key,
+                uriString = uri,
+                recordedAtMillis = recordedAtMillis,
+            )
+        }
+        return result
+    }
+
+    /**
+     * Pure-Kotlin canonical key for matching an app-exported URI against a folder scan URI:
+     * - MediaStore URIs (`content://media/.../<id>`) normalize to `"media:<id>"` so inserts
+     *   under `MediaStore.Downloads` match later queries under `MediaStore.Video.Media` / Audio / Images.
+     * - `file://` URIs normalize via canonical path to `"file:<canonicalPath>"`.
+     * - SAF and other `content://` URIs normalize to `"uri:<trimmedUri>"`.
+     */
+    internal fun canonicalManagedKey(uriString: String): String? {
+        val trimmed = uriString.trim()
+        if (trimmed.isEmpty()) return null
+
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (lower.startsWith("content://media/")) {
+            val withoutQuery = trimmed.substringBefore('#').substringBefore('?').trimEnd('/')
+            val lastSegment = withoutQuery.substringAfterLast('/')
+            if (lastSegment.isNotEmpty() && lastSegment.all { it in '0'..'9' }) {
+                return "media:$lastSegment"
+            }
+            return "uri:$trimmed"
+        }
+
+        if (lower.startsWith("file:")) {
+            val file = runCatching { File(URI(trimmed)) }.getOrNull()
+                ?: runCatching { URI(trimmed).path }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let(::File)
+                ?: run {
+                    val prefixLen = if (lower.startsWith("file://")) 7 else 5
+                    val rawPath = trimmed.substring(prefixLen)
+                        .substringBefore('#')
+                        .substringBefore('?')
+                    if (rawPath.isBlank()) null else File(rawPath)
+                }
+                ?: return null
+            val canonicalPath = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+            return "file:$canonicalPath"
+        }
+
+        return "uri:$trimmed"
+    }
+
+    private fun manifestFile(context: Context): File {
+        return File(context.applicationContext.filesDir, MANAGED_MANIFEST_FILE_NAME)
+    }
+
+    private fun loadManifestLocked(manifestFile: File): ManifestLoadResult {
+        if (!manifestFile.exists()) {
+            return ManifestLoadResult.Missing
+        }
+        val raw = runCatching { manifestFile.readText(Charsets.UTF_8) }
+            .getOrElse { return ManifestLoadResult.Corrupt }
+        val entries = parseManifestJson(raw) ?: return ManifestLoadResult.Corrupt
+        return ManifestLoadResult.Loaded(entries)
+    }
+
+    private fun writeManifestAtomicallyLocked(
+        manifestFile: File,
+        entries: Map<String, ManagedDownloadEntry>,
+    ): Boolean {
+        val parent = manifestFile.parentFile ?: return false
+        if (!parent.exists() && !parent.mkdirs()) {
+            return false
+        }
+        val payload = serializeManifestJson(entries).toByteArray(Charsets.UTF_8)
+        val tmpFile = File(parent, ".${manifestFile.name}.tmp.${UUID.randomUUID()}")
+        return try {
+            FileOutputStream(tmpFile).use { fos ->
+                fos.write(payload)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (tmpFile.renameTo(manifestFile)) {
+                true
+            } else {
+                // Windows JVM fallback when destination already exists; Linux/Android replaces atomically above.
+                val backupFile = File(parent, ".${manifestFile.name}.bak.${UUID.randomUUID()}")
+                val movedOld = !manifestFile.exists() || manifestFile.renameTo(backupFile)
+                if (movedOld && tmpFile.renameTo(manifestFile)) {
+                    if (backupFile.exists()) {
+                        backupFile.delete()
+                    }
+                    true
+                } else {
+                    if (backupFile.exists() && !manifestFile.exists()) {
+                        backupFile.renameTo(manifestFile)
+                    }
+                    tmpFile.delete()
+                    false
+                }
+            }
+        } catch (_: Exception) {
+            tmpFile.delete()
+            false
+        }
+    }
+
+    internal fun loadManagedKeysFromFile(manifestFile: File): Set<String> {
+        return synchronized(lock) {
+            when (val loaded = loadManifestLocked(manifestFile)) {
+                is ManifestLoadResult.Loaded -> loaded.entries.keys.toSet()
+                ManifestLoadResult.Missing,
+                ManifestLoadResult.Corrupt,
+                -> emptySet()
+            }
+        }
+    }
+
+    internal fun registerManagedDownloadsInFile(
+        manifestFile: File,
+        uriStrings: Collection<String>,
+        nowMillis: Long = System.currentTimeMillis(),
+    ) {
+        val pairs = uriStrings.mapNotNull { uri ->
+            val key = canonicalManagedKey(uri) ?: return@mapNotNull null
+            key to uri.trim()
+        }
+        if (pairs.isEmpty()) return
+
+        synchronized(lock) {
+            val entries = when (val loaded = loadManifestLocked(manifestFile)) {
+                is ManifestLoadResult.Loaded -> loaded.entries
+                ManifestLoadResult.Missing -> LinkedHashMap()
+                ManifestLoadResult.Corrupt -> {
+                    manifestFile.parentFile?.let { parent ->
+                        val backup = File(parent, "${manifestFile.name}.corrupt.$nowMillis")
+                        runCatching { manifestFile.renameTo(backup) }
+                    }
+                    LinkedHashMap()
+                }
+            }
+            for ((key, uri) in pairs) {
+                entries[key] = ManagedDownloadEntry(
+                    key = key,
+                    uriString = uri,
+                    recordedAtMillis = nowMillis.coerceAtLeast(0L),
+                )
+            }
+            writeManifestAtomicallyLocked(manifestFile, entries)
+        }
+    }
+
+    internal fun registerManagedDownloadInFile(
+        manifestFile: File,
+        uriString: String,
+        nowMillis: Long = System.currentTimeMillis(),
+    ) {
+        registerManagedDownloadsInFile(manifestFile, listOf(uriString), nowMillis)
+    }
+
+    internal fun renameManagedDownloadInFile(
+        manifestFile: File,
+        oldUriString: String,
+        newUriString: String,
+    ) {
+        val oldKey = canonicalManagedKey(oldUriString) ?: return
+        renameManagedDownloadKeyInFile(manifestFile, oldKey, newUriString)
+    }
+
+    private fun renameManagedDownloadKeyInFile(
+        manifestFile: File,
+        oldKey: String?,
+        newUriString: String,
+    ) {
+        if (oldKey.isNullOrEmpty()) return
+        val newKey = canonicalManagedKey(newUriString) ?: return
+
+        synchronized(lock) {
+            val loaded = loadManifestLocked(manifestFile) as? ManifestLoadResult.Loaded ?: return
+            val existing = loaded.entries.remove(oldKey) ?: return
+            loaded.entries[newKey] = existing.copy(
+                key = newKey,
+                uriString = newUriString.trim(),
+            )
+            writeManifestAtomicallyLocked(manifestFile, loaded.entries)
+        }
+    }
+
+    internal fun removeManagedDownloadsInFile(
+        manifestFile: File,
+        uriStrings: Collection<String>,
+    ) {
+        val keys = uriStrings.mapNotNull(::canonicalManagedKey)
+        removeManagedKeysInFile(manifestFile, keys)
+    }
+
+    internal fun removeManagedDownloadInFile(
+        manifestFile: File,
+        uriString: String,
+    ) {
+        removeManagedDownloadsInFile(manifestFile, listOf(uriString))
+    }
+
+    private fun removeManagedKeysInFile(
+        manifestFile: File,
+        keys: Collection<String>,
+    ) {
+        if (keys.isEmpty()) return
+
+        synchronized(lock) {
+            val loaded = loadManifestLocked(manifestFile) as? ManifestLoadResult.Loaded ?: return
+            var changed = false
+            for (key in keys) {
+                if (loaded.entries.remove(key) != null) {
+                    changed = true
+                }
+            }
+            if (changed) {
+                writeManifestAtomicallyLocked(manifestFile, loaded.entries)
+            }
+        }
+    }
+
+    fun registerManagedDownload(context: Context, uriString: String) {
+        registerManagedDownloadInFile(manifestFile(context), uriString)
+    }
+
+    fun registerManagedDownloads(context: Context, uriStrings: Collection<String>) {
+        registerManagedDownloadsInFile(manifestFile(context), uriStrings)
+    }
 
     fun formatFileSize(bytes: Long): String {
         val safe = bytes.coerceAtLeast(0L)
@@ -123,21 +602,42 @@ object DownloadHistoryStore {
         }
 
         return synchronized(lock) {
-            if (item.uriString.startsWith("file://")) {
+            val oldKey = canonicalManagedKey(item.uriString)
+            val result = if (item.uriString.startsWith("file://")) {
                 renameFileUri(item, finalName)
             } else {
                 renameContentUri(context, item, finalName)
+            }
+            result.onSuccess { renamed ->
+                renameManagedDownloadKeyInFile(
+                    manifestFile = manifestFile(context),
+                    oldKey = oldKey,
+                    newUriString = renamed.uriString,
+                )
             }
         }
     }
 
     fun delete(context: Context, item: DownloadHistoryItem): Result<Unit> {
         return synchronized(lock) {
-            if (item.uriString.startsWith("file://")) {
-                deleteFileUri(item)
-            } else {
-                deleteContentUri(context, item)
+            val key = canonicalManagedKey(item.uriString)
+            val result = deleteItemWithoutManifestUpdate(context, item)
+            result.onSuccess {
+                if (key != null) {
+                    removeManagedKeysInFile(manifestFile(context), listOf(key))
+                }
             }
+        }
+    }
+
+    private fun deleteItemWithoutManifestUpdate(
+        context: Context,
+        item: DownloadHistoryItem,
+    ): Result<Unit> {
+        return if (item.uriString.startsWith("file://")) {
+            deleteFileUri(item)
+        } else {
+            deleteContentUri(context, item)
         }
     }
 
@@ -152,19 +652,67 @@ object DownloadHistoryStore {
         }
     }
 
+    internal fun filterExpiredManagedItems(
+        items: List<DownloadHistoryItem>,
+        managedKeys: Set<String>,
+        maxAgeMillis: Long,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): List<DownloadHistoryItem> {
+        if (maxAgeMillis <= 0L || managedKeys.isEmpty()) return emptyList()
+        return filterExpiredItems(items, maxAgeMillis, nowMillis).filter { item ->
+            val key = canonicalManagedKey(item.uriString)
+            key != null && key in managedKeys
+        }
+    }
+
+    fun countExpiredManaged(
+        context: Context,
+        outputTreeUri: String,
+        maxAgeMillis: Long,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Int {
+        if (maxAgeMillis <= 0L) return 0
+        val appContext = context.applicationContext
+        val managedKeys = loadManagedKeysFromFile(manifestFile(appContext))
+        if (managedKeys.isEmpty()) return 0
+        val all = synchronized(lock) {
+            scanFolderForMedia(appContext, outputTreeUri)
+        }
+        return filterExpiredManagedItems(all, managedKeys, maxAgeMillis, nowMillis).size
+    }
+
     fun cleanupExpired(
         context: Context,
         outputTreeUri: String,
         maxAgeMillis: Long,
         nowMillis: Long = System.currentTimeMillis(),
     ): Int {
-        val all = listDownloadsInFolder(context, outputTreeUri)
-        val expired = filterExpiredItems(all, maxAgeMillis, nowMillis)
+        if (maxAgeMillis <= 0L) return 0
+        val appContext = context.applicationContext
+        val manifest = manifestFile(appContext)
+        val managedKeys = loadManagedKeysFromFile(manifest)
+        if (managedKeys.isEmpty()) return 0
+
+        val all = synchronized(lock) {
+            scanFolderForMedia(appContext, outputTreeUri)
+        }
+        val expired = filterExpiredManagedItems(all, managedKeys, maxAgeMillis, nowMillis)
         var deletedCount = 0
+        val deletedKeys = ArrayList<String>()
         for (item in expired) {
-            if (delete(context, item).isSuccess) {
-                deletedCount += 1
+            val key = canonicalManagedKey(item.uriString)
+            val deleted = synchronized(lock) {
+                deleteItemWithoutManifestUpdate(appContext, item)
             }
+            if (deleted.isSuccess) {
+                deletedCount += 1
+                if (key != null) {
+                    deletedKeys.add(key)
+                }
+            }
+        }
+        if (deletedKeys.isNotEmpty()) {
+            removeManagedKeysInFile(manifest, deletedKeys)
         }
         return deletedCount
     }

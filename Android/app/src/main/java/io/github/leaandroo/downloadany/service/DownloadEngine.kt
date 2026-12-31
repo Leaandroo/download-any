@@ -1302,84 +1302,87 @@ object DownloadEngine {
         val saved = mutableListOf<SavedFileRef>()
         val treeUriRaw = config.outputTreeUri.trim()
 
-        if (treeUriRaw.isNotEmpty()) {
-            val treeUri = Uri.parse(treeUriRaw)
-            val rootDoc = DocumentFile.fromTreeUri(context, treeUri)
-                ?: throw IOException("No se pudo acceder a la carpeta seleccionada.")
+        try {
+            if (treeUriRaw.isNotEmpty()) {
+                val treeUri = Uri.parse(treeUriRaw)
+                val rootDoc = DocumentFile.fromTreeUri(context, treeUri)
+                    ?: throw IOException("No se pudo acceder a la carpeta seleccionada.")
 
-            for (file in files) {
-                val mimeType = DownloadHistoryStore.guessMimeFromName(file.name)
-                val targetDoc = rootDoc.createFile(mimeType, file.name)
-                    ?: throw IOException("No se pudo crear el archivo ${file.name} en la carpeta elegida.")
+                for (file in files) {
+                    val mimeType = DownloadHistoryStore.guessMimeFromName(file.name)
+                    val targetDoc = rootDoc.createFile(mimeType, file.name)
+                        ?: throw IOException("No se pudo crear el archivo ${file.name} en la carpeta elegida.")
 
-                context.contentResolver.openOutputStream(targetDoc.uri)?.use { out ->
-                    file.inputStream().use { input ->
-                        input.copyTo(out)
-                    }
-                } ?: throw IOException("No se pudo escribir el archivo ${file.name}.")
-                val finalName = targetDoc.name?.takeIf { it.isNotBlank() } ?: file.name
-                val uriStr = targetDoc.uri.toString()
-                saved.add(SavedFileRef(uriStr, finalName, mimeType))
-            }
-            return saved
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = context.contentResolver
-            for (file in files) {
-                val mimeType = DownloadHistoryStore.guessMimeFromName(file.name)
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
-                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-                    put(
-                        MediaStore.MediaColumns.RELATIVE_PATH,
-                        "${Environment.DIRECTORY_DOWNLOADS}/${DownloadHistoryStore.DOWNLOADS_SUBFOLDER}",
-                    )
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
-
-                val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: throw IOException("No se pudo guardar ${file.name} en Descargas.")
-
-                try {
-                    resolver.openOutputStream(itemUri)?.use { out ->
+                    context.contentResolver.openOutputStream(targetDoc.uri)?.use { out ->
                         file.inputStream().use { input ->
                             input.copyTo(out)
                         }
-                    } ?: throw IOException("No se pudo escribir ${file.name} en Descargas.")
-
-                    val publishValues = ContentValues().apply {
-                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    } ?: throw IOException("No se pudo escribir el archivo ${file.name}.")
+                    val finalName = targetDoc.name?.takeIf { it.isNotBlank() } ?: file.name
+                    val uriStr = targetDoc.uri.toString()
+                    saved.add(SavedFileRef(uriStr, finalName, mimeType))
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                for (file in files) {
+                    val mimeType = DownloadHistoryStore.guessMimeFromName(file.name)
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                        put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                        put(
+                            MediaStore.MediaColumns.RELATIVE_PATH,
+                            "${Environment.DIRECTORY_DOWNLOADS}/${DownloadHistoryStore.DOWNLOADS_SUBFOLDER}",
+                        )
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
                     }
-                    resolver.update(itemUri, publishValues, null, null)
-                    saved.add(SavedFileRef(itemUri.toString(), file.name, mimeType))
-                } catch (e: Exception) {
-                    runCatching { resolver.delete(itemUri, null, null) }
-                    throw e
+
+                    val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IOException("No se pudo guardar ${file.name} en Descargas.")
+
+                    try {
+                        resolver.openOutputStream(itemUri)?.use { out ->
+                            file.inputStream().use { input ->
+                                input.copyTo(out)
+                            }
+                        } ?: throw IOException("No se pudo escribir ${file.name} en Descargas.")
+
+                        val publishValues = ContentValues().apply {
+                            put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        }
+                        resolver.update(itemUri, publishValues, null, null)
+                        saved.add(SavedFileRef(itemUri.toString(), file.name, mimeType))
+                    } catch (e: Exception) {
+                        runCatching { resolver.delete(itemUri, null, null) }
+                        throw e
+                    }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val downloadsRoot = Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS,
+                )
+                val targetDir = File(downloadsRoot, DownloadHistoryStore.DOWNLOADS_SUBFOLDER)
+                if (!targetDir.exists() && !targetDir.mkdirs()) {
+                    throw IOException("No se pudo crear la carpeta de descargas.")
+                }
+
+                for (file in files) {
+                    val mimeType = DownloadHistoryStore.guessMimeFromName(file.name)
+                    val destFile = resolveUniqueFile(targetDir, file.name)
+                    file.inputStream().use { input ->
+                        destFile.outputStream().use { out ->
+                            input.copyTo(out)
+                        }
+                    }
+                    saved.add(SavedFileRef(Uri.fromFile(destFile).toString(), destFile.name, mimeType))
                 }
             }
-            return saved
-        }
-
-        @Suppress("DEPRECATION")
-        val downloadsRoot = Environment.getExternalStoragePublicDirectory(
-            Environment.DIRECTORY_DOWNLOADS,
-        )
-        val targetDir = File(downloadsRoot, DownloadHistoryStore.DOWNLOADS_SUBFOLDER)
-        if (!targetDir.exists() && !targetDir.mkdirs()) {
-            throw IOException("No se pudo crear la carpeta de descargas.")
-        }
-
-        for (file in files) {
-            val mimeType = DownloadHistoryStore.guessMimeFromName(file.name)
-            val destFile = resolveUniqueFile(targetDir, file.name)
-            file.inputStream().use { input ->
-                destFile.outputStream().use { out ->
-                    input.copyTo(out)
-                }
+        } finally {
+            if (saved.isNotEmpty()) {
+                DownloadHistoryStore.registerManagedDownloads(context, saved.map { it.uriString })
             }
-            saved.add(SavedFileRef(Uri.fromFile(destFile).toString(), destFile.name, mimeType))
         }
+
         return saved
     }
 

@@ -176,4 +176,24 @@ mod tests {
         assert!(!release.sections.is_empty());
         assert!(release.sections.iter().all(|s| !s.items.is_empty()));
     }
+
+    #[test]
+    fn handles_empty_and_malformed_changelog_inputs() {
+        assert_eq!(parse_latest_release(""), None);
+        assert_eq!(parse_latest_release("# Novedades\n\nSin secciones."), None);
+        assert_eq!(parse_latest_release("## 1.0.0\n\nSin viñetas"), None);
+
+        let with_empty_top = "\
+## 2.0.0
+Solo texto plano
+
+## V1.2.3-beta.1
+- Primer item
+* Segundo item
+";
+        let rel = parse_latest_release(with_empty_top).expect("should skip empty section");
+        assert_eq!(rel.version, "1.2.3-beta.1");
+        assert_eq!(rel.sections.len(), 1);
+        assert_eq!(rel.sections[0].items, vec!["Primer item", "Segundo item"]);
+    }
 }

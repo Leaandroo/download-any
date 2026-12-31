@@ -1,3 +1,4 @@
+import org.gradle.api.GradleException
 import java.util.Properties
 
 plugins {
@@ -26,10 +27,30 @@ val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
     ?.takeIf { it.isNotBlank() }
     ?: keystoreProps.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
 val releaseKeystoreFile = releaseKeystorePath?.let { rootProject.file(it) }
+val hasReleaseSigning = releaseKeystoreFile != null &&
+    releaseKeystoreFile.isFile &&
+    releaseKeystorePassword != null &&
+    releaseKeyAlias != null &&
+    releaseKeyPassword != null
 
 val syncChangelogAsset by tasks.registering(Copy::class) {
     from(rootProject.file("../CHANGELOG.md"))
     into(layout.buildDirectory.dir("generated/changelogAssets"))
+}
+
+val verifyReleaseSigningConfig by tasks.registering {
+    group = "verification"
+    description = "Verifies that official release signing credentials are configured before building release artifacts."
+    doLast {
+        if (!hasReleaseSigning) {
+            throw GradleException(
+                "Release signing configuration is missing or incomplete. " +
+                    "Configure ANDROID_KEYSTORE_PATH (existing file), ANDROID_KEYSTORE_PASSWORD, " +
+                    "ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD (or Android/keystore.properties). " +
+                    "Refusing to build an unsigned or debug-signed release artifact.",
+            )
+        }
+    }
 }
 
 android {
@@ -55,13 +76,7 @@ android {
     }
 
     signingConfigs {
-        if (
-            releaseKeystoreFile != null &&
-            releaseKeystoreFile.exists() &&
-            releaseKeystorePassword != null &&
-            releaseKeyAlias != null &&
-            releaseKeyPassword != null
-        ) {
+        if (hasReleaseSigning) {
             create("release") {
                 storeFile = releaseKeystoreFile
                 storePassword = releaseKeystorePassword
@@ -84,8 +99,6 @@ android {
                 abiFilters += listOf("arm64-v8a", "armeabi-v7a")
             }
             signingConfig = signingConfigs.findByName("release")
-                ?.takeIf { it.storeFile?.exists() == true }
-                ?: signingConfigs.getByName("debug")
         }
     }
 
@@ -113,6 +126,14 @@ android {
 tasks.configureEach {
     if (name == "preBuild" || name.endsWith("Assets") || name.contains("Lint")) {
         dependsOn(syncChangelogAsset)
+    }
+    if (name.contains("Release") && (
+            name.startsWith("assemble") ||
+            name.startsWith("bundle") ||
+            name.startsWith("package")
+        )
+    ) {
+        dependsOn(verifyReleaseSigningConfig)
     }
 }
 

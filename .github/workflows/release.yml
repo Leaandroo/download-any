@@ -29,6 +29,7 @@ jobs:
             ca-certificates \
             curl \
             git \
+            jq \
             pkg-config \
             xz-utils \
             libfontconfig1-dev \
@@ -49,6 +50,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Fetch bundled yt-dlp, QuickJS and shared FFmpeg/FFprobe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/fetch-binaries.sh --target linux-x86_64
 
       - name: Run tests
@@ -103,6 +106,8 @@ jobs:
 
       - name: Fetch bundled yt-dlp.exe, qjs.exe and shared FFmpeg/FFprobe
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/fetch-binaries.ps1
 
       - name: Run tests
@@ -144,28 +149,68 @@ jobs:
         with:
           gradle-version: 8.11.1
 
-      - name: Decode Android release keystore (if configured)
+      - name: Validate and decode Android release keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > Android/release.jks
-            echo "Decoded Android release keystore."
-          else
-            echo "ANDROID_KEYSTORE_BASE64 not set; falling back to debug signing."
+          set -euo pipefail
+          missing=()
+          [ -z "$ANDROID_KEYSTORE_BASE64" ] && missing+=("ANDROID_KEYSTORE_BASE64")
+          [ -z "$ANDROID_KEYSTORE_PASSWORD" ] && missing+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -z "$ANDROID_KEY_ALIAS" ] && missing+=("ANDROID_KEY_ALIAS")
+          [ -z "$ANDROID_KEY_PASSWORD" ] && missing+=("ANDROID_KEY_PASSWORD")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "ERROR: Missing required Android release signing secret(s): ${missing[*]}" >&2
+            echo "Refusing to build an unsigned or debug-signed release APK." >&2
+            exit 1
           fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > Android/release.jks
+          if [ ! -s Android/release.jks ]; then
+            echo "ERROR: Decoded Android/release.jks is empty." >&2
+            exit 1
+          fi
+          echo "Decoded Android release keystore."
 
-      - name: Run unit tests and assemble release APK
+      - name: Run unit tests, assemble release APK, and verify signature
         env:
           ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/Android/release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           gradle -p Android testDebugUnitTest assembleRelease
           mkdir -p dist
           cp Android/app/build/outputs/apk/release/app-release.apk dist/download-any-android.apk
+          if [ ! -s dist/download-any-android.apk ]; then
+            echo "ERROR: dist/download-any-android.apk is missing or empty." >&2
+            exit 1
+          fi
           ls -lh dist/download-any-android.apk
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER=""
+          if [ -n "${SDK_ROOT}" ] && [ -d "${SDK_ROOT}/build-tools" ]; then
+            APKSIGNER="$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "${APKSIGNER}" ] && command -v apksigner >/dev/null 2>&1; then
+            APKSIGNER="$(command -v apksigner)"
+          fi
+          if [ -z "${APKSIGNER}" ] || [ ! -x "${APKSIGNER}" ]; then
+            echo "ERROR: Could not locate apksigner under ANDROID_HOME/ANDROID_SDK_ROOT build-tools." >&2
+            exit 1
+          fi
+
+          echo "Verifying release APK signature with ${APKSIGNER}..."
+          CERT_OUTPUT="$("${APKSIGNER}" verify --print-certs dist/download-any-android.apk)"
+          echo "${CERT_OUTPUT}"
+          if printf '%s\n' "${CERT_OUTPUT}" | grep -qi 'CN=Android Debug'; then
+            echo "ERROR: Release APK is signed with the Android Debug certificate!" >&2
+            exit 1
+          fi
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4
@@ -193,10 +238,30 @@ jobs:
 
       - name: Generate SHA256SUMS
         run: |
+          set -euo pipefail
           cd release-assets
+          EXPECTED_ASSETS=(
+            "download-any-linux-x86_64"
+            "download-any-windows-x86_64.exe"
+            "download-any-android.apk"
+          )
+          for asset in "${EXPECTED_ASSETS[@]}"; do
+            if [ ! -s "${asset}" ]; then
+              echo "ERROR: Expected release asset '${asset}' is missing or empty." >&2
+              exit 1
+            fi
+          done
           chmod +x download-any-linux-x86_64
-          sha256sum download-any-linux-x86_64 download-any-windows-x86_64.exe download-any-android.apk > SHA256SUMS.txt
+          sha256sum "${EXPECTED_ASSETS[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+          VALID_LINES="$(grep -cE '^[0-9a-fA-F]{64}[[:space:]]+\*?(download-any-linux-x86_64|download-any-windows-x86_64\.exe|download-any-android\.apk)$' SHA256SUMS.txt)"
+          TOTAL_LINES="$(wc -l < SHA256SUMS.txt | tr -d '[:space:]')"
+          if [ "${VALID_LINES}" -ne 3 ] || [ "${TOTAL_LINES}" -ne 3 ]; then
+            echo "ERROR: SHA256SUMS.txt validation failed (expected 3 valid 64-hex lines, got ${VALID_LINES}/${TOTAL_LINES})." >&2
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
         run: |

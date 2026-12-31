@@ -865,4 +865,44 @@ mod tests {
         assert_eq!(op2, 0x1);
         assert_eq!(decoded2, medium);
     }
+
+    #[test]
+    fn handles_empty_unmasked_and_truncated_ws_frames() {
+        let empty = encode_ws_client_frame(0x9, b"");
+        let (fin, op, decoded) = read_ws_frame(&mut std::io::Cursor::new(empty)).unwrap();
+        assert!(fin);
+        assert_eq!(op, 0x9);
+        assert!(decoded.is_empty());
+
+        // Server-to-client unmasked text frame ("ok")
+        let unmasked = vec![0x81, 0x02, b'o', b'k'];
+        let (fin_u, op_u, decoded_u) = read_ws_frame(&mut std::io::Cursor::new(unmasked)).unwrap();
+        assert!(fin_u);
+        assert_eq!(op_u, 0x1);
+        assert_eq!(decoded_u, b"ok");
+
+        // Truncated header or payload must return an error
+        assert!(read_ws_frame(&mut std::io::Cursor::new(vec![0x81])).is_err());
+        assert!(read_ws_frame(&mut std::io::Cursor::new(vec![0x81, 0x05, b'a', b'b'])).is_err());
+    }
+
+    #[test]
+    fn formats_netscape_cookies_defaults_missing_fields_cleanly() {
+        let cookies = vec![
+            json!({
+                "domain": "example.com",
+                "name": "session",
+                "value": "val=123",
+                "path": ""
+            }),
+            json!({
+                "domain": "  .sub.example.com  ",
+                "name": "",
+                "value": "skipped"
+            }),
+        ];
+        let text = format_netscape_cookies(&cookies);
+        assert!(text.contains("example.com\tFALSE\t/\tFALSE\t0\tsession\tval=123\n"));
+        assert!(!text.contains("skipped"));
+    }
 }

@@ -137,44 +137,109 @@ pub fn kill_process_tree(child: &mut Child) {
     let _ = child.kill();
 }
 
+#[cfg(windows)]
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut std::ffi::c_void,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
+
+/// Encodes an `OsStr` as a NUL-terminated UTF-16 buffer for Win32 wide APIs.
+/// Returns `None` if the input contains any interior NUL code unit (`0`).
+#[cfg(windows)]
+fn encode_wide_null(s: &OsStr) -> Option<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide = Vec::with_capacity(s.len().saturating_add(1));
+    for unit in s.encode_wide() {
+        if unit == 0 {
+            return None;
+        }
+        wide.push(unit);
+    }
+    wide.push(0);
+    Some(wide)
+}
+
+/// Opens a file or directory on Windows directly via Win32 `ShellExecuteW`,
+/// bypassing `cmd.exe` so shell metacharacters in filenames are never interpreted.
+#[cfg(windows)]
+fn open_path_with_shell_execute(path: &Path, is_dir: bool) -> Result<(), isize> {
+    // Win32's `"open"` verb reliably handles both files (default handler) and
+    // directories (Explorer, including UNC paths and special shell folders).
+    let _ = is_dir;
+    if path.as_os_str().is_empty() {
+        return Err(0);
+    }
+    let Some(wide_path) = encode_wide_null(path.as_os_str()) else {
+        return Err(0);
+    };
+    const SW_SHOWNORMAL: i32 = 1;
+    const OPEN_VERB: [u16; 5] = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
+
+    // SAFETY: `OPEN_VERB` and `wide_path` are valid, NUL-terminated UTF-16 buffers
+    // that remain alive across the FFI call. Null pointers are explicitly valid for
+    // `hwnd`, `lp_parameters`, and `lp_directory` in `ShellExecuteW`.
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            OPEN_VERB.as_ptr(),
+            wide_path.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc > 32 { Ok(()) } else { Err(rc) }
+}
+
+/// Builds the argument list for macOS `open`, always inserting `--` before the
+/// path so filenames beginning with `-` cannot be parsed as CLI flags.
+#[cfg(any(target_os = "macos", test))]
+fn macos_open_args(path: &Path) -> [&OsStr; 2] {
+    [OsStr::new("--"), path.as_os_str()]
+}
+
+/// Spawns a detached OS-opener process on Linux/macOS and reaps it on a
+/// background thread so finished helper processes do not remain zombies.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn spawn_and_reap(cmd: &mut Command) {
+    if let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 /// Opens a file or directory using the operating system's default handler.
 pub fn open_path_in_os(path: &Path, is_dir: bool) {
     #[cfg(target_os = "linux")]
     {
         let _ = is_dir;
-        let _ = Command::new("xdg-open")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(path);
+        spawn_and_reap(&mut cmd);
     }
     #[cfg(target_os = "macos")]
     {
         let _ = is_dir;
-        let _ = Command::new("open")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let mut cmd = Command::new("open");
+        cmd.args(macos_open_args(path));
+        spawn_and_reap(&mut cmd);
     }
     #[cfg(windows)]
     {
-        let mut cmd = if is_dir {
-            let mut c = hidden_command("explorer");
-            c.arg(path);
-            c
-        } else {
-            let mut c = hidden_command("cmd");
-            c.args(["/C", "start", ""]).arg(path);
-            c
-        };
-        let _ = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let _ = open_path_with_shell_execute(path, is_dir);
     }
 }
 
@@ -217,6 +282,175 @@ pub fn unique_numbered_path(
             return candidate;
         }
         counter += 1;
+    }
+}
+
+#[cfg(test)]
+mod common_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn make_temp_dir(prefix: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "download-any-utils-test-{prefix}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn old_path_and_stale_cleanup_preserve_filename() {
+        let dir = make_temp_dir("old-path");
+        let bin = dir.join("download_any.exe");
+        let old = old_path_for(&bin);
+        assert_eq!(old, dir.join("download_any.exe.old"));
+
+        fs::write(&old, b"stale").unwrap();
+        assert!(old.is_file());
+        remove_stale_old_for(&bin);
+        assert!(!old.exists());
+
+        // Missing file removal is a safe no-op
+        remove_stale_old_for(&bin);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_gif_path_is_case_insensitive() {
+        assert!(is_gif_path(Path::new("clip.gif")));
+        assert!(is_gif_path(Path::new("C:\\Videos\\MEME.GIF")));
+        assert!(is_gif_path(Path::new("/tmp/anim.GiF")));
+        assert!(!is_gif_path(Path::new("video.mp4")));
+        assert!(!is_gif_path(Path::new("gif")));
+        assert!(!is_gif_path(Path::new("clip.gif.mp4")));
+    }
+
+    #[test]
+    fn unique_numbered_path_avoids_collisions_and_honors_allow_same_as() {
+        let dir = make_temp_dir("unique");
+        let first = unique_numbered_path(&dir, "clip", "mp4", None);
+        assert_eq!(first, dir.join("clip.mp4"));
+
+        fs::write(&first, b"one").unwrap();
+        let second = unique_numbered_path(&dir, "clip", "mp4", None);
+        assert_eq!(second, dir.join("clip (1).mp4"));
+
+        // Allowing the same path skips collision numbering
+        let same = unique_numbered_path(&dir, "clip", "mp4", Some(&first));
+        assert_eq!(same, first);
+
+        fs::write(&second, b"two").unwrap();
+        let third = unique_numbered_path(&dir, "clip", "mp4", None);
+        assert_eq!(third, dir.join("clip (2).mp4"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_open_args_always_inserts_option_terminator() {
+        let cases = [
+            Path::new("/Users/alice/Downloads/video.mp4"),
+            Path::new("-a"),
+            Path::new("-aCalculator"),
+            Path::new("--flag"),
+            Path::new("--args"),
+            Path::new("-leading & dash.mp4"),
+        ];
+        for path in cases {
+            let args = macos_open_args(path);
+            assert_eq!(args[0], OsStr::new("--"));
+            assert_eq!(args[1], path.as_os_str());
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[test]
+    fn encode_wide_null_preserves_metacharacters_and_unicode() {
+        let raw = r#"C:\Videos\clip & ^ %COMSPEC% | > (foo) "quoted" 日本語 🎬.mp4"#;
+        let wide = encode_wide_null(OsStr::new(raw))
+            .expect("valid string without interior NUL must encode");
+        let mut expected: Vec<u16> = raw.encode_utf16().collect();
+        expected.push(0);
+        assert_eq!(wide, expected);
+        assert_eq!(wide.iter().filter(|&&u| u == 0).count(), 1);
+        assert_eq!(wide.last(), Some(&0));
+
+        assert_eq!(encode_wide_null(OsStr::new("")), Some(vec![0]));
+    }
+
+    #[test]
+    fn encode_wide_null_rejects_interior_nul() {
+        let mid_nul = OsString::from_wide(&[b'a' as u16, 0, b'b' as u16]);
+        assert_eq!(encode_wide_null(&mid_nul), None);
+
+        let leading_nul = OsString::from_wide(&[0, b'a' as u16]);
+        assert_eq!(encode_wide_null(&leading_nul), None);
+
+        let trailing_nul = OsString::from_wide(&[b'a' as u16, 0]);
+        assert_eq!(encode_wide_null(&trailing_nul), None);
+    }
+
+    #[test]
+    fn open_path_with_shell_execute_rejects_empty_and_embedded_nul() {
+        assert_eq!(open_path_with_shell_execute(Path::new(""), false), Err(0));
+        assert_eq!(open_path_with_shell_execute(Path::new(""), true), Err(0));
+
+        let nul_path = PathBuf::from(OsString::from_wide(&[
+            b'C' as u16,
+            b':' as u16,
+            b'\\' as u16,
+            b'a' as u16,
+            0,
+            b'b' as u16,
+        ]));
+        assert_eq!(open_path_with_shell_execute(&nul_path, false), Err(0));
+        assert_eq!(open_path_with_shell_execute(&nul_path, true), Err(0));
+    }
+
+    #[test]
+    fn open_path_with_shell_execute_does_not_execute_cmd_injection() {
+        let dir = common_tests::make_temp_dir("shell-exec-injection");
+        let marker = dir.join("pwned_marker.txt");
+        assert!(!marker.exists());
+
+        let malicious_name = format!(
+            r#"video&echo PWNED > "{}"&%COMSPEC%&rem.mp4"#,
+            marker.display()
+        );
+        let malicious_path = dir.join(malicious_name);
+        assert!(encode_wide_null(malicious_path.as_os_str()).is_some());
+
+        match open_path_with_shell_execute(&malicious_path, false) {
+            Err(rc) => assert!(
+                rc <= 32,
+                "expected ShellExecuteW failure rc <= 32 for non-existent path, got {rc}"
+            ),
+            Ok(()) => panic!("non-existent malicious path must not succeed"),
+        }
+        assert!(
+            !marker.exists(),
+            "cmd.exe injection must not execute or create marker file"
+        );
+
+        let ntfs_meta_path = dir.join("video&^%COMSPEC%(1).mp4");
+        match open_path_with_shell_execute(&ntfs_meta_path, false) {
+            Err(rc) => assert!(rc <= 32, "expected rc <= 32, got {rc}"),
+            Ok(()) => panic!("non-existent path with metacharacters must not succeed"),
+        }
+        assert!(!marker.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

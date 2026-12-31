@@ -3101,4 +3101,92 @@ mod tests {
             "PASS: real PyInstaller yt-dlp cancelled in {elapsed:?} with 0 surviving processes and 0 leftover files"
         );
     }
+
+    #[test]
+    fn builds_args_for_audio_only_video_only_gif_subtitles_and_rate_limit() {
+        let ffmpeg_dir = PathBuf::from("/tmp/bundled-runtime/bin");
+
+        let audio_cfg = DownloadConfig {
+            mode: DownloadMode::AudioOnly,
+            audio_format: AudioFormat::Opus,
+            embed_metadata: true,
+            embed_thumbnail: true,
+            rate_limit: "2M".to_string(),
+            sponsorblock_remove: true,
+            ..Default::default()
+        };
+        let audio_args = build_ytdlp_args("https://youtu.be/abc", &audio_cfg, &ffmpeg_dir, None);
+        assert!(audio_args.contains(&"-x".to_string()));
+        assert!(audio_args.contains(&"--audio-format".to_string()));
+        assert!(audio_args.contains(&"opus".to_string()));
+        assert!(audio_args.contains(&"--embed-metadata".to_string()));
+        assert!(audio_args.contains(&"--embed-thumbnail".to_string()));
+        assert!(audio_args.contains(&"--limit-rate".to_string()));
+        assert!(audio_args.contains(&"2M".to_string()));
+        assert!(audio_args.contains(&"--sponsorblock-remove".to_string()));
+
+        let subs_cfg = DownloadConfig {
+            mode: DownloadMode::VideoAndAudio,
+            video_container: VideoContainer::Mkv,
+            download_subtitles: true,
+            embed_subtitles: true,
+            subtitle_langs: "es,en".to_string(),
+            ..Default::default()
+        };
+        let subs_args = build_ytdlp_args("https://youtu.be/abc", &subs_cfg, &ffmpeg_dir, None);
+        assert!(subs_args.contains(&"--write-subs".to_string()));
+        assert!(subs_args.contains(&"--write-auto-subs".to_string()));
+        assert!(subs_args.contains(&"--embed-subs".to_string()));
+        assert!(subs_args.contains(&"--sub-langs".to_string()));
+        assert!(subs_args.contains(&"es,en".to_string()));
+
+        let gif_cfg = DownloadConfig {
+            mode: DownloadMode::VideoAndAudio,
+            video_container: VideoContainer::Gif,
+            ..Default::default()
+        };
+        let gif_args = build_ytdlp_args("https://youtu.be/abc", &gif_cfg, &ffmpeg_dir, None);
+        assert!(gif_args.contains(&"--recode-video".to_string()));
+        assert!(gif_args.contains(&"gif".to_string()));
+        assert!(!gif_args.contains(&"--embed-thumbnail".to_string()));
+    }
+
+    #[test]
+    fn normalizes_urls_and_rewrites_twitter_proxy_domains() {
+        assert_eq!(
+            normalize_url("  youtu.be/dQw4w9WgXcQ  ").unwrap(),
+            "https://youtu.be/dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            normalize_url("https://fxtwitter.com/user/status/12345?s=20").unwrap(),
+            "https://x.com/user/status/12345?s=20"
+        );
+        assert_eq!(
+            normalize_url("vxtwitter.com/user/status/12345").unwrap(),
+            "https://x.com/user/status/12345"
+        );
+        assert!(normalize_url("   ").is_err());
+    }
+
+    #[test]
+    fn builds_unique_gif_paths_avoiding_collisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "download-any-gif-path-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = build_unique_gif_path(&dir, "https://media.giphy.com/media/abc/funny_cat.gif");
+        assert_eq!(p1, dir.join("funny_cat.gif"));
+
+        std::fs::write(&p1, b"GIF89a").unwrap();
+        let p2 = build_unique_gif_path(&dir, "https://media.giphy.com/media/abc/funny_cat.gif");
+        assert_eq!(p2, dir.join("funny_cat (1).gif"));
+
+        let fallback = build_unique_gif_path(&dir, "https://tenor.com/");
+        assert!(fallback.file_name().unwrap().to_str().unwrap().ends_with(".gif"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
