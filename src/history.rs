@@ -138,14 +138,35 @@ fn normalize_path_string(raw: &str, is_windows: bool) -> String {
 }
 
 fn normalize_managed_path(path: &Path) -> String {
-    let resolved = if let Ok(canon) = fs::canonicalize(path) {
+    let cleaned = lexically_clean_path(path);
+    let resolved = if let Ok(canon) = fs::canonicalize(&cleaned) {
         canon
-    } else if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
-        && let Ok(canon_parent) = fs::canonicalize(parent)
-    {
-        canon_parent.join(file_name)
     } else {
-        lexically_clean_path(path)
+        // Walk up ancestors until we find the deepest existing directory so symlinks
+        // and Windows 8.3 short paths (e.g. `RUNNER~1` -> `runneradmin`) still resolve
+        // consistently even after a file and its parent directory have been removed.
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        let mut cursor = cleaned.as_path();
+        let mut anchored: Option<PathBuf> = None;
+        while let Some(file_name) = cursor.file_name() {
+            suffix.push(file_name.to_os_string());
+            let Some(parent) = cursor.parent() else {
+                break;
+            };
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            if let Ok(canon_parent) = fs::canonicalize(parent) {
+                let mut rebuilt = canon_parent;
+                for part in suffix.iter().rev() {
+                    rebuilt.push(part);
+                }
+                anchored = Some(rebuilt);
+                break;
+            }
+            cursor = parent;
+        }
+        anchored.unwrap_or(cleaned)
     };
 
     normalize_path_string(&resolved.to_string_lossy(), cfg!(windows))
