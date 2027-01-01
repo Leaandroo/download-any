@@ -32,6 +32,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -40,6 +41,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -50,6 +53,8 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,12 +66,20 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.leaandroo.downloadany.core.DownloadHistoryStore
 import io.github.leaandroo.downloadany.stickers.StickerConverter
 import io.github.leaandroo.downloadany.ui.theme.BorderDark
@@ -82,6 +95,7 @@ import io.github.leaandroo.downloadany.ui.theme.SurfaceDark
 import io.github.leaandroo.downloadany.ui.theme.TextMuted
 import io.github.leaandroo.downloadany.ui.theme.TextPrimary
 import io.github.leaandroo.downloadany.ui.theme.TextSecondary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -102,33 +116,52 @@ private enum class TrimDragTarget {
 fun StickerTrimDialog(
     sourceUri: Uri,
     durationMs: Long,
-    onConfirm: (startSeconds: Float, durationSeconds: Float, newFileName: String?) -> Unit,
+    onConfirm: (startSeconds: Float, durationSeconds: Float, newFileName: String?, speedUpToFit: Boolean) -> Unit,
     onDismiss: () -> Unit,
     title: String = "Elegir tramo del sticker",
     maxDurationSeconds: Float? = StickerConverter.MAX_DURATION_SECONDS.toFloat(),
     hintText: String = "Arrastrá los bordes para ajustar inicio y fin (máx. 10s), o el centro para mover el tramo.",
     initialFileName: String? = null,
+    allowSpeedUpToFit: Boolean = false,
 ) {
-    val context = LocalContext.current
+    val appContext = LocalContext.current.applicationContext
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
     val safeDurationMs = durationMs.coerceAtLeast(1_000L)
     val totalSeconds = (safeDurationMs / 1000f).coerceAtLeast(1f)
-    val maxWindowSec = if (maxDurationSeconds != null) {
+    val saveKey = sourceUri.toString()
+
+    val canSpeedUp = allowSpeedUpToFit &&
+        maxDurationSeconds != null &&
+        totalSeconds > maxDurationSeconds + 0.5f
+    var speedUpToFit by rememberSaveable(saveKey) { mutableStateOf(false) }
+
+    val baseMaxWindowSec = if (maxDurationSeconds != null) {
         minOf(maxDurationSeconds, totalSeconds)
     } else {
         totalSeconds
     }
+    val maxWindowSec = if (canSpeedUp && speedUpToFit) {
+        minOf(totalSeconds, StickerConverter.MAX_SPEED_UP_SOURCE_DURATION_SECONDS)
+    } else {
+        baseMaxWindowSec
+    }
     val minWindowSec = minOf(1f, totalSeconds)
 
-    var startSeconds by remember(sourceUri) { mutableFloatStateOf(0f) }
-    var endSeconds by remember(sourceUri) { mutableFloatStateOf(maxWindowSec) }
-    var previewSeconds by remember(sourceUri) { mutableFloatStateOf(0f) }
-    var fileNameInput by remember(sourceUri, initialFileName) {
+    var startSeconds by rememberSaveable(saveKey) { mutableFloatStateOf(0f) }
+    var endSeconds by rememberSaveable(saveKey) { mutableFloatStateOf(baseMaxWindowSec) }
+    var previewSeconds by rememberSaveable(saveKey) { mutableFloatStateOf(0f) }
+    var fileNameInput by rememberSaveable(saveKey, initialFileName) {
         mutableStateOf(initialFileName.orEmpty())
     }
 
     val selectedDurationSec = (endSeconds - startSeconds).coerceIn(minWindowSec, maxWindowSec)
+    val activeSpeedFactor = if (canSpeedUp && speedUpToFit) {
+        StickerConverter.computeSpeedUpFactor(selectedDurationSec)
+    } else {
+        1.0f
+    }
 
     val trimmedName = fileNameInput.trim()
     val sanitizedResult = if (initialFileName != null) {
@@ -197,7 +230,7 @@ fun StickerTrimDialog(
                 if (sourceUri.scheme == "file" && !sourceUri.path.isNullOrBlank()) {
                     mp.setDataSource(sourceUri.path!!)
                 } else {
-                    mp.setDataSource(context, sourceUri)
+                    mp.setDataSource(appContext, sourceUri)
                 }
                 mp.setSurface(surface)
                 mp.setOnVideoSizeChangedListener { _, videoW, videoH ->
@@ -248,8 +281,15 @@ fun StickerTrimDialog(
         }
     }
 
-    DisposableEffect(sourceUri) {
+    DisposableEffect(lifecycleOwner, sourceUri) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                stopPreview()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             stopJobHolder[0]?.cancel()
             stopJobHolder[0] = null
             playerGuard.dispose()
@@ -257,17 +297,17 @@ fun StickerTrimDialog(
         }
     }
 
-    // Load video frame at the active scrub position (start or end handle)
+    // Load video frame (or sampled static image fallback for GIFs) at the active scrub position
     val previewKey = (previewSeconds * 5f).roundToInt()
     LaunchedEffect(sourceUri, previewKey) {
         delay(80L)
         val frame = withContext(Dispatchers.IO) {
             val retriever = MediaMetadataRetriever()
-            try {
+            val videoFrame = try {
                 if (sourceUri.scheme == "file" && !sourceUri.path.isNullOrBlank()) {
                     retriever.setDataSource(sourceUri.path!!)
                 } else {
-                    retriever.setDataSource(context, sourceUri)
+                    retriever.setDataSource(appContext, sourceUri)
                 }
                 val timeUs = (previewSeconds * 1_000_000f).toLong().coerceAtLeast(0L)
                 extractScaledVideoFrame(
@@ -277,10 +317,24 @@ fun StickerTrimDialog(
                     maxWidth = ThumbnailCachePolicy.TRIM_PREVIEW_MAX_WIDTH,
                     maxHeight = ThumbnailCachePolicy.TRIM_PREVIEW_MAX_HEIGHT,
                 )?.asImageBitmap()
-            } catch (_: Throwable) {
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
                 null
             } finally {
                 runCatching { retriever.release() }
+            }
+            videoFrame ?: try {
+                decodeSampledImageFromUri(
+                    context = appContext,
+                    uri = sourceUri,
+                    maxWidth = ThumbnailCachePolicy.TRIM_PREVIEW_MAX_WIDTH,
+                    maxHeight = ThumbnailCachePolicy.TRIM_PREVIEW_MAX_HEIGHT,
+                )?.asImageBitmap()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                null
             }
         }
         if (frame != null) {
@@ -404,7 +458,16 @@ fun StickerTrimDialog(
                             border = BorderStroke(1.dp, BorderDark),
                         ) {
                             Text(
-                                text = String.format(Locale.US, "%.1fs", selectedDurationSec),
+                                text = if (activeSpeedFactor > 1.01f) {
+                                    String.format(
+                                        Locale.US,
+                                        "%.1fs · %.1fx → 9.8s",
+                                        selectedDurationSec,
+                                        activeSpeedFactor,
+                                    )
+                                } else {
+                                    String.format(Locale.US, "%.1fs", selectedDurationSec)
+                                },
                                 color = StatusGreen,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -443,6 +506,77 @@ fun StickerTrimDialog(
                     fontSize = 11.sp,
                     lineHeight = 15.sp,
                 )
+
+                if (canSpeedUp) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (speedUpToFit) StatusGreenBg else SurfaceDark,
+                        border = BorderStroke(
+                            1.dp,
+                            if (speedUpToFit) StatusGreenBorder else BorderDark,
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Speed,
+                                contentDescription = null,
+                                tint = if (speedUpToFit) StatusGreen else TextSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Acelerar para que entre en 10 s",
+                                    color = TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                                Text(
+                                    text = "Elegí hasta ${minOf(totalSeconds, StickerConverter.MAX_SPEED_UP_SOURCE_DURATION_SECONDS).roundToInt()} s y aceleramos video y audio.",
+                                    color = TextMuted,
+                                    fontSize = 10.sp,
+                                    lineHeight = 14.sp,
+                                )
+                            }
+                            Switch(
+                                checked = speedUpToFit,
+                                onCheckedChange = { enabled ->
+                                    if (isPreviewPlaying) stopPreview()
+                                    speedUpToFit = enabled
+                                    if (enabled) {
+                                        val expandedCap = minOf(
+                                            totalSeconds,
+                                            StickerConverter.MAX_SPEED_UP_SOURCE_DURATION_SECONDS,
+                                        )
+                                        val targetEnd = (startSeconds + expandedCap).coerceAtMost(totalSeconds)
+                                        if (targetEnd > endSeconds) {
+                                            endSeconds = targetEnd
+                                        }
+                                    } else {
+                                        val clampedEnd = (startSeconds + baseMaxWindowSec).coerceAtMost(totalSeconds)
+                                        if (endSeconds > clampedEnd) {
+                                            endSeconds = clampedEnd
+                                        }
+                                    }
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = OnPillWhite,
+                                    checkedTrackColor = StatusGreen,
+                                    uncheckedThumbColor = TextSecondary,
+                                    uncheckedTrackColor = InputDark,
+                                    uncheckedBorderColor = BorderDark,
+                                ),
+                            )
+                        }
+                    }
+                }
 
                 // Synchronized video + audio preview toggle button
                 Surface(
@@ -543,6 +677,7 @@ fun StickerTrimDialog(
                         startSeconds,
                         selectedDurationSec,
                         if (initialFileName != null) trimmedName else null,
+                        canSpeedUp && speedUpToFit,
                     )
                 },
                 enabled = canConfirm,
@@ -576,17 +711,65 @@ private fun DualHandleTimelineTrimmer(
 ) {
     val density = LocalDensity.current
     val handleWidthDp = 16.dp
-    val barHeightDp = 46.dp
+    val barHeightDp = 48.dp
 
-    val currentStartState = remember { mutableFloatStateOf(startSeconds) }
-    val currentEndState = remember { mutableFloatStateOf(endSeconds) }
-    currentStartState.floatValue = startSeconds
-    currentEndState.floatValue = endSeconds
+    val latestStart by rememberUpdatedState(startSeconds)
+    val latestEnd by rememberUpdatedState(endSeconds)
+    val latestOnRangeChange by rememberUpdatedState(onRangeChange)
+
+    fun adjustRange(
+        deltaStart: Float = 0f,
+        deltaEnd: Float = 0f,
+        focusEnd: Boolean = false,
+    ): Boolean {
+        var s = latestStart
+        var e = latestEnd
+        if (deltaStart != 0f) {
+            s = (s + deltaStart).coerceIn(0f, (totalSeconds - minDurationSec).coerceAtLeast(0f))
+            if (e - s < minDurationSec) {
+                e = (s + minDurationSec).coerceAtMost(totalSeconds)
+                s = (e - minDurationSec).coerceAtLeast(0f)
+            } else if (e - s > maxDurationSec) {
+                e = (s + maxDurationSec).coerceAtMost(totalSeconds)
+            }
+        }
+        if (deltaEnd != 0f) {
+            e = (e + deltaEnd).coerceIn(minDurationSec, totalSeconds)
+            if (e - s < minDurationSec) {
+                s = (e - minDurationSec).coerceAtLeast(0f)
+                e = (s + minDurationSec).coerceAtMost(totalSeconds)
+            } else if (e - s > maxDurationSec) {
+                s = (e - maxDurationSec).coerceAtLeast(0f)
+            }
+        }
+        if (abs(s - latestStart) < 0.01f && abs(e - latestEnd) < 0.01f) return false
+        latestOnRangeChange(s, e, if (focusEnd) e else s)
+        return true
+    }
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .height(barHeightDp),
+            .height(barHeightDp)
+            .semantics {
+                contentDescription = "Selector de tramo de video"
+                stateDescription =
+                    "Desde ${formatSeconds(startSeconds)} hasta ${formatSeconds(endSeconds)} de ${formatSeconds(totalSeconds)}"
+                customActions = listOf(
+                    CustomAccessibilityAction("Adelantar inicio 1 segundo") {
+                        adjustRange(deltaStart = 1f, focusEnd = false)
+                    },
+                    CustomAccessibilityAction("Retroceder inicio 1 segundo") {
+                        adjustRange(deltaStart = -1f, focusEnd = false)
+                    },
+                    CustomAccessibilityAction("Adelantar fin 1 segundo") {
+                        adjustRange(deltaEnd = 1f, focusEnd = true)
+                    },
+                    CustomAccessibilityAction("Retroceder fin 1 segundo") {
+                        adjustRange(deltaEnd = -1f, focusEnd = true)
+                    },
+                )
+            },
     ) {
         val totalWidthPx = with(density) { maxWidth.toPx() }
         val handleWidthPx = with(density) { handleWidthDp.toPx() }
@@ -600,16 +783,19 @@ private fun DualHandleTimelineTrimmer(
         val rightHandleX = handleWidthPx + endFraction * usableWidthPx
         val selectionWidthPx = (rightHandleX - leftHandleX + handleWidthPx).coerceAtLeast(handleWidthPx * 2f)
 
-        var activeTarget by remember { mutableStateOf(TrimDragTarget.None) }
-
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(totalSeconds, usableWidthPx, minDurationSec, maxDurationSec) {
+                    var activeTarget = TrimDragTarget.None
+                    var dragStart = 0f
+                    var dragEnd = 0f
                     detectHorizontalDragGestures(
                         onDragStart = { offset ->
-                            val curStartPx = (currentStartState.floatValue / totalSeconds) * usableWidthPx
-                            val curEndPx = handleWidthPx + (currentEndState.floatValue / totalSeconds) * usableWidthPx
+                            dragStart = latestStart
+                            dragEnd = latestEnd
+                            val curStartPx = (dragStart / totalSeconds) * usableWidthPx
+                            val curEndPx = handleWidthPx + (dragEnd / totalSeconds) * usableWidthPx
                             val startCenterX = curStartPx + handleWidthPx / 2f
                             val endCenterX = curEndPx + handleWidthPx / 2f
 
@@ -629,8 +815,8 @@ private fun DualHandleTimelineTrimmer(
                         onHorizontalDrag = { change, dragAmount ->
                             change.consume()
                             val deltaSec = (dragAmount / usableWidthPx) * totalSeconds
-                            var s = currentStartState.floatValue
-                            var e = currentEndState.floatValue
+                            var s = dragStart
+                            var e = dragEnd
 
                             when (activeTarget) {
                                 TrimDragTarget.StartHandle -> {
@@ -641,9 +827,9 @@ private fun DualHandleTimelineTrimmer(
                                     } else if (e - s > maxDurationSec) {
                                         e = (s + maxDurationSec).coerceAtMost(totalSeconds)
                                     }
-                                    currentStartState.floatValue = s
-                                    currentEndState.floatValue = e
-                                    onRangeChange(s, e, s)
+                                    dragStart = s
+                                    dragEnd = e
+                                    latestOnRangeChange(s, e, s)
                                 }
 
                                 TrimDragTarget.EndHandle -> {
@@ -654,18 +840,18 @@ private fun DualHandleTimelineTrimmer(
                                     } else if (e - s > maxDurationSec) {
                                         s = (e - maxDurationSec).coerceAtLeast(0f)
                                     }
-                                    currentStartState.floatValue = s
-                                    currentEndState.floatValue = e
-                                    onRangeChange(s, e, e)
+                                    dragStart = s
+                                    dragEnd = e
+                                    latestOnRangeChange(s, e, e)
                                 }
 
                                 TrimDragTarget.WindowBody -> {
                                     val span = (e - s).coerceIn(minDurationSec, maxDurationSec)
                                     val nextStart = (s + deltaSec).coerceIn(0f, (totalSeconds - span).coerceAtLeast(0f))
                                     val nextEnd = (nextStart + span).coerceAtMost(totalSeconds)
-                                    currentStartState.floatValue = nextStart
-                                    currentEndState.floatValue = nextEnd
-                                    onRangeChange(nextStart, nextEnd, nextStart)
+                                    dragStart = nextStart
+                                    dragEnd = nextEnd
+                                    latestOnRangeChange(nextStart, nextEnd, nextStart)
                                 }
 
                                 TrimDragTarget.None -> Unit

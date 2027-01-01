@@ -46,6 +46,18 @@ class AppUpdaterTest {
         assertFalse(isNewerVersion("1.0.0", "v0.9.9"))
         assertFalse(isNewerVersion("invalid", "v1.0.0"))
         assertFalse(isNewerVersion("0.2.0", "invalid"))
+
+        // SemVer 2.0.0 prerelease precedence (Low #3)
+        assertTrue(isNewerVersion("0.5.3-beta.1", "0.5.3"))
+        assertTrue(isNewerVersion("v0.5.3-alpha.1", "v0.5.3-alpha.2"))
+        assertTrue(isNewerVersion("0.5.3-alpha.2", "0.5.3-beta.1"))
+        assertTrue(isNewerVersion("0.5.3-beta.2", "0.5.3-beta.10"))
+        assertTrue(isNewerVersion("1.0.0-1", "1.0.0-alpha"))
+        assertTrue(isNewerVersion("1.0.0-alpha", "1.0.0-alpha.1"))
+        assertFalse(isNewerVersion("0.5.3", "0.5.3-beta.1"))
+        assertFalse(isNewerVersion("0.5.3-beta.1", "0.5.3-beta.1"))
+        assertFalse(isNewerVersion("0.5.3-beta.1+build.1", "0.5.3-beta.1+build.2"))
+        assertFalse(isNewerVersion("0.5.3-rc.1", "0.5.3-beta.9"))
     }
 
     @Test

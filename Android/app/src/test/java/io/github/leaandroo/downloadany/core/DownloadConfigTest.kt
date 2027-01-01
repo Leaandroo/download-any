@@ -29,6 +29,11 @@ class DownloadConfigTest {
         assertEquals("", cfg.extraArgs)
         assertEquals(AutoDeleteAfter.Never, cfg.autoDeleteAfter)
         assertEquals("", cfg.lastSeenChangelogVersion)
+        assertFalse(cfg.autoDetectClipboard)
+        assertEquals(DownloadConfig.DEFAULT_MAX_CONCURRENT_DOWNLOADS, cfg.maxConcurrentDownloads)
+        assertEquals(2, cfg.effectiveMaxConcurrentDownloads())
+        assertEquals(1, cfg.copy(maxConcurrentDownloads = 0).effectiveMaxConcurrentDownloads())
+        assertEquals(4, cfg.copy(maxConcurrentDownloads = 10).effectiveMaxConcurrentDownloads())
     }
 
     @Test

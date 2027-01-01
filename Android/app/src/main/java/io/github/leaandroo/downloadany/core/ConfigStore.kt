@@ -44,6 +44,17 @@ class ConfigStore(context: Context) {
                 prefs.getString(KEY_AUTO_DELETE_AFTER, null),
                 defaults.autoDeleteAfter,
             ),
+            autoDetectClipboard = prefs.getBoolean(
+                KEY_AUTO_DETECT_CLIPBOARD,
+                defaults.autoDetectClipboard,
+            ),
+            maxConcurrentDownloads = prefs.getInt(
+                KEY_MAX_CONCURRENT_DOWNLOADS,
+                defaults.maxConcurrentDownloads,
+            ).coerceIn(
+                DownloadConfig.MIN_CONCURRENT_DOWNLOADS,
+                DownloadConfig.MAX_CONCURRENT_DOWNLOADS,
+            ),
             lastSeenChangelogVersion = prefs.getString(
                 KEY_LAST_SEEN_CHANGELOG_VERSION,
                 defaults.lastSeenChangelogVersion,
@@ -69,6 +80,8 @@ class ConfigStore(context: Context) {
             putString(KEY_RATE_LIMIT, config.rateLimit)
             putString(KEY_EXTRA_ARGS, config.extraArgs)
             putString(KEY_AUTO_DELETE_AFTER, config.autoDeleteAfter.name)
+            putBoolean(KEY_AUTO_DETECT_CLIPBOARD, config.autoDetectClipboard)
+            putInt(KEY_MAX_CONCURRENT_DOWNLOADS, config.effectiveMaxConcurrentDownloads())
             putString(KEY_LAST_SEEN_CHANGELOG_VERSION, config.lastSeenChangelogVersion)
         }.apply()
     }
@@ -100,6 +113,8 @@ class ConfigStore(context: Context) {
         private const val KEY_RATE_LIMIT = "rate_limit"
         private const val KEY_EXTRA_ARGS = "extra_args"
         private const val KEY_AUTO_DELETE_AFTER = "auto_delete_after"
+        private const val KEY_AUTO_DETECT_CLIPBOARD = "auto_detect_clipboard"
+        private const val KEY_MAX_CONCURRENT_DOWNLOADS = "max_concurrent_downloads"
         private const val KEY_LAST_SEEN_CHANGELOG_VERSION = "last_seen_changelog_version"
     }
 }

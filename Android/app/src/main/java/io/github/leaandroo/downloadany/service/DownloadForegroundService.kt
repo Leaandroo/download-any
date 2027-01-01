@@ -154,16 +154,70 @@ class DownloadForegroundService : Service() {
     }
 
     private fun buildNotification(engineState: DownloadEngineState): Notification {
-        val stage = engineState.currentStage
-        val showDeterminate = stage.isDeterminate && engineState.progressPercent > 0f
-        val pct = engineState.progressPercent.roundToInt().coerceIn(0, 100)
-        val title = stage.title.ifBlank { "Descargando..." }
-        val contentText = when {
-            showDeterminate && engineState.progressEtaSeconds > 0L ->
-                "$pct% · ~${formatEta(engineState.progressEtaSeconds)}"
-            showDeterminate -> "$pct%"
-            stage.detail.isNotBlank() -> stage.detail
-            else -> engineState.progressLine.ifBlank { "Preparando descarga..." }
+        val activeItems = engineState.queue.filter { it.status.isActive }
+        val queuedCount = engineState.queue.count { it.status == QueueItemStatus.Queued }
+        val primaryItem = activeItems.firstOrNull()
+
+        val (title, contentText, pct, showDeterminate) = when {
+            activeItems.size > 1 -> {
+                val avgPct = activeItems
+                    .map { if (it.stage.isDeterminate) it.progressPercent else 0f }
+                    .average()
+                    .toFloat()
+                    .roundToInt()
+                    .coerceIn(0, 100)
+                val anyDet = activeItems.any { it.stage.isDeterminate && it.progressPercent > 0f }
+                val subtitle = if (queuedCount > 0) {
+                    "${activeItems.size} activas · $queuedCount en cola"
+                } else {
+                    "${activeItems.size} descargas en curso"
+                }
+                NotificationProgress(
+                    title = "Descargando (${activeItems.size})",
+                    content = subtitle,
+                    percent = avgPct,
+                    determinate = anyDet,
+                )
+            }
+
+            primaryItem != null -> {
+                val stage = primaryItem.stage
+                val det = stage.isDeterminate && primaryItem.progressPercent > 0f
+                val itemPct = primaryItem.progressPercent.roundToInt().coerceIn(0, 100)
+                val queueSuffix = if (queuedCount > 0) " · +$queuedCount en cola" else ""
+                val text = when {
+                    det && primaryItem.progressEtaSeconds > 0L ->
+                        "$itemPct% · ~${formatEta(primaryItem.progressEtaSeconds)}$queueSuffix"
+                    det -> "$itemPct%$queueSuffix"
+                    stage.detail.isNotBlank() -> "${stage.detail}$queueSuffix"
+                    else -> "${primaryItem.progressLine.ifBlank { "Preparando descarga..." }}$queueSuffix"
+                }
+                NotificationProgress(
+                    title = stage.title.ifBlank { "Descargando..." },
+                    content = text,
+                    percent = itemPct,
+                    determinate = det,
+                )
+            }
+
+            else -> {
+                val stage = engineState.currentStage
+                val det = stage.isDeterminate && engineState.progressPercent > 0f
+                val fallbackPct = engineState.progressPercent.roundToInt().coerceIn(0, 100)
+                val text = when {
+                    det && engineState.progressEtaSeconds > 0L ->
+                        "$fallbackPct% · ~${formatEta(engineState.progressEtaSeconds)}"
+                    det -> "$fallbackPct%"
+                    stage.detail.isNotBlank() -> stage.detail
+                    else -> engineState.progressLine.ifBlank { "Preparando descarga..." }
+                }
+                NotificationProgress(
+                    title = stage.title.ifBlank { "Descargando..." },
+                    content = text,
+                    percent = fallbackPct,
+                    determinate = det,
+                )
+            }
         }
 
         val cancelIntent = Intent(this, DownloadForegroundService::class.java).apply {
@@ -202,6 +256,13 @@ class DownloadForegroundService : Service() {
 
         return builder.build()
     }
+
+    private data class NotificationProgress(
+        val title: String,
+        val content: String,
+        val percent: Int,
+        val determinate: Boolean,
+    )
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

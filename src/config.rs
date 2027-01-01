@@ -214,6 +214,14 @@ fn default_true() -> bool {
     true
 }
 
+pub const MIN_CONCURRENT_DOWNLOADS: u8 = 1;
+pub const DEFAULT_MAX_CONCURRENT_DOWNLOADS: u8 = 2;
+pub const MAX_CONCURRENT_DOWNLOADS: u8 = 4;
+
+fn default_max_concurrent_downloads() -> u8 {
+    DEFAULT_MAX_CONCURRENT_DOWNLOADS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadConfig {
     pub mode: DownloadMode,
@@ -237,6 +245,10 @@ pub struct DownloadConfig {
     pub extra_args: String,
     #[serde(default)]
     pub auto_delete_after: AutoDeleteAfter,
+    #[serde(default)]
+    pub auto_detect_clipboard: bool,
+    #[serde(default = "default_max_concurrent_downloads")]
+    pub max_concurrent_downloads: u8,
     #[serde(default)]
     pub last_seen_changelog_version: String,
 }
@@ -266,6 +278,8 @@ impl Default for DownloadConfig {
             rate_limit: String::new(),
             extra_args: String::new(),
             auto_delete_after: AutoDeleteAfter::Never,
+            auto_detect_clipboard: false,
+            max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_DOWNLOADS,
             last_seen_changelog_version: String::new(),
         }
     }
@@ -302,6 +316,11 @@ impl DownloadConfig {
         }
     }
 
+    pub fn effective_max_concurrent_downloads(&self) -> usize {
+        self.max_concurrent_downloads
+            .clamp(MIN_CONCURRENT_DOWNLOADS, MAX_CONCURRENT_DOWNLOADS) as usize
+    }
+
     pub fn config_file_path() -> Option<PathBuf> {
         dirs::config_dir().map(|d| d.join("download-any").join("config.json"))
     }
@@ -317,6 +336,9 @@ impl DownloadConfig {
         if cfg.output_dir.trim().is_empty() {
             cfg.output_dir = Self::default_download_dir().to_string_lossy().to_string();
         }
+        cfg.max_concurrent_downloads = cfg
+            .max_concurrent_downloads
+            .clamp(MIN_CONCURRENT_DOWNLOADS, MAX_CONCURRENT_DOWNLOADS);
         cfg
     }
 
@@ -404,6 +426,11 @@ mod tests {
         assert!(cfg.cookies_file.is_empty());
         assert_eq!(cfg.auto_delete_after, AutoDeleteAfter::Never);
         assert!(!cfg.output_dir.trim().is_empty());
+        assert_eq!(
+            cfg.max_concurrent_downloads,
+            DEFAULT_MAX_CONCURRENT_DOWNLOADS
+        );
+        assert_eq!(cfg.effective_max_concurrent_downloads(), 2);
     }
 
     #[test]
@@ -619,5 +646,69 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_detect_clipboard_is_opt_in_by_default_and_roundtrips() {
+        let cfg = DownloadConfig::default();
+        assert!(!cfg.auto_detect_clipboard);
+
+        // Missing `auto_detect_clipboard` in legacy JSON defaults to false
+        let mut legacy_val = serde_json::to_value(&cfg).unwrap();
+        legacy_val
+            .as_object_mut()
+            .unwrap()
+            .remove("auto_detect_clipboard");
+        let legacy: DownloadConfig = serde_json::from_value(legacy_val).unwrap();
+        assert!(!legacy.auto_detect_clipboard);
+
+        // Enabled value roundtrips cleanly
+        let enabled = DownloadConfig {
+            auto_detect_clipboard: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&enabled).unwrap();
+        let parsed: DownloadConfig = serde_json::from_str(&json).unwrap();
+        assert!(parsed.auto_detect_clipboard);
+    }
+
+    #[test]
+    fn max_concurrent_downloads_defaults_clamps_and_roundtrips() {
+        let cfg = DownloadConfig::default();
+        assert_eq!(cfg.max_concurrent_downloads, 2);
+        assert_eq!(cfg.effective_max_concurrent_downloads(), 2);
+
+        // Missing field in legacy JSON defaults to DEFAULT_MAX_CONCURRENT_DOWNLOADS (2)
+        let mut legacy_val = serde_json::to_value(&cfg).unwrap();
+        legacy_val
+            .as_object_mut()
+            .unwrap()
+            .remove("max_concurrent_downloads");
+        let legacy: DownloadConfig = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(
+            legacy.max_concurrent_downloads,
+            DEFAULT_MAX_CONCURRENT_DOWNLOADS
+        );
+
+        // Out-of-bounds values clamp safely to 1..=4
+        let zero = DownloadConfig {
+            max_concurrent_downloads: 0,
+            ..Default::default()
+        };
+        assert_eq!(zero.effective_max_concurrent_downloads(), 1);
+
+        let huge = DownloadConfig {
+            max_concurrent_downloads: 99,
+            ..Default::default()
+        };
+        assert_eq!(huge.effective_max_concurrent_downloads(), 4);
+
+        let custom = DownloadConfig {
+            max_concurrent_downloads: 3,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&custom).unwrap();
+        let parsed: DownloadConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.max_concurrent_downloads, 3);
     }
 }

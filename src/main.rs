@@ -4,7 +4,9 @@ mod bundled;
 mod changelog;
 mod config;
 mod cookies;
+mod diagnostics;
 mod history;
+mod queue;
 mod trimmer;
 mod ui;
 mod updater;
@@ -42,6 +44,40 @@ fn sync_file_bytes(path: &std::path::Path, bytes: &[u8]) -> bool {
         return false;
     }
     std::fs::write(path, bytes).is_ok()
+}
+
+/// Escapes an executable path for a FreeDesktop `.desktop` `Exec=` key.
+///
+/// Per the Desktop Entry Specification:
+/// 1. Inside double-quoted arguments, `"`, `` ` ``, `$`, and `\` must be escaped with `\`.
+/// 2. Percent signs must be doubled (`%%`) so they are not expanded as field codes.
+/// 3. Finally, because `Exec=` is a `string` value, backslashes are escaped again (`\\`).
+#[cfg(any(target_os = "linux", test))]
+fn format_desktop_exec_value(exe: &str) -> String {
+    let mut quoted_arg = String::with_capacity(exe.len() + 8);
+    quoted_arg.push('"');
+    for ch in exe.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                quoted_arg.push('\\');
+                quoted_arg.push(ch);
+            }
+            '%' => quoted_arg.push_str("%%"),
+            other => quoted_arg.push(other),
+        }
+    }
+    quoted_arg.push('"');
+
+    // Escape for the `.desktop` string layer (`\` -> `\\`, control chars stripped).
+    let mut desktop_val = String::with_capacity(quoted_arg.len() + 8);
+    for ch in quoted_arg.chars() {
+        match ch {
+            '\\' => desktop_val.push_str("\\\\"),
+            '\n' | '\r' | '\0' => {}
+            other => desktop_val.push(other),
+        }
+    }
+    desktop_val
 }
 
 #[cfg(target_os = "linux")]
@@ -82,14 +118,14 @@ fn ensure_linux_desktop_icon() {
         .map(std::path::Path::to_path_buf)
         .or_else(|| std::env::current_exe().ok());
     if let Some(exe) = exe_path {
-        let exe_escaped = exe.to_string_lossy().replace('"', "\\\"");
+        let exec_value = format_desktop_exec_value(&exe.to_string_lossy());
         let icon_abs = icon_path.to_string_lossy();
         let content = format!(
             "[Desktop Entry]\n\
              Type=Application\n\
              Name=Download Any\n\
              Comment=Descargador local de videos y audios\n\
-             Exec=\"{exe_escaped}\"\n\
+             Exec={exec_value}\n\
              Icon={icon_abs}\n\
              StartupWMClass={LINUX_APP_ID}\n\
              Terminal=false\n\
@@ -99,12 +135,17 @@ fn ensure_linux_desktop_icon() {
     }
 
     if updated {
-        // Best-effort refresh of KDE Plasma's service cache so the taskbar picks up the icon immediately.
-        let _ = std::process::Command::new("kbuildsycoca6")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        // Best-effort refresh of KDE Plasma's service cache asynchronously so startup is never blocked.
+        std::thread::spawn(|| {
+            if let Ok(mut child) = std::process::Command::new("kbuildsycoca6")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                let _ = child.wait();
+            }
+        });
     }
 }
 
@@ -157,6 +198,7 @@ fn main() {
         cx.spawn(async move |cx| {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(760.0), px(520.0))),
                 app_id: Some(LINUX_APP_ID.to_string()),
                 icon: load_window_icon(),
                 titlebar: Some(TitlebarOptions {
@@ -176,4 +218,25 @@ fn main() {
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_desktop_exec_value;
+
+    #[test]
+    fn desktop_exec_escapes_percent_backslashes_and_special_chars() {
+        assert_eq!(
+            format_desktop_exec_value("/usr/local/bin/download_any"),
+            "\"/usr/local/bin/download_any\""
+        );
+        assert_eq!(
+            format_desktop_exec_value("/home/user/100% apps/download_any"),
+            "\"/home/user/100%% apps/download_any\""
+        );
+        assert_eq!(
+            format_desktop_exec_value(r#"/opt/a\b/"c"/$d/`e`/app"#),
+            r#""/opt/a\\\\b/\\"c\\"/\\$d/\\`e\\`/app""#
+        );
+    }
 }

@@ -420,6 +420,36 @@ fn run_ffmpeg_thumbnail(ffmpeg_path: &Path, file_path: &Path, thumb_path: &Path,
     let _ = cmd.status();
 }
 
+fn is_windows_reserved_stem(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn ensure_thumbnail(file_path: &Path, ffmpeg_path: &Path) -> Option<PathBuf> {
     if !file_path.is_file() {
         return None;
@@ -430,20 +460,32 @@ pub fn ensure_thumbnail(file_path: &Path, ffmpeg_path: &Path) -> Option<PathBuf>
         return Some(thumb_path);
     }
 
-    if let Some(parent) = thumb_path.parent() {
-        let _ = fs::create_dir_all(parent);
+    let parent = thumb_path.parent()?;
+    let _ = fs::create_dir_all(parent);
+
+    let base_name = thumb_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("thumb.png");
+    let seq = MANIFEST_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_thumb = parent.join(format!(".{base_name}.{}.{seq}.tmp.png", std::process::id()));
+
+    run_ffmpeg_thumbnail(ffmpeg_path, file_path, &tmp_thumb, true);
+    if !is_valid_thumbnail(&tmp_thumb) {
+        let _ = fs::remove_file(&tmp_thumb);
+        run_ffmpeg_thumbnail(ffmpeg_path, file_path, &tmp_thumb, false);
     }
 
-    run_ffmpeg_thumbnail(ffmpeg_path, file_path, &thumb_path, true);
-    if is_valid_thumbnail(&thumb_path) {
-        return Some(thumb_path);
-    }
-
-    run_ffmpeg_thumbnail(ffmpeg_path, file_path, &thumb_path, false);
-    if is_valid_thumbnail(&thumb_path) {
-        Some(thumb_path)
+    if is_valid_thumbnail(&tmp_thumb) {
+        if crate::bundled::replace_file_atomically(&tmp_thumb, &thumb_path).is_ok()
+            || is_valid_thumbnail(&thumb_path)
+        {
+            Some(thumb_path)
+        } else {
+            None
+        }
     } else {
-        let _ = fs::remove_file(&thumb_path);
+        let _ = fs::remove_file(&tmp_thumb);
         None
     }
 }
@@ -554,10 +596,15 @@ fn rename_download_in(
         bail!("El nombre del archivo no puede estar vacío.");
     }
     if trimmed == "."
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-        || trimmed.contains('\0')
+        || trimmed == ".."
+        || trimmed.ends_with('.')
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\0'
+                )
+        })
     {
         bail!("El nombre del archivo contiene caracteres no permitidos.");
     }
@@ -584,6 +631,10 @@ fn rename_download_in(
     } else {
         trimmed.to_string()
     };
+
+    if is_windows_reserved_stem(&final_name) {
+        bail!("El nombre del archivo es un nombre reservado del sistema.");
+    }
 
     let new_path = parent.join(&final_name);
     if new_path == old_path {
@@ -885,9 +936,25 @@ mod tests {
         fs::write(&file_b, b"bbb").unwrap();
 
         assert!(rename_download_in(None, None, &file_a, "   ").is_err());
+        assert!(rename_download_in(None, None, &file_a, ".").is_err());
+        assert!(rename_download_in(None, None, &file_a, "..").is_err());
         assert!(rename_download_in(None, None, &file_a, "sub/name").is_err());
         assert!(rename_download_in(None, None, &file_a, r"sub\name").is_err());
         assert!(rename_download_in(None, None, &file_a, "../escape").is_err());
+        assert!(rename_download_in(None, None, &file_a, "bad:name").is_err());
+        assert!(rename_download_in(None, None, &file_a, "bad<name>").is_err());
+        assert!(rename_download_in(None, None, &file_a, "bad|name?").is_err());
+        assert!(rename_download_in(None, None, &file_a, "bad*name\"").is_err());
+        assert!(rename_download_in(None, None, &file_a, "trailingdot.").is_err());
+        assert!(rename_download_in(None, None, &file_a, "CON").is_err());
+        assert!(rename_download_in(None, None, &file_a, "nul.mp4").is_err());
+        assert!(rename_download_in(None, None, &file_a, "COM1").is_err());
+        assert!(rename_download_in(None, None, &file_a, "lpt9.mp4").is_err());
+
+        // Internal double dots like `video..v2.mp4` are valid filenames and must be allowed.
+        let dotted = rename_download_in(None, None, &file_a, "video..v2.mp4").unwrap();
+        assert_eq!(dotted, dir.join("video..v2.mp4"));
+        let file_a = rename_download_in(None, None, &dotted, "a").unwrap();
 
         let err = rename_download_in(None, None, &file_a, "b").unwrap_err();
         assert!(err.to_string().contains("Ya existe un archivo con ese nombre."));

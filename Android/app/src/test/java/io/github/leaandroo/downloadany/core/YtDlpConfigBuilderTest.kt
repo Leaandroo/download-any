@@ -354,13 +354,13 @@ class YtDlpConfigBuilderTest {
     @Test
     fun classifiesDownloadErrorsWithFriendlySpanishMessages() {
         assertEquals(
-            "Este contenido requiere iniciar sesión (es privado, +18 o delicado). Iniciá sesión desde Ajustes → Sesión y red.",
+            "Algunos videos requieren cuenta. Iniciá sesión desde Ajustes → Sesión y red.",
             YtDlpConfigBuilder.classifyDownloadError(
                 listOf("ERROR: [youtube] abc: Sign in to confirm you're not a bot."),
             ),
         )
         assertEquals(
-            "Este contenido requiere iniciar sesión (es privado, +18 o delicado). Iniciá sesión desde Ajustes → Sesión y red.",
+            "Algunos videos requieren cuenta. Iniciá sesión desde Ajustes → Sesión y red.",
             YtDlpConfigBuilder.classifyDownloadError(
                 listOf("ERROR: [twitter] 123: NSFW tweet requires login"),
             ),
@@ -468,6 +468,42 @@ class YtDlpConfigBuilderTest {
             YtDlpConfigBuilder.extractTwitterMediaIndex(
                 "https://x.com/vishalvinjapuri/status/2132360215660220769/photo/2",
             ),
+        )
+
+        // Low #4: resolved MEDIA_URL print marker avoids raw JSON false positives on quoted tweets
+        assertEquals(
+            true,
+            YtDlpConfigBuilder.parseMediaUrlIsTwitterGif(
+                "MEDIA_URL|https://video.twimg.com/tweet_video/AbC123.mp4|NA",
+            ),
+        )
+        assertEquals(
+            true,
+            YtDlpConfigBuilder.parseMediaUrlIsTwitterGif(
+                "MEDIA_URL|NA|https://video.twimg.com/tweet_video/AbC123.mp4",
+            ),
+        )
+        assertEquals(
+            false,
+            YtDlpConfigBuilder.parseMediaUrlIsTwitterGif(
+                "MEDIA_URL|https://video.twimg.com/ext_tw_video/123/pu/vid/a.mp4|NA",
+            ),
+        )
+        assertNull(
+            YtDlpConfigBuilder.parseMediaUrlIsTwitterGif(
+                "[twitter] Extracting URL: https://x.com/user/status/123",
+            ),
+        )
+        val twitterOpts = YtDlpConfigBuilder.buildOptions(
+            url = "https://x.com/user/status/1234567890",
+            config = DownloadConfig(),
+            workDirPath = "/tmp/work",
+        )
+        assertTrue(
+            twitterOpts.any {
+                it.first == "--print" &&
+                    it.second == "before_dl:MEDIA_URL|%(url)s|%(requested_formats.0.url)s"
+            },
         )
     }
 
@@ -806,5 +842,66 @@ class YtDlpConfigBuilderTest {
         assertNull(
             YtDlpConfigBuilder.extractGifUrlFromHtml("""<img src="https://evil.example/x.gif">"""),
         )
+    }
+
+    @Test
+    fun addsDefaultPerformanceFlagsAndRespectsUserOverrides() {
+        val defaults = YtDlpConfigBuilder.buildOptions(
+            url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            config = DownloadConfig(),
+            workDirPath = "/tmp/work",
+        )
+        assertTrue(defaults.any { it.first == "--concurrent-fragments" && it.second == "3" })
+        assertTrue(defaults.any { it.first == "--socket-timeout" && it.second == "20" })
+        assertTrue(defaults.any { it.first == "--retries" && it.second == "3" })
+        assertTrue(defaults.any { it.first == "--fragment-retries" && it.second == "3" })
+
+        val overridden = YtDlpConfigBuilder.buildOptions(
+            url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            config = DownloadConfig(
+                extraArgs = "--concurrent-fragments 6 --socket-timeout 10 --retries 1 --fragment-retries 2",
+            ),
+            workDirPath = "/tmp/work",
+        )
+        assertEquals(1, overridden.count { it.first == "--concurrent-fragments" })
+        assertTrue(overridden.any { it.first == "--concurrent-fragments" && it.second == "6" })
+        assertEquals(1, overridden.count { it.first == "--socket-timeout" })
+        assertTrue(overridden.any { it.first == "--socket-timeout" && it.second == "10" })
+        assertEquals(1, overridden.count { it.first == "--retries" })
+        assertTrue(overridden.any { it.first == "--retries" && it.second == "1" })
+        assertEquals(1, overridden.count { it.first == "--fragment-retries" })
+        assertTrue(overridden.any { it.first == "--fragment-retries" && it.second == "2" })
+    }
+
+    @Test
+    fun clipboardExtractionAndTrackerDeduplicateHandledLinks() {
+        val yt = YtDlpConfigBuilder.extractSupportedClipboardUrl("Chequeá https://youtu.be/dQw4w9WgXcQ!")
+        assertEquals("https://youtu.be/dQw4w9WgXcQ" to DetectedPlatform.YouTube, yt)
+
+        val x = YtDlpConfigBuilder.extractSupportedClipboardUrl("https://x.com/user/status/987654")
+        assertEquals(DetectedPlatform.Twitter, x?.second)
+
+        val ig = YtDlpConfigBuilder.extractSupportedClipboardUrl("https://www.instagram.com/reel/XYZ/")
+        assertEquals(DetectedPlatform.Instagram, ig?.second)
+
+        assertNull(YtDlpConfigBuilder.extractSupportedClipboardUrl("https://example.com/article"))
+        assertNull(YtDlpConfigBuilder.extractSupportedClipboardUrl("texto cualquiera"))
+
+        val tracker = YtDlpConfigBuilder.ClipboardSuggestionTracker()
+        val first = tracker.evaluate("https://youtu.be/abc123", "")
+        assertEquals("https://youtu.be/abc123" to DetectedPlatform.YouTube, first)
+
+        // Dismissing remembers the URL and avoids re-showing it
+        tracker.dismiss()
+        assertNull(tracker.pending())
+        assertNull(tracker.evaluate("https://youtu.be/abc123", ""))
+
+        // URL already typed in input is not suggested
+        assertNull(tracker.evaluate("https://x.com/u/status/1", "https://x.com/u/status/1"))
+
+        // Accepting returns the URL and remembers it
+        assertEquals("https://x.com/u/status/2", tracker.evaluate("https://x.com/u/status/2", "")?.first)
+        assertEquals("https://x.com/u/status/2", tracker.accept())
+        assertNull(tracker.evaluate("https://x.com/u/status/2", ""))
     }
 }

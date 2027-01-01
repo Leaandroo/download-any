@@ -102,7 +102,97 @@ object YtDlpConfigBuilder {
      * other codecs preferring the smallest file size / lowest bitrate.
      */
     const val VIDEO_CODEC_SORT_ORDER = "hasvid,ie_pref,lang,res,fps,vcodec:av01,+size,+br"
+    const val HLS_FALLBACK_SORT_ORDER = "hasvid,ie_pref,lang,proto:m3u8,res,fps"
+    const val MEDIA_URL_PRINT_PREFIX = "MEDIA_URL|"
+    const val MAX_CLIPBOARD_SCAN_CHARS = 4096
     private const val CONFIG_REJECTED_PREFIX = "Configuración rechazada: "
+    private val CLIPBOARD_URL_REGEX = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Extracts and normalizes a supported platform or GIF URL from clipboard text.
+     * Ignores arbitrary non-media URLs so unrelated copied text does not spam suggestions.
+     */
+    fun extractSupportedClipboardUrl(rawText: CharSequence?): Pair<String, DetectedPlatform>? {
+        val trimmed = rawText?.toString()?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val bounded = if (trimmed.length > MAX_CLIPBOARD_SCAN_CHARS) {
+            trimmed.substring(0, MAX_CLIPBOARD_SCAN_CHARS)
+        } else {
+            trimmed
+        }
+
+        val candidate = CLIPBOARD_URL_REGEX.find(bounded)?.value
+            ?.trimEnd('.', ',', ';', '!', ')', ']', '"', '\'')
+            ?: if (bounded.none { it.isWhitespace() }) {
+                bounded.trimEnd('.', ',', ';', '!', ')', ']', '"', '\'')
+            } else {
+                return null
+            }
+
+        val normalized = normalizeUrl(candidate).getOrNull() ?: return null
+        val platform = DetectedPlatform.detect(normalized)
+        val isSupported = platform == DetectedPlatform.YouTube ||
+            platform == DetectedPlatform.Twitter ||
+            platform == DetectedPlatform.Instagram ||
+            isDirectGifUrl(normalized) ||
+            isGifPageHost(normalized)
+        return if (isSupported) normalized to platform else null
+    }
+
+    class ClipboardSuggestionTracker {
+        private var pendingValue: Pair<String, DetectedPlatform>? = null
+        private var lastHandledUrl: String? = null
+
+        @Synchronized
+        fun pending(): Pair<String, DetectedPlatform>? = pendingValue
+
+        @Synchronized
+        fun clearPending() {
+            pendingValue = null
+        }
+
+        @Synchronized
+        fun evaluate(
+            clipboardText: CharSequence?,
+            currentInputUrl: String,
+        ): Pair<String, DetectedPlatform>? {
+            val extracted = extractSupportedClipboardUrl(clipboardText) ?: return pendingValue
+            val (normalized, _) = extracted
+            val currentNorm = normalizeUrl(currentInputUrl).getOrNull()
+            if (currentNorm == normalized || lastHandledUrl == normalized) {
+                if (pendingValue?.first == normalized) {
+                    pendingValue = null
+                }
+                return pendingValue
+            }
+            pendingValue = extracted
+            return pendingValue
+        }
+
+        @Synchronized
+        fun accept(): String? {
+            val accepted = pendingValue ?: return null
+            pendingValue = null
+            lastHandledUrl = accepted.first
+            return accepted.first
+        }
+
+        @Synchronized
+        fun dismiss() {
+            val current = pendingValue ?: return
+            pendingValue = null
+            lastHandledUrl = current.first
+        }
+
+        @Synchronized
+        fun markHandledUrl(rawUrl: String) {
+            val normalized = normalizeUrl(rawUrl).getOrNull() ?: return
+            if (pendingValue?.first == normalized) {
+                pendingValue = null
+            }
+            lastHandledUrl = normalized
+        }
+    }
 
     private val BLOCKED_EXTRA_LONG_FLAGS: List<Pair<String, String>> = listOf(
         "--exec" to "--exe",
@@ -190,6 +280,25 @@ object YtDlpConfigBuilder {
     fun isTwitterGifUrl(url: String): Boolean {
         val lower = url.lowercase(Locale.ROOT)
         return lower.contains("twimg.com/tweet_video/") || lower.contains("/tweet_video/")
+    }
+
+    /**
+     * Parses a `--print before_dl:MEDIA_URL|%(url)s|%(requested_formats.0.url)s` output line and
+     * returns whether the target entry's resolved media URL is a Twitter/X `tweet_video` GIF,
+     * or `null` if the line is not a `MEDIA_URL|` marker. Avoids scanning raw JSON (which
+     * false-positives on quoted tweets).
+     */
+    fun parseMediaUrlIsTwitterGif(line: String): Boolean? {
+        val trimmed = line.trim()
+        if (!trimmed.startsWith(MEDIA_URL_PRINT_PREFIX)) return null
+        val payload = trimmed.removePrefix(MEDIA_URL_PRINT_PREFIX)
+        return payload.split('|').any { candidate ->
+            val part = candidate.trim()
+            part.isNotEmpty() &&
+                !part.equals("NA", ignoreCase = true) &&
+                !part.equals("None", ignoreCase = true) &&
+                isTwitterGifUrl(part)
+        }
     }
 
     /**
@@ -516,6 +625,7 @@ object YtDlpConfigBuilder {
         workDirPath: String,
         cookiesFilePath: String? = null,
         overridePlaylistItem: Int? = null,
+        preferHlsFallback: Boolean = false,
     ): List<Pair<String, String?>> {
         validateDownloadUrl(url)
         val safeWorkDir = validateWorkDirPath(workDirPath)
@@ -545,14 +655,24 @@ object YtDlpConfigBuilder {
                 it.startsWith("--format-sort=")
         }
 
+        val sortOrder = if (preferHlsFallback) HLS_FALLBACK_SORT_ORDER else VIDEO_CODEC_SORT_ORDER
+
         when (config.mode) {
             DownloadMode.VideoAndAudio -> {
                 val maxHeight = config.quality.maxHeight
                 if (config.videoContainer == VideoContainer.Gif) {
-                    val formatExpr = if (maxHeight != null) {
-                        "bestvideo[height<=$maxHeight]/best[height<=$maxHeight]/best"
+                    val formatExpr = if (preferHlsFallback) {
+                        if (maxHeight != null) {
+                            "bestvideo[height<=$maxHeight][protocol^=m3u8]/best[height<=$maxHeight][protocol^=m3u8]/bestvideo[height<=$maxHeight]/best[height<=$maxHeight]/best"
+                        } else {
+                            "bestvideo[protocol^=m3u8]/best[protocol^=m3u8]/bestvideo/best"
+                        }
                     } else {
-                        "bestvideo/best"
+                        if (maxHeight != null) {
+                            "bestvideo[height<=$maxHeight]/best[height<=$maxHeight]/best"
+                        } else {
+                            "bestvideo/best"
+                        }
                     }
                     options.add("-f" to formatExpr)
                     options.add("--recode-video" to "gif")
@@ -560,19 +680,27 @@ object YtDlpConfigBuilder {
                     val preferMp4 =
                         config.videoContainer == VideoContainer.Mp4 ||
                             config.videoContainer == VideoContainer.Auto
-                    val formatExpr = when {
-                        maxHeight != null && preferMp4 ->
-                            "bestvideo[height<=$maxHeight]+bestaudio[ext=m4a]/bestvideo[height<=$maxHeight]+bestaudio/best[height<=$maxHeight]/best"
-                        maxHeight != null ->
-                            "bestvideo[height<=$maxHeight]+bestaudio/best[height<=$maxHeight]/best"
-                        preferMp4 ->
-                            "bestvideo+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
-                        else ->
-                            "bestvideo+bestaudio/best"
+                    val formatExpr = if (preferHlsFallback) {
+                        if (maxHeight != null) {
+                            "bestvideo[height<=$maxHeight][protocol^=m3u8]+bestaudio[protocol^=m3u8]/best[height<=$maxHeight][protocol^=m3u8]/bestvideo[height<=$maxHeight]+bestaudio/best[height<=$maxHeight]/best"
+                        } else {
+                            "bestvideo[protocol^=m3u8]+bestaudio[protocol^=m3u8]/best[protocol^=m3u8]/bestvideo+bestaudio/best"
+                        }
+                    } else {
+                        when {
+                            maxHeight != null && preferMp4 ->
+                                "bestvideo[height<=$maxHeight]+bestaudio[ext=m4a]/bestvideo[height<=$maxHeight]+bestaudio/best[height<=$maxHeight]/best"
+                            maxHeight != null ->
+                                "bestvideo[height<=$maxHeight]+bestaudio/best[height<=$maxHeight]/best"
+                            preferMp4 ->
+                                "bestvideo+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+                            else ->
+                                "bestvideo+bestaudio/best"
+                        }
                     }
                     options.add("-f" to formatExpr)
                     if (!hasCustomFormatSort) {
-                        options.add("-S" to VIDEO_CODEC_SORT_ORDER)
+                        options.add("-S" to sortOrder)
                     }
                     val targetExt = config.videoContainer.ext ?: "mp4"
                     options.add("--merge-output-format" to targetExt)
@@ -580,7 +708,12 @@ object YtDlpConfigBuilder {
             }
 
             DownloadMode.AudioOnly -> {
-                options.add("-f" to "bestaudio/best")
+                val formatExpr = if (preferHlsFallback) {
+                    "bestaudio[protocol^=m3u8]/bestaudio/best"
+                } else {
+                    "bestaudio/best"
+                }
+                options.add("-f" to formatExpr)
                 options.add("-x" to null)
                 options.add("--audio-format" to config.audioFormat.ytdlpValue)
                 options.add("--audio-quality" to "0")
@@ -588,17 +721,25 @@ object YtDlpConfigBuilder {
 
             DownloadMode.VideoOnly -> {
                 val maxHeight = config.quality.maxHeight
-                val formatExpr = if (maxHeight != null) {
-                    "bestvideo[height<=$maxHeight]/bestvideo"
+                val formatExpr = if (preferHlsFallback) {
+                    if (maxHeight != null) {
+                        "bestvideo[height<=$maxHeight][protocol^=m3u8]/bestvideo[height<=$maxHeight]/bestvideo"
+                    } else {
+                        "bestvideo[protocol^=m3u8]/bestvideo"
+                    }
                 } else {
-                    "bestvideo"
+                    if (maxHeight != null) {
+                        "bestvideo[height<=$maxHeight]/bestvideo"
+                    } else {
+                        "bestvideo"
+                    }
                 }
                 options.add("-f" to formatExpr)
                 if (config.videoContainer == VideoContainer.Gif) {
                     options.add("--recode-video" to "gif")
                 } else {
                     if (!hasCustomFormatSort) {
-                        options.add("-S" to VIDEO_CODEC_SORT_ORDER)
+                        options.add("-S" to sortOrder)
                     }
                     val targetExt = config.videoContainer.ext ?: "mp4"
                     options.add("--remux-video" to targetExt)
@@ -609,8 +750,14 @@ object YtDlpConfigBuilder {
         // Download only 1 video by default (prevents Twitter quote-tweets / multi-video posts
         // and Instagram carousels from downloading extra items). Full playlists are only
         // enabled when the user explicitly toggles YouTube playlist downloads.
+        val detectedPlatform = DetectedPlatform.detect(url)
         val allowYoutubePlaylist =
-            !config.noPlaylist && DetectedPlatform.detect(url) == DetectedPlatform.YouTube
+            !config.noPlaylist && detectedPlatform == DetectedPlatform.YouTube
+        val emitTwitterMediaUrlPrint =
+            !allowYoutubePlaylist &&
+                detectedPlatform == DetectedPlatform.Twitter &&
+                config.mode != DownloadMode.AudioOnly &&
+                config.videoContainer != VideoContainer.Gif
         if (overridePlaylistItem != null) {
             options.add("--playlist-items" to overridePlaylistItem.toString())
         } else if (!allowYoutubePlaylist) {
@@ -621,6 +768,12 @@ object YtDlpConfigBuilder {
             options.add("--progress" to null)
             options.add("--no-simulate" to null)
             options.add("--print" to "before_dl:ITEM_TITLE|%(title)s")
+        }
+        if (emitTwitterMediaUrlPrint) {
+            options.add("--no-quiet" to null)
+            options.add("--progress" to null)
+            options.add("--no-simulate" to null)
+            options.add("--print" to "before_dl:${MEDIA_URL_PRINT_PREFIX}%(url)s|%(requested_formats.0.url)s")
         }
 
         if (config.downloadSubtitles) {
@@ -661,6 +814,41 @@ object YtDlpConfigBuilder {
             options.add("--trim-filenames" to "180")
         }
 
+        val hasCustomConcurrentFragments = extraArgs.any {
+            it == "-N" ||
+                it.startsWith("-N=") ||
+                (it.startsWith("-N") && it.length > 2 && it[2].isDigit()) ||
+                it == "--concurrent-fragments" ||
+                it.startsWith("--concurrent-fragments=")
+        }
+        if (!hasCustomConcurrentFragments) {
+            options.add("--concurrent-fragments" to "3")
+        }
+
+        val hasCustomSocketTimeout = extraArgs.any {
+            it == "--socket-timeout" || it.startsWith("--socket-timeout=")
+        }
+        if (!hasCustomSocketTimeout) {
+            options.add("--socket-timeout" to "20")
+        }
+
+        val hasCustomRetries = extraArgs.any {
+            it == "-R" ||
+                it.startsWith("-R=") ||
+                it == "--retries" ||
+                it.startsWith("--retries=")
+        }
+        if (!hasCustomRetries) {
+            options.add("--retries" to "3")
+        }
+
+        val hasCustomFragmentRetries = extraArgs.any {
+            it == "--fragment-retries" || it.startsWith("--fragment-retries=")
+        }
+        if (!hasCustomFragmentRetries) {
+            options.add("--fragment-retries" to "3")
+        }
+
         if (safeCookiesPath != null) {
             options.add("--cookies" to safeCookiesPath)
         }
@@ -691,10 +879,268 @@ object YtDlpConfigBuilder {
         workDirPath: String,
         cookiesFilePath: String? = null,
         overridePlaylistItem: Int? = null,
+        preferHlsFallback: Boolean = false,
     ): YoutubeDLRequest {
-        val builtOptions = buildOptions(url, config, workDirPath, cookiesFilePath, overridePlaylistItem)
+        val builtOptions = buildOptions(
+            url = url,
+            config = config,
+            workDirPath = workDirPath,
+            cookiesFilePath = cookiesFilePath,
+            overridePlaylistItem = overridePlaylistItem,
+            preferHlsFallback = preferHlsFallback,
+        )
         val request = YoutubeDLRequest(url)
         for ((flag, value) in builtOptions) {
+            if (value != null) {
+                request.addOption(flag, value)
+            } else {
+                request.addOption(flag)
+            }
+        }
+        return request
+    }
+
+    data class PlaylistEntry(
+        val url: String,
+        val title: String?,
+    )
+
+    fun isDedicatedYoutubePlaylistUrl(rawUrl: String): Boolean {
+        if (DetectedPlatform.detect(rawUrl) != DetectedPlatform.YouTube) return false
+        val uri = DetectedPlatform.parseUriWithDefaultScheme(rawUrl) ?: return false
+        val path = (uri.rawPath ?: "").trimEnd('/')
+        if (path.equals("/playlist", ignoreCase = true)) {
+            val params = parseQueryParams(uri.rawQuery)
+            val hasList = params.any { (k, v) -> k.equals("list", ignoreCase = true) && v.isNotBlank() }
+            val hasVideo = params.any { (k, v) -> k.equals("v", ignoreCase = true) && v.isNotBlank() }
+            return hasList && !hasVideo
+        }
+        return path.startsWith("/browse/VL") || path.startsWith("/browse/OLAK")
+    }
+
+    fun hasYoutubePlaylistHint(rawUrl: String): Boolean {
+        if (DetectedPlatform.detect(rawUrl) != DetectedPlatform.YouTube) return false
+        if (isDedicatedYoutubePlaylistUrl(rawUrl)) return true
+        val uri = DetectedPlatform.parseUriWithDefaultScheme(rawUrl) ?: return false
+        val params = parseQueryParams(uri.rawQuery)
+        if (params.any { (k, v) -> k.equals("list", ignoreCase = true) && v.isNotBlank() }) {
+            return true
+        }
+        val path = uri.rawPath ?: ""
+        return path.startsWith("/@") ||
+            path.startsWith("/channel/") ||
+            path.startsWith("/c/") ||
+            path.startsWith("/user/") ||
+            path.startsWith("/browse/")
+    }
+
+    fun shouldExpandPlaylistUrl(
+        rawUrl: String,
+        downloadYoutubePlaylist: Boolean,
+        asWhatsAppSticker: Boolean = false,
+    ): Boolean {
+        if (asWhatsAppSticker) return false
+        if (DetectedPlatform.detect(rawUrl) != DetectedPlatform.YouTube) return false
+        return isDedicatedYoutubePlaylistUrl(rawUrl) ||
+            (downloadYoutubePlaylist && hasYoutubePlaylistHint(rawUrl))
+    }
+
+    private fun parseQueryParams(rawQuery: String?): List<Pair<String, String>> {
+        if (rawQuery.isNullOrBlank()) return emptyList()
+        return rawQuery.split('&').mapNotNull { part ->
+            if (part.isEmpty()) return@mapNotNull null
+            val eq = part.indexOf('=')
+            if (eq < 0) part to "" else part.substring(0, eq) to part.substring(eq + 1)
+        }
+    }
+
+    private fun isMusicYoutubeUrl(rawUrl: String): Boolean {
+        val host = DetectedPlatform.parseUriWithDefaultScheme(rawUrl)?.host ?: return false
+        return host.equals("music.youtube.com", ignoreCase = true)
+    }
+
+    private fun isUnavailablePlaylistTitle(title: String): Boolean {
+        return when (title.trim().lowercase(Locale.ROOT)) {
+            "[private video]", "[deleted video]", "[unavailable video]" -> true
+            else -> false
+        }
+    }
+
+    /**
+     * Pure-Kotlin extractor of top-level string fields from a flat JSON object line
+     * (avoids Android `org.json.JSONObject` stub issues in local JVM unit tests).
+     */
+    private fun extractTopLevelJsonStrings(jsonLine: String): Map<String, String>? {
+        val s = jsonLine.trim()
+        if (s.length < 2 || s[0] != '{') return null
+        val result = HashMap<String, String>()
+        var i = 1
+        val n = s.length
+
+        fun skipWs() {
+            while (i < n && s[i].isWhitespace()) i++
+        }
+
+        fun readJsonString(): String? {
+            if (i >= n || s[i] != '"') return null
+            i++
+            val sb = StringBuilder()
+            while (i < n) {
+                val c = s[i++]
+                when (c) {
+                    '"' -> return sb.toString()
+                    '\\' -> {
+                        if (i >= n) return null
+                        when (val esc = s[i++]) {
+                            '"', '\\', '/' -> sb.append(esc)
+                            'b' -> sb.append('\b')
+                            'f' -> sb.append('\u000C')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            'u' -> {
+                                if (i + 4 > n) return null
+                                val code = s.substring(i, i + 4).toIntOrNull(16) ?: return null
+                                sb.append(code.toChar())
+                                i += 4
+                            }
+                            else -> sb.append(esc)
+                        }
+                    }
+                    else -> sb.append(c)
+                }
+            }
+            return null
+        }
+
+        fun skipJsonValue(): Boolean {
+            skipWs()
+            if (i >= n) return false
+            when (s[i]) {
+                '"' -> return readJsonString() != null
+                '{', '[' -> {
+                    var depth = 0
+                    while (i < n) {
+                        when (s[i]) {
+                            '"' -> if (readJsonString() == null) return false
+                            '{', '[' -> {
+                                depth++
+                                i++
+                            }
+                            '}', ']' -> {
+                                depth--
+                                i++
+                                if (depth == 0) return true
+                            }
+                            else -> i++
+                        }
+                    }
+                    return false
+                }
+                else -> {
+                    while (i < n && s[i] !in charArrayOf(',', '}', ']')) i++
+                    return true
+                }
+            }
+        }
+
+        while (i < n) {
+            skipWs()
+            if (i >= n) break
+            if (s[i] == '}') return result
+            val key = readJsonString() ?: return null
+            skipWs()
+            if (i >= n || s[i] != ':') return null
+            i++
+            skipWs()
+            if (i >= n) return null
+            if (s[i] == '"') {
+                val value = readJsonString() ?: return null
+                result[key] = value
+            } else {
+                if (!skipJsonValue()) return null
+            }
+            skipWs()
+            if (i < n && s[i] == ',') {
+                i++
+            } else if (i < n && s[i] == '}') {
+                return result
+            }
+        }
+        return result
+    }
+
+    /**
+     * Parses one NDJSON line emitted by `yt-dlp --flat-playlist --dump-json`.
+     * Returns `PlaylistEntry to optionalPlaylistTitle` or `null` for unavailable/non-entry lines.
+     */
+    fun parseFlatPlaylistEntryJson(
+        line: String,
+        sourceUrl: String,
+    ): Pair<PlaylistEntry, String?>? {
+        val fields = extractTopLevelJsonStrings(line) ?: return null
+        val title = fields["title"]?.trim()?.ifEmpty { null }
+        if (title != null && isUnavailablePlaylistTitle(title)) {
+            return null
+        }
+
+        val id = fields["id"]?.trim()?.ifEmpty { null }
+        val httpCandidate = listOfNotNull(fields["webpage_url"], fields["url"])
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
+
+        val musicSource = isMusicYoutubeUrl(sourceUrl)
+        val rawEntryUrl = if (musicSource) {
+            if (id != null) {
+                val candidateIsYt = httpCandidate == null ||
+                    DetectedPlatform.detect(httpCandidate) == DetectedPlatform.YouTube
+                if (candidateIsYt) {
+                    "https://music.youtube.com/watch?v=$id"
+                } else {
+                    httpCandidate
+                }
+            } else {
+                httpCandidate ?: return null
+            }
+        } else {
+            httpCandidate ?: id?.let { "https://www.youtube.com/watch?v=$it" } ?: return null
+        }
+
+        val normalizedEntryUrl = normalizeUrl(rawEntryUrl).getOrNull() ?: return null
+        val playlistTitle = (fields["playlist_title"] ?: fields["playlist"])
+            ?.trim()
+            ?.ifEmpty { null }
+
+        return PlaylistEntry(url = normalizedEntryUrl, title = title) to playlistTitle
+    }
+
+    fun buildPlaylistProbeOptions(
+        url: String,
+        cookiesFilePath: String? = null,
+    ): List<Pair<String, String?>> {
+        validateDownloadUrl(url)
+        val safeCookiesPath = validateCookiesFilePath(cookiesFilePath)
+        val options = mutableListOf<Pair<String, String?>>(
+            "--flat-playlist" to null,
+            "--dump-json" to null,
+            "--yes-playlist" to null,
+            "--no-warnings" to null,
+            "--ignore-errors" to null,
+            "--socket-timeout" to "20",
+        )
+        if (safeCookiesPath != null) {
+            options.add("--cookies" to safeCookiesPath)
+        }
+        return options
+    }
+
+    fun buildPlaylistExpansionRequest(
+        url: String,
+        cookiesFilePath: String? = null,
+    ): YoutubeDLRequest {
+        val options = buildPlaylistProbeOptions(url, cookiesFilePath)
+        val request = YoutubeDLRequest(url)
+        for ((flag, value) in options) {
             if (value != null) {
                 request.addOption(flag, value)
             } else {
@@ -737,7 +1183,7 @@ object YtDlpConfigBuilder {
                 "use --cookies",
                 "cookies are needed",
                 "iniciar sesión",
-            ) -> "Este contenido requiere iniciar sesión (es privado, +18 o delicado). Iniciá sesión desde Ajustes → Sesión y red."
+            ) -> "Algunos videos requieren cuenta. Iniciá sesión desde Ajustes → Sesión y red."
 
             containsAny(
                 joined,

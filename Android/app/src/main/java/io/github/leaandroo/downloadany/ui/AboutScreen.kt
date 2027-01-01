@@ -34,9 +34,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -44,10 +46,14 @@ import androidx.compose.ui.unit.sp
 import io.github.leaandroo.downloadany.BuildConfig
 import io.github.leaandroo.downloadany.R
 import io.github.leaandroo.downloadany.service.AppUpdater
+import io.github.leaandroo.downloadany.service.DiagnosticReport
+import io.github.leaandroo.downloadany.service.DiagnosticSeverity
 import io.github.leaandroo.downloadany.service.DownloadEngineState
 import io.github.leaandroo.downloadany.service.DownloadStatus
+import io.github.leaandroo.downloadany.service.HealthDiagnostics
 import io.github.leaandroo.downloadany.service.RuntimeState
 import io.github.leaandroo.downloadany.service.UpdateStatus
+import io.github.leaandroo.downloadany.ui.theme.AccentAmber
 import io.github.leaandroo.downloadany.ui.theme.BorderDark
 import io.github.leaandroo.downloadany.ui.theme.CardDark
 import io.github.leaandroo.downloadany.ui.theme.InputDark
@@ -104,17 +110,25 @@ private val Credits = listOf(
 @Composable
 fun AboutScreen(
     engineState: DownloadEngineState,
+    diagnosticReport: DiagnosticReport?,
+    diagnosticRunning: Boolean,
+    onRunDiagnostics: () -> Unit,
     onStartUpdate: () -> Unit,
+    onRetryRuntime: () -> Unit,
     onClearLogs: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
+    val clipboardManager = LocalClipboardManager.current
     var updateActionMessage by remember(engineState.updateStatus) { mutableStateOf<String?>(null) }
-    val isDownloading = engineState.downloadStatus is DownloadStatus.Running
+    var reportCopied by remember(diagnosticReport) { mutableStateOf(false) }
+    val isDownloading = engineState.downloadStatus is DownloadStatus.Running ||
+        engineState.queue.any { it.status.isInFlight }
     val isUpdating = engineState.updateStatus is UpdateStatus.Updating
-    val isReady = engineState.runtimeState is RuntimeState.Ready
-    val canUpdate = isReady && !isDownloading && !isUpdating
+    val isPreparing = engineState.runtimeState is RuntimeState.Preparing
+    val failedRuntime = engineState.runtimeState as? RuntimeState.Failed
+    val canUpdate = !isPreparing && !isDownloading && !isUpdating
 
     Column(
         modifier = modifier
@@ -245,25 +259,49 @@ fun AboutScreen(
                     lineHeight = 20.sp,
                 )
 
-                Surface(
-                    onClick = {
-                        if (canUpdate) {
-                            updateActionMessage = null
-                            onStartUpdate()
-                        }
-                    },
-                    enabled = canUpdate,
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (canUpdate) PillWhite else Color(0xFF222222),
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = if (isUpdating) "Actualizando..." else "Buscar actualizaciones",
-                        color = if (canUpdate) OnPillWhite else TextMuted,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                    )
+                    Surface(
+                        onClick = {
+                            if (canUpdate) {
+                                updateActionMessage = null
+                                onStartUpdate()
+                            }
+                        },
+                        enabled = canUpdate,
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (canUpdate) PillWhite else Color(0xFF222222),
+                    ) {
+                        Text(
+                            text = if (isUpdating) "Actualizando..." else "Buscar actualizaciones",
+                            color = if (canUpdate) OnPillWhite else TextMuted,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        )
+                    }
+
+                    if (failedRuntime != null) {
+                        Surface(
+                            onClick = onRetryRuntime,
+                            enabled = !isDownloading && !isUpdating,
+                            shape = RoundedCornerShape(12.dp),
+                            color = StatusRedBg,
+                            border = BorderStroke(1.dp, StatusRedBorder),
+                        ) {
+                            Text(
+                                text = "Reintentar motor",
+                                color = StatusRed,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
                 }
 
                 when (val status = engineState.updateStatus) {
@@ -431,6 +469,156 @@ fun AboutScreen(
                 logs = engineState.logs,
                 onClearLogs = onClearLogs,
             )
+        }
+
+        // Health & network diagnostics card
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = CardDark,
+            border = BorderStroke(1.dp, BorderDark),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "DIAGNÓSTICO DE SALUD",
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 1.sp,
+                )
+
+                Text(
+                    text = "Comprobá el estado de yt-dlp, FFmpeg, espacio libre, permisos, cookies y conectividad HTTPS en un toque.",
+                    color = TextSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        onClick = {
+                            if (!diagnosticRunning) {
+                                reportCopied = false
+                                onRunDiagnostics()
+                            }
+                        },
+                        enabled = !diagnosticRunning,
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (!diagnosticRunning) PillWhite else Color(0xFF222222),
+                    ) {
+                        Text(
+                            text = if (diagnosticRunning) "Analizando..." else "Ejecutar diagnóstico",
+                            color = if (!diagnosticRunning) OnPillWhite else TextMuted,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        )
+                    }
+
+                    if (diagnosticReport != null && !diagnosticRunning) {
+                        Surface(
+                            onClick = {
+                                val text = HealthDiagnostics.formatRedactedReport(
+                                    report = diagnosticReport,
+                                    recentLogs = engineState.logs,
+                                )
+                                clipboardManager.setText(AnnotatedString(text))
+                                reportCopied = true
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (reportCopied) StatusGreenBg else SurfaceDark,
+                            border = BorderStroke(
+                                1.dp,
+                                if (reportCopied) StatusGreenBorder else BorderDark,
+                            ),
+                        ) {
+                            Text(
+                                text = if (reportCopied) "¡Reporte copiado!" else "Copiar reporte redactado",
+                                color = if (reportCopied) StatusGreen else TextSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+                }
+
+                if (diagnosticReport != null) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        diagnosticReport.checks.forEach { check ->
+                            val (badgeBg, badgeBorder, badgeText) = when (check.severity) {
+                                DiagnosticSeverity.OK -> Triple(StatusGreenBg, StatusGreenBorder, StatusGreen)
+                                DiagnosticSeverity.WARNING -> Triple(Color(0xFF2B2110), Color(0xFF664918), AccentAmber)
+                                DiagnosticSeverity.ERROR -> Triple(StatusRedBg, StatusRedBorder, StatusRed)
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(InputDark)
+                                    .border(1.dp, BorderDark, RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = check.title,
+                                        color = TextPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = check.summary,
+                                        color = TextSecondary,
+                                        fontSize = 12.sp,
+                                        lineHeight = 16.sp,
+                                    )
+                                    check.detail?.takeIf { it.isNotBlank() }?.let { detail ->
+                                        Text(
+                                            text = detail,
+                                            color = TextMuted,
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            lineHeight = 15.sp,
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = badgeBg,
+                                    border = BorderStroke(1.dp, badgeBorder),
+                                ) {
+                                    Text(
+                                        text = check.severity.uiLabel,
+                                        color = badgeText,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Credits card

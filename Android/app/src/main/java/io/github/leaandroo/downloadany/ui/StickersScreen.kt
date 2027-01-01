@@ -13,6 +13,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -55,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,6 +66,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -71,6 +74,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.leaandroo.downloadany.core.DownloadHistoryStore
 import io.github.leaandroo.downloadany.stickers.StickerConverter
 import io.github.leaandroo.downloadany.stickers.StickerEntry
@@ -110,10 +116,17 @@ fun StickersScreen(
     onGoToDownload: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var showRenameDialog by remember { mutableStateOf(false) }
-    var renameInput by remember { mutableStateOf(pack.name) }
-    var previewTarget by remember { mutableStateOf<StickerEntry?>(null) }
-    var detailsTarget by remember { mutableStateOf<StickerEntry?>(null) }
+    var showRenameDialog by rememberSaveable { mutableStateOf(false) }
+    var renameInput by rememberSaveable { mutableStateOf(pack.name) }
+    var previewTargetId by rememberSaveable { mutableStateOf<String?>(null) }
+    var detailsTargetId by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val previewTarget = remember(previewTargetId, pack.stickers) {
+        previewTargetId?.let { id -> pack.stickers.firstOrNull { it.id == id } }
+    }
+    val detailsTarget = remember(detailsTargetId, pack.stickers) {
+        detailsTargetId?.let { id -> pack.stickers.firstOrNull { it.id == id } }
+    }
 
     LaunchedEffect(feedback) {
         if (feedback != null) {
@@ -199,7 +212,8 @@ fun StickersScreen(
                         "Tu paquete animado con audio está listo para enviarse a WhatsApp."
                     } else {
                         val missing = StickerPackStore.MIN_STICKERS_FOR_WHATSAPP - count
-                        "WhatsApp exige al menos ${StickerPackStore.MIN_STICKERS_FOR_WHATSAPP} stickers por paquete (te faltan $missing)."
+                        val missingText = if (missing == 1) "te falta 1" else "te faltan $missing"
+                        "WhatsApp exige al menos ${StickerPackStore.MIN_STICKERS_FOR_WHATSAPP} stickers por paquete ($missingText)."
                     },
                     color = TextSecondary,
                     fontSize = 12.sp,
@@ -357,11 +371,11 @@ fun StickersScreen(
                 items(pack.stickers, key = { it.id }) { entry ->
                     StickerGridCard(
                         entry = entry,
-                        onPreview = { previewTarget = entry },
-                        onLongPress = { detailsTarget = entry },
+                        onPreview = { previewTargetId = entry.id },
+                        onLongPress = { detailsTargetId = entry.id },
                         onDelete = {
-                            if (previewTarget?.id == entry.id) previewTarget = null
-                            if (detailsTarget?.id == entry.id) detailsTarget = null
+                            if (previewTargetId == entry.id) previewTargetId = null
+                            if (detailsTargetId == entry.id) detailsTargetId = null
                             onRemoveSticker(entry.id)
                         },
                     )
@@ -375,10 +389,10 @@ fun StickersScreen(
         StickerPreviewDialog(
             entry = activePreview,
             onShowDetails = {
-                previewTarget = null
-                detailsTarget = activePreview
+                previewTargetId = null
+                detailsTargetId = activePreview.id
             },
-            onDismiss = { previewTarget = null },
+            onDismiss = { previewTargetId = null },
         )
     }
 
@@ -386,7 +400,7 @@ fun StickersScreen(
     if (inspectedSticker != null) {
         StickerDetailsDialog(
             entry = inspectedSticker,
-            onDismiss = { detailsTarget = null },
+            onDismiss = { detailsTargetId = null },
         )
     }
 
@@ -413,10 +427,10 @@ private fun StickerGridCard(
     onLongPress: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val context = LocalContext.current
+    val appContext = LocalContext.current.applicationContext
     val preview by produceState<ImageBitmap?>(initialValue = null, key1 = entry.imageFileName) {
         value = withContext(Dispatchers.IO) {
-            val file = File(StickerPackStore.packDir(context), entry.imageFileName)
+            val file = File(StickerPackStore.packDir(appContext), entry.imageFileName)
             if (!file.isFile) return@withContext null
             runCatching {
                 BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap()
@@ -467,24 +481,33 @@ private fun StickerGridCard(
                     )
                 }
 
-                // Top-right delete button
-                Surface(
-                    onClick = onDelete,
+                // Top-right delete button with a 48dp accessible touch target
+                Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .size(26.dp),
-                    shape = CircleShape,
-                    color = Color(0xCC181818),
-                    border = BorderStroke(1.dp, BorderDark),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Eliminar sticker",
-                            tint = StatusRed,
-                            modifier = Modifier.size(14.dp),
+                        .size(48.dp)
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = "Eliminar sticker",
+                            onClick = onDelete,
                         )
+                        .padding(6.dp),
+                    contentAlignment = Alignment.TopEnd,
+                ) {
+                    Surface(
+                        modifier = Modifier.size(26.dp),
+                        shape = CircleShape,
+                        color = Color(0xCC181818),
+                        border = BorderStroke(1.dp, BorderDark),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Eliminar sticker",
+                                tint = StatusRed,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -656,8 +679,20 @@ private fun StickerPreviewDialog(
         }
     }
 
-    DisposableEffect(entry.id) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, entry.id) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                isPlaying = false
+                releaseAudio()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    runCatching { (drawable as? AnimatedImageDrawable)?.stop() }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             isAudioPrepared = false
             playerGuard.dispose()
         }
@@ -908,13 +943,13 @@ private fun StickerDetailsDialog(
     entry: StickerEntry,
     onDismiss: () -> Unit,
 ) {
-    val context = LocalContext.current
+    val appContext = LocalContext.current.applicationContext
     val probed by produceState(
         initialValue = ProbedStickerSpecs(512, 512, 0L),
         key1 = entry.id,
     ) {
         value = withContext(Dispatchers.IO) {
-            val dir = StickerPackStore.packDir(context)
+            val dir = StickerPackStore.packDir(appContext)
             val webpFile = File(dir, entry.imageFileName)
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             if (webpFile.isFile) {

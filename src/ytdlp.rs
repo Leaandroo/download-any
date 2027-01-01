@@ -5,11 +5,12 @@ use crate::utils::{
     terminate_process_tree, unique_numbered_path,
 };
 use anyhow::{Context, Result, bail};
-use std::ffi::OsString;
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -56,8 +57,20 @@ fn parse_url_with_default_scheme(raw_url: &str) -> Option<Url> {
         format!("https://{trimmed}")
     };
     let parsed = Url::parse(&normalized).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
+    if !matches!(parsed.scheme(), "http" | "https") {
         return None;
+    }
+    match parsed.host()? {
+        url::Host::Domain(domain) => {
+            if domain.is_empty()
+                || domain.starts_with('.')
+                || domain.ends_with('.')
+                || !domain.contains('.')
+            {
+                return None;
+            }
+        }
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => {}
     }
     Some(parsed)
 }
@@ -323,10 +336,10 @@ fn redact_inline_flags_and_headers_line(line: &str) -> String {
 
         if at_boundary {
             let rest = &line[i..];
-            if let Some(header) = SENSITIVE_HTTP_HEADERS
-                .iter()
-                .find(|h| rest.len() >= h.len() && rest[..h.len()].eq_ignore_ascii_case(h))
-            {
+            if let Some(header) = SENSITIVE_HTTP_HEADERS.iter().find(|h| {
+                rest.len() >= h.len()
+                    && rest.as_bytes()[..h.len()].eq_ignore_ascii_case(h.as_bytes())
+            }) {
                 let closing_quote = if i > 0 && matches!(bytes[i - 1], b'"' | b'\'') {
                     Some(bytes[i - 1] as char)
                 } else {
@@ -421,6 +434,24 @@ fn format_redacted_command<S: AsRef<str>>(program: &str, args: &[S]) -> String {
     format!("{program} {}", redact_command_args(args).join(" "))
 }
 
+fn format_redacted_command_os(program: &str, args: &[OsString]) -> String {
+    let lossy: Vec<String> = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    format_redacted_command(program, &lossy)
+}
+
+const MAX_COLLECTED_LOGS: usize = 2000;
+const MAX_PIPE_LINE_BYTES: usize = 64 * 1024;
+
+fn push_bounded_log(logs: &mut VecDeque<String>, line: String) {
+    if logs.len() >= MAX_COLLECTED_LOGS {
+        logs.pop_front();
+    }
+    logs.push_back(line);
+}
+
 fn write_error_log(target_dir: &Path, url: &str, command_preview: &str, logs: &[String]) {
     let safe_url = redact_sensitive_text(url);
     let safe_preview = redact_sensitive_text(command_preview);
@@ -432,26 +463,69 @@ fn write_error_log(target_dir: &Path, url: &str, command_preview: &str, logs: &[
     let _ = std::fs::write(target_dir.join("error-log.txt"), log_body);
 }
 
-/// Reads a child pipe line by line until EOF, never stopping on invalid UTF-8.
+const PIPE_READ_BUFFER_BYTES: usize = 32 * 1024;
+
+/// Reads a child pipe line by line until EOF, never stopping on invalid UTF-8 and capping
+/// per-line memory usage so an unbounded single line cannot exhaust RAM.
 /// Stopping early would close the pipe and make yt-dlp fail with
 /// `[Errno 22] Invalid argument` (Windows) / broken pipe on its next write.
 fn for_each_line_lossy<R: std::io::Read>(source: R, mut f: impl FnMut(&str)) {
-    let mut reader = BufReader::new(source);
+    let mut reader = BufReader::with_capacity(PIPE_READ_BUFFER_BYTES, source);
     let mut buf = Vec::new();
+    let mut overflow = false;
     loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => break,
-            Ok(_) => {
-                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        let chunk = match reader.fill_buf() {
+            Ok(&[]) => {
+                if !buf.is_empty() || overflow {
+                    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                        buf.pop();
+                    }
+                    let decoded = String::from_utf8_lossy(&buf);
+                    f(&decoded);
+                    buf.clear();
+                }
+                break;
+            }
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+
+        let mut consumed = 0usize;
+        while consumed < chunk.len() {
+            if let Some(rel_nl) = chunk[consumed..].iter().position(|&b| b == b'\n') {
+                let slice = &chunk[consumed..consumed + rel_nl];
+                if !overflow {
+                    let remaining = MAX_PIPE_LINE_BYTES.saturating_sub(buf.len());
+                    if slice.len() <= remaining {
+                        buf.extend_from_slice(slice);
+                    } else {
+                        buf.extend_from_slice(&slice[..remaining]);
+                    }
+                }
+                while matches!(buf.last(), Some(b'\r')) {
                     buf.pop();
                 }
                 let decoded = String::from_utf8_lossy(&buf);
                 f(&decoded);
+                buf.clear();
+                overflow = false;
+                consumed += rel_nl + 1;
+            } else {
+                let slice = &chunk[consumed..];
+                if !overflow {
+                    let remaining = MAX_PIPE_LINE_BYTES.saturating_sub(buf.len());
+                    if slice.len() <= remaining {
+                        buf.extend_from_slice(slice);
+                    } else {
+                        buf.extend_from_slice(&slice[..remaining]);
+                        overflow = true;
+                    }
+                }
+                consumed = chunk.len();
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
         }
+        reader.consume(consumed);
     }
 }
 
@@ -560,6 +634,7 @@ pub fn supports_thumbnail_embedding(config: &DownloadConfig) -> bool {
 /// then keep the requested resolution/framerate, prioritize AV1 (`av01`), and fall back to
 /// other codecs preferring the smallest file size / lowest bitrate.
 const VIDEO_CODEC_SORT_ORDER: &str = "hasvid,ie_pref,lang,res,fps,vcodec:av01,+size,+br";
+const HLS_FALLBACK_SORT_ORDER: &str = "hasvid,ie_pref,lang,proto:m3u8,res,fps";
 
 const BLOCKED_EXTRA_LONG_FLAGS: &[(&str, &str)] = &[
     ("--exec", "--exe"),
@@ -635,12 +710,23 @@ pub fn validate_output_template(raw: &str) -> Result<Option<&str>> {
     Ok(Some(trimmed))
 }
 
-fn validate_output_dir(dir: &Path) -> Result<String> {
-    let rendered = dir.to_string_lossy().to_string();
+fn validate_output_dir(dir: &Path) -> Result<OsString> {
+    let os = dir.as_os_str();
+    if os.is_empty() {
+        bail!("La carpeta de destino contiene caracteres no permitidos.");
+    }
+    let rendered = os.to_string_lossy();
     if rendered.trim().is_empty() || rendered.chars().any(char::is_control) {
         bail!("La carpeta de destino contiene caracteres no permitidos.");
     }
-    Ok(rendered)
+    Ok(os.to_os_string())
+}
+
+fn prefix_os_str(prefix: &str, value: &OsStr) -> OsString {
+    let mut out = OsString::with_capacity(prefix.len() + value.len());
+    out.push(prefix);
+    out.push(value);
+    out
 }
 
 /// Validates a yt-dlp `--limit-rate` value (e.g. `50K`, `4.2M`, `500`).
@@ -799,12 +885,23 @@ pub fn validate_extra_args(raw: &str) -> Result<Vec<String>> {
 }
 
 /// Inserts a yt-dlp CLI flag immediately before the `--` option terminator (or the URL).
-fn insert_ytdlp_flag_before_url(args: &mut Vec<String>, flag: &str) {
+fn insert_ytdlp_flag_before_url(args: &mut Vec<OsString>, flag: &str) {
     let insert_pos = args
         .iter()
-        .rposition(|a| a == "--")
+        .rposition(|a| a == OsStr::new("--"))
         .unwrap_or_else(|| args.len().saturating_sub(1));
-    args.insert(insert_pos, flag.to_string());
+    args.insert(insert_pos, OsString::from(flag));
+}
+
+/// Builds the exact yt-dlp CLI arguments as lossless `OsString`s (preserving non-UTF-8 paths on Unix).
+#[cfg(test)]
+pub fn try_build_ytdlp_args_os(
+    url: &str,
+    config: &DownloadConfig,
+    ffmpeg_dir: &Path,
+    qjs_path: Option<&Path>,
+) -> Result<Vec<OsString>> {
+    build_ytdlp_args_inner(url, config, ffmpeg_dir, qjs_path, None, None, false)
 }
 
 /// Builds the exact yt-dlp CLI arguments using the bundled ffmpeg/ffprobe and QuickJS locations,
@@ -816,7 +913,11 @@ pub fn try_build_ytdlp_args(
     ffmpeg_dir: &Path,
     qjs_path: Option<&Path>,
 ) -> Result<Vec<String>> {
-    build_ytdlp_args_inner(url, config, ffmpeg_dir, qjs_path, None, None)
+    let os_args = build_ytdlp_args_inner(url, config, ffmpeg_dir, qjs_path, None, None, false)?;
+    Ok(os_args
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect())
 }
 
 /// Builds the exact yt-dlp CLI arguments using the bundled ffmpeg/ffprobe and QuickJS locations.
@@ -838,7 +939,8 @@ fn build_ytdlp_args_inner(
     qjs_path: Option<&Path>,
     temp_dir: Option<&Path>,
     override_playlist_item: Option<u32>,
-) -> Result<Vec<String>> {
+    prefer_hls_fallback: bool,
+) -> Result<Vec<OsString>> {
     if url.trim().is_empty() || url.chars().any(char::is_control) {
         bail!("La URL proporcionada no es válida.");
     }
@@ -854,31 +956,35 @@ fn build_ytdlp_args_inner(
     let cookies_file = validate_cookies_file(&config.cookies_file)?;
     let rate_limit = validate_rate_limit(&config.rate_limit)?;
 
-    let mut args = vec![
-        "--newline".to_string(),
-        "--no-quiet".to_string(),
-        "--progress".to_string(),
-        "--progress-template".to_string(),
-        "download:PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress._total_bytes_estimate_str)s".to_string(),
-        "--no-simulate".to_string(),
-        "--print".to_string(),
-        "after_move:SAVED_FILE|%(filepath)s".to_string(),
-        "--ffmpeg-location".to_string(),
-        ffmpeg_dir.to_string_lossy().to_string(),
+    let mut args: Vec<OsString> = vec![
+        OsString::from("--newline"),
+        OsString::from("--no-quiet"),
+        OsString::from("--progress"),
+        OsString::from("--progress-template"),
+        OsString::from(
+            "download:PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress._total_bytes_estimate_str)s",
+        ),
+        OsString::from("--no-simulate"),
+        OsString::from("--print"),
+        OsString::from("after_move:SAVED_FILE|%(filepath)s"),
+        OsString::from("--ffmpeg-location"),
+        ffmpeg_dir.as_os_str().to_os_string(),
     ];
 
     if DetectedPlatform::detect(url) == DetectedPlatform::Twitter
         && config.mode != DownloadMode::AudioOnly
         && config.video_container != VideoContainer::Gif
     {
-        args.push("--print".to_string());
-        args.push("before_dl:MEDIA_URL|%(url)s|%(requested_formats.0.url)s".to_string());
+        args.push(OsString::from("--print"));
+        args.push(OsString::from(
+            "before_dl:MEDIA_URL|%(url)s|%(requested_formats.0.url)s",
+        ));
     }
 
     if let Some(qjs) = qjs_path {
-        args.push("--no-js-runtimes".to_string());
-        args.push("--js-runtimes".to_string());
-        args.push(format!("quickjs:{}", qjs.to_string_lossy()));
+        args.push(OsString::from("--no-js-runtimes"));
+        args.push(OsString::from("--js-runtimes"));
+        args.push(prefix_os_str("quickjs:", qjs.as_os_str()));
     }
 
     // Output path & template (always defaults to the user's Downloads directory).
@@ -886,15 +992,15 @@ fn build_ytdlp_args_inner(
     // can never be misinterpreted by yt-dlp as a `-P TYPE:PATH` prefix or CLI flag.
     // Route intermediate/partial files into a per-download temp directory so cancelling
     // or aborting leaves zero `.part`/`.ytdl`/unmerged garbage files in the output folder.
-    args.push("-P".to_string());
-    args.push(format!("home:{out_dir}"));
+    args.push(OsString::from("-P"));
+    args.push(prefix_os_str("home:", &out_dir));
     if let Some(temp) = temp_dir {
-        args.push("-P".to_string());
-        args.push(format!("temp:{}", temp.to_string_lossy()));
+        args.push(OsString::from("-P"));
+        args.push(prefix_os_str("temp:", temp.as_os_str()));
     }
     if let Some(template) = template {
-        args.push("-o".to_string());
-        args.push(template.to_string());
+        args.push(OsString::from("-o"));
+        args.push(OsString::from(template));
     }
 
     let has_custom_format_sort = extra_args.iter().any(|a| {
@@ -905,71 +1011,112 @@ fn build_ytdlp_args_inner(
     });
 
     // Format selection based on mode + quality + container
+    let sort_order = if prefer_hls_fallback {
+        HLS_FALLBACK_SORT_ORDER
+    } else {
+        VIDEO_CODEC_SORT_ORDER
+    };
     match config.mode {
         DownloadMode::VideoAndAudio => {
             if config.video_container == VideoContainer::Gif {
-                let format_expr = match config.quality.max_height() {
-                    Some(h) => format!("bestvideo[height<={h}]/best[height<={h}]/best"),
-                    None => "bestvideo/best".to_string(),
+                let format_expr = if prefer_hls_fallback {
+                    match config.quality.max_height() {
+                        Some(h) => format!(
+                            "bestvideo[height<={h}][protocol^=m3u8]/best[height<={h}][protocol^=m3u8]/bestvideo[height<={h}]/best[height<={h}]/best"
+                        ),
+                        None => "bestvideo[protocol^=m3u8]/best[protocol^=m3u8]/bestvideo/best"
+                            .to_string(),
+                    }
+                } else {
+                    match config.quality.max_height() {
+                        Some(h) => format!("bestvideo[height<={h}]/best[height<={h}]/best"),
+                        None => "bestvideo/best".to_string(),
+                    }
                 };
-                args.push("-f".to_string());
-                args.push(format_expr);
-                args.push("--recode-video".to_string());
-                args.push("gif".to_string());
+                args.push(OsString::from("-f"));
+                args.push(OsString::from(format_expr));
+                args.push(OsString::from("--recode-video"));
+                args.push(OsString::from("gif"));
             } else {
-                let format_expr = match (config.quality.max_height(), config.video_container) {
-                    (Some(h), VideoContainer::Mp4) => format!(
-                        "bestvideo[height<={h}]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
-                    ),
-                    (Some(h), _) => {
-                        format!("bestvideo[height<={h}]+bestaudio/best[height<={h}]/best")
+                let format_expr = if prefer_hls_fallback {
+                    match config.quality.max_height() {
+                        Some(h) => format!(
+                            "bestvideo[height<={h}][protocol^=m3u8]+bestaudio[protocol^=m3u8]/best[height<={h}][protocol^=m3u8]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+                        ),
+                        None => {
+                            "bestvideo[protocol^=m3u8]+bestaudio[protocol^=m3u8]/best[protocol^=m3u8]/bestvideo+bestaudio/best"
+                                .to_string()
+                        }
                     }
-                    (None, VideoContainer::Mp4) => {
-                        "bestvideo+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string()
+                } else {
+                    match (config.quality.max_height(), config.video_container) {
+                        (Some(h), VideoContainer::Mp4) => format!(
+                            "bestvideo[height<={h}]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+                        ),
+                        (Some(h), _) => {
+                            format!("bestvideo[height<={h}]+bestaudio/best[height<={h}]/best")
+                        }
+                        (None, VideoContainer::Mp4) => {
+                            "bestvideo+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string()
+                        }
+                        (None, _) => "bestvideo+bestaudio/best".to_string(),
                     }
-                    (None, _) => "bestvideo+bestaudio/best".to_string(),
                 };
-                args.push("-f".to_string());
-                args.push(format_expr);
+                args.push(OsString::from("-f"));
+                args.push(OsString::from(format_expr));
 
                 if !has_custom_format_sort {
-                    args.push("-S".to_string());
-                    args.push(VIDEO_CODEC_SORT_ORDER.to_string());
+                    args.push(OsString::from("-S"));
+                    args.push(OsString::from(sort_order));
                 }
 
                 if let Some(ext) = config.video_container.ext() {
-                    args.push("--merge-output-format".to_string());
-                    args.push(ext.to_string());
+                    args.push(OsString::from("--merge-output-format"));
+                    args.push(OsString::from(ext));
                 }
             }
         }
         DownloadMode::AudioOnly => {
-            args.push("-f".to_string());
-            args.push("bestaudio/best".to_string());
-            args.push("-x".to_string());
-            args.push("--audio-format".to_string());
-            args.push(config.audio_format.ytdlp_value().to_string());
-            args.push("--audio-quality".to_string());
-            args.push("0".to_string());
+            let format_expr = if prefer_hls_fallback {
+                "bestaudio[protocol^=m3u8]/bestaudio/best"
+            } else {
+                "bestaudio/best"
+            };
+            args.push(OsString::from("-f"));
+            args.push(OsString::from(format_expr));
+            args.push(OsString::from("-x"));
+            args.push(OsString::from("--audio-format"));
+            args.push(OsString::from(config.audio_format.ytdlp_value()));
+            args.push(OsString::from("--audio-quality"));
+            args.push(OsString::from("0"));
         }
         DownloadMode::VideoOnly => {
-            let format_expr = match config.quality.max_height() {
-                Some(h) => format!("bestvideo[height<={h}]/bestvideo"),
-                None => "bestvideo".to_string(),
+            let format_expr = if prefer_hls_fallback {
+                match config.quality.max_height() {
+                    Some(h) => {
+                        format!("bestvideo[height<={h}][protocol^=m3u8]/bestvideo[height<={h}]/bestvideo")
+                    }
+                    None => "bestvideo[protocol^=m3u8]/bestvideo".to_string(),
+                }
+            } else {
+                match config.quality.max_height() {
+                    Some(h) => format!("bestvideo[height<={h}]/bestvideo"),
+                    None => "bestvideo".to_string(),
+                }
             };
-            args.push("-f".to_string());
-            args.push(format_expr);
+            args.push(OsString::from("-f"));
+            args.push(OsString::from(format_expr));
             if config.video_container == VideoContainer::Gif {
-                args.push("--recode-video".to_string());
-                args.push("gif".to_string());
+                args.push(OsString::from("--recode-video"));
+                args.push(OsString::from("gif"));
             } else {
                 if !has_custom_format_sort {
-                    args.push("-S".to_string());
-                    args.push(VIDEO_CODEC_SORT_ORDER.to_string());
+                    args.push(OsString::from("-S"));
+                    args.push(OsString::from(sort_order));
                 }
                 if let Some(ext) = config.video_container.ext() {
-                    args.push("--remux-video".to_string());
-                    args.push(ext.to_string());
+                    args.push(OsString::from("--remux-video"));
+                    args.push(OsString::from(ext));
                 }
             }
         }
@@ -981,23 +1128,23 @@ fn build_ytdlp_args_inner(
     let allow_youtube_playlist =
         !config.no_playlist && DetectedPlatform::detect(url) == DetectedPlatform::YouTube;
     if let Some(item_idx) = override_playlist_item {
-        args.push("--playlist-items".to_string());
-        args.push(item_idx.to_string());
+        args.push(OsString::from("--playlist-items"));
+        args.push(OsString::from(item_idx.to_string()));
     } else if !allow_youtube_playlist {
-        args.push("--no-playlist".to_string());
-        args.push("--playlist-items".to_string());
-        args.push("1".to_string());
+        args.push(OsString::from("--no-playlist"));
+        args.push(OsString::from("--playlist-items"));
+        args.push(OsString::from("1"));
     } else {
-        args.push("--print".to_string());
-        args.push("before_dl:ITEM_TITLE|%(title)s".to_string());
+        args.push(OsString::from("--print"));
+        args.push(OsString::from("before_dl:ITEM_TITLE|%(title)s"));
     }
 
     if config.download_subtitles {
-        args.push("--write-subs".to_string());
-        args.push("--write-auto-subs".to_string());
+        args.push(OsString::from("--write-subs"));
+        args.push(OsString::from("--write-auto-subs"));
         if let Some(langs) = subtitle_langs {
-            args.push("--sub-langs".to_string());
-            args.push(langs.to_string());
+            args.push(OsString::from("--sub-langs"));
+            args.push(OsString::from(langs));
         }
     }
 
@@ -1005,74 +1152,124 @@ fn build_ytdlp_args_inner(
         && config.mode != DownloadMode::AudioOnly
         && config.video_container != VideoContainer::Gif
     {
-        args.push("--embed-subs".to_string());
+        args.push(OsString::from("--embed-subs"));
     }
 
     if config.embed_thumbnail && supports_thumbnail_embedding(config) {
-        args.push("--embed-thumbnail".to_string());
+        args.push(OsString::from("--embed-thumbnail"));
     }
 
     if config.embed_metadata {
-        args.push("--embed-metadata".to_string());
+        args.push(OsString::from("--embed-metadata"));
     }
 
     if config.sponsorblock_remove {
-        args.push("--sponsorblock-remove".to_string());
-        args.push("sponsor".to_string());
+        args.push(OsString::from("--sponsorblock-remove"));
+        args.push(OsString::from("sponsor"));
     }
 
     if let Some(cookies_file) = cookies_file {
-        args.push("--cookies".to_string());
-        args.push(cookies_file.to_string());
+        args.push(OsString::from("--cookies"));
+        args.push(OsString::from(cookies_file));
     } else if let Some(browser_arg) =
         crate::cookies::resolve_cookies_browser_arg(config.cookies_browser)
     {
-        args.push("--cookies-from-browser".to_string());
-        args.push(browser_arg);
+        args.push(OsString::from("--cookies-from-browser"));
+        args.push(OsString::from(browser_arg));
     }
 
     if let Some(rate) = rate_limit {
-        args.push("--limit-rate".to_string());
-        args.push(rate.to_string());
+        args.push(OsString::from("--limit-rate"));
+        args.push(OsString::from(rate));
     }
 
     let has_custom_trim = extra_args
         .iter()
         .any(|a| a == "--trim-filenames" || a.starts_with("--trim-filenames="));
     if !has_custom_trim {
-        args.push("--trim-filenames".to_string());
-        args.push("180".to_string());
+        args.push(OsString::from("--trim-filenames"));
+        args.push(OsString::from("180"));
+    }
+
+    let has_custom_concurrent_fragments = extra_args.iter().any(|a| {
+        a == "-N"
+            || a.starts_with("-N=")
+            || (a.starts_with("-N") && a.len() > 2 && a.as_bytes()[2].is_ascii_digit())
+            || a == "--concurrent-fragments"
+            || a.starts_with("--concurrent-fragments=")
+    });
+    if !has_custom_concurrent_fragments {
+        args.push(OsString::from("--concurrent-fragments"));
+        args.push(OsString::from("4"));
+    }
+
+    let has_custom_socket_timeout = extra_args
+        .iter()
+        .any(|a| a == "--socket-timeout" || a.starts_with("--socket-timeout="));
+    if !has_custom_socket_timeout {
+        args.push(OsString::from("--socket-timeout"));
+        args.push(OsString::from("20"));
+    }
+
+    let has_custom_retries = extra_args.iter().any(|a| {
+        a == "-R"
+            || a.starts_with("-R=")
+            || a == "--retries"
+            || a.starts_with("--retries=")
+    });
+    if !has_custom_retries {
+        args.push(OsString::from("--retries"));
+        args.push(OsString::from("3"));
+    }
+
+    let has_custom_fragment_retries = extra_args
+        .iter()
+        .any(|a| a == "--fragment-retries" || a.starts_with("--fragment-retries="));
+    if !has_custom_fragment_retries {
+        args.push(OsString::from("--fragment-retries"));
+        args.push(OsString::from("3"));
     }
 
     for extra in extra_args {
-        args.push(extra);
+        args.push(OsString::from(extra));
     }
 
-    args.push("--".to_string());
-    args.push(url.to_string());
+    args.push(OsString::from("--"));
+    args.push(OsString::from(url));
     Ok(args)
 }
 
-/// Simple quote-aware splitter for extra yt-dlp flags.
+/// Simple quote-aware splitter for extra yt-dlp flags, preserving empty quoted arguments (`""`).
 pub fn split_shell_args(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
     let mut in_double = false;
+    let mut has_token = false;
 
     for ch in input.chars() {
         match ch {
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => {
+                in_single = !in_single;
+                has_token = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                has_token = true;
+            }
             c if c.is_whitespace() && !in_single && !in_double => {
-                if !current.is_empty() {
+                if has_token {
                     out.push(std::mem::take(&mut current));
+                    has_token = false;
                 }
             }
-            c => current.push(c),
+            c => {
+                current.push(c);
+                has_token = true;
+            }
         }
     }
-    if !current.is_empty() {
+    if has_token {
         out.push(current);
     }
     out
@@ -1473,7 +1670,11 @@ pub fn parse_progress_line(line: &str) -> Option<(f32, String, String, String)> 
     let rest = line.trim().strip_prefix("PROG|")?;
     let mut parts = rest.split('|');
     let pct_raw = parts.next()?.trim().trim_end_matches('%').trim();
-    let percent = pct_raw.parse::<f32>().ok()?.clamp(0.0, 100.0);
+    let raw_percent = pct_raw.parse::<f32>().ok()?;
+    if !raw_percent.is_finite() {
+        return None;
+    }
+    let percent = raw_percent.clamp(0.0, 100.0);
     let speed = parts.next().unwrap_or("").trim().to_string();
     let eta = parts.next().unwrap_or("").trim().to_string();
     let total = parts.next().unwrap_or("").trim().to_string();
@@ -1764,6 +1965,216 @@ pub fn extract_twitter_media_index(url: &str) -> Option<(String, u32)> {
     Some((base.to_string(), idx))
 }
 
+/// High-level phases tracked by [`DownloadStageProfiler`] during a download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadPhase {
+    Startup,
+    Metadata,
+    Download,
+    PostProcess,
+    Save,
+    Retry,
+}
+
+impl DownloadPhase {
+    fn from_stage_title(title: &str) -> Self {
+        match title {
+            "Preparando descarga" => Self::Startup,
+            "Analizando enlace" | "Procesando contenido" | "Preparando transmisión" => {
+                Self::Metadata
+            }
+            "Descargando video"
+            | "Descargando audio"
+            | "Descargando archivo"
+            | "Descargando GIF"
+            | "Descargando portada"
+            | "Descargando subtítulos"
+            | "Descargando playlist"
+            | "Verificando archivo" => Self::Download,
+            "Uniendo archivos"
+            | "Empaquetando video"
+            | "Convirtiendo video"
+            | "Convirtiendo a GIF"
+            | "Convirtiendo audio"
+            | "Quitando segmentos"
+            | "Incrustando subtítulos"
+            | "Incrustando portada"
+            | "Guardando metadatos"
+            | "Ajustando archivo" => Self::PostProcess,
+            "Guardando archivo" => Self::Save,
+            "Reintentando descarga" => Self::Retry,
+            _ => Self::Metadata,
+        }
+    }
+}
+
+/// Lightweight per-stage wall-clock profiler for download runs.
+#[derive(Debug, Clone)]
+pub struct DownloadStageProfiler {
+    started_at: std::time::Instant,
+    phase_started_at: std::time::Instant,
+    current_phase: DownloadPhase,
+    totals: [Duration; 6],
+    finished: bool,
+}
+
+impl DownloadStageProfiler {
+    pub fn start() -> Self {
+        Self::start_at(std::time::Instant::now())
+    }
+
+    pub fn start_at(now: std::time::Instant) -> Self {
+        Self {
+            started_at: now,
+            phase_started_at: now,
+            current_phase: DownloadPhase::Startup,
+            totals: [Duration::ZERO; 6],
+            finished: false,
+        }
+    }
+
+    fn index(phase: DownloadPhase) -> usize {
+        match phase {
+            DownloadPhase::Startup => 0,
+            DownloadPhase::Metadata => 1,
+            DownloadPhase::Download => 2,
+            DownloadPhase::PostProcess => 3,
+            DownloadPhase::Save => 4,
+            DownloadPhase::Retry => 5,
+        }
+    }
+
+    pub fn enter(&mut self, next: DownloadPhase) {
+        self.enter_at(next, std::time::Instant::now());
+    }
+
+    pub fn enter_at(&mut self, next: DownloadPhase, now: std::time::Instant) {
+        if self.finished || next == self.current_phase {
+            return;
+        }
+        let elapsed = now.saturating_duration_since(self.phase_started_at);
+        self.totals[Self::index(self.current_phase)] += elapsed;
+        self.current_phase = next;
+        self.phase_started_at = now;
+    }
+
+    pub fn enter_stage(&mut self, stage: &DownloadStage) {
+        self.enter(DownloadPhase::from_stage_title(&stage.title));
+    }
+
+    pub fn finish_at(&mut self, now: std::time::Instant) {
+        if self.finished {
+            return;
+        }
+        let elapsed = now.saturating_duration_since(self.phase_started_at);
+        self.totals[Self::index(self.current_phase)] += elapsed;
+        self.phase_started_at = now;
+        self.finished = true;
+    }
+
+    pub fn duration_of(&self, phase: DownloadPhase) -> Duration {
+        self.totals[Self::index(phase)]
+    }
+
+    pub fn format_summary(&mut self) -> String {
+        self.format_summary_at(std::time::Instant::now())
+    }
+
+    pub fn format_summary_at(&mut self, now: std::time::Instant) -> String {
+        self.finish_at(now);
+        let total = now.saturating_duration_since(self.started_at);
+        let labels = [
+            (DownloadPhase::Startup, "inicio"),
+            (DownloadPhase::Metadata, "metadatos"),
+            (DownloadPhase::Download, "descarga"),
+            (DownloadPhase::PostProcess, "FFmpeg"),
+            (DownloadPhase::Save, "guardado"),
+            (DownloadPhase::Retry, "reintento"),
+        ];
+        let mut parts = vec![format!("total {:.1}s", total.as_secs_f64())];
+        for (phase, label) in labels {
+            let d = self.duration_of(phase);
+            if d.as_millis() >= 50 {
+                parts.push(format!("{label} {:.1}s", d.as_secs_f64()));
+            }
+        }
+        format!("Perfil de descarga: {}", parts.join(" · "))
+    }
+}
+
+/// Returns true when the error output indicates a definitive non-retryable failure
+/// (authentication, private/removed/geo-blocked video, rate limit, invalid URL, or local I/O error).
+pub fn is_definitive_download_error(logs: &[String]) -> bool {
+    let combined = extract_error_text(logs);
+    combined.contains("sign in")
+        || combined.contains("login required")
+        || combined.contains("authentication required")
+        || combined.contains("age-restricted")
+        || combined.contains("private video")
+        || combined.contains("this video is private")
+        || combined.contains("account is private")
+        || combined.contains("members-only")
+        || combined.contains("protected tweets")
+        || combined.contains("http error 401")
+        || combined.contains("http error 404")
+        || combined.contains("returned error: 404")
+        || combined.contains("http error 410")
+        || combined.contains("http error 429")
+        || combined.contains("too many requests")
+        || combined.contains("video unavailable")
+        || combined.contains("has been removed")
+        || combined.contains("does not exist")
+        || combined.contains("status not found")
+        || combined.contains("not available in your country")
+        || combined.contains("geo-restricted")
+        || combined.contains("blocked it in your country")
+        || combined.contains("unsupported url")
+        || combined.contains("no video formats found")
+        || combined.contains("no space left on device")
+        || combined.contains("not enough space on the disk")
+        || combined.contains("permission denied")
+        || combined.contains("access is denied")
+        || combined.contains("winerror 5")
+}
+
+/// Removes only partial/temporary yt-dlp artifacts inside `dir` before retrying a failed attempt.
+pub fn clear_partial_retry_artifacts(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let is_partial = lower.ends_with(".part")
+            || lower.ends_with(".ytdl")
+            || lower.contains(".part-frag")
+            || lower.contains(".temp.")
+            || is_ytdlp_unmerged_stream_name(&lower);
+        if is_partial && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Detects yt-dlp unmerged format-stream temp filenames like `title [id].f398.mp4` or `.f139.m4a`.
+fn is_ytdlp_unmerged_stream_name(lower: &str) -> bool {
+    let Some((stem, ext)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    if ext.is_empty() || ext.len() > 6 {
+        return false;
+    }
+    let Some((_, fmt_tag)) = stem.rsplit_once(".f") else {
+        return false;
+    };
+    !fmt_tag.is_empty() && fmt_tag.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Returns `Some((stripped_url, media_index))` when yt-dlp's `--no-playlist` + `/video/<N>` path
 /// falsely rejects a multi-GIF/multi-media Twitter post with `"Media #<N> is not a video"`.
 pub fn should_retry_twitter_media_index(
@@ -1771,7 +2182,7 @@ pub fn should_retry_twitter_media_index(
     url: &str,
     logs: &[String],
 ) -> Option<(String, u32)> {
-    if platform != DetectedPlatform::Twitter {
+    if platform != DetectedPlatform::Twitter || is_definitive_download_error(logs) {
         return None;
     }
     let combined = logs.join("\n").to_ascii_lowercase();
@@ -1782,21 +2193,14 @@ pub fn should_retry_twitter_media_index(
 }
 
 /// Returns true when a YouTube download failed with a transient HTTP 403 Forbidden
-/// (and not an auth/age/private error) and should be automatically retried once with fresh extraction.
+/// (and not an auth/age/private or other definitive error) and should be automatically
+/// retried once with fresh extraction.
 pub fn should_retry_youtube_403(platform: DetectedPlatform, logs: &[String]) -> bool {
-    if platform != DetectedPlatform::YouTube {
+    if platform != DetectedPlatform::YouTube || is_definitive_download_error(logs) {
         return false;
     }
     let combined = logs.join("\n").to_ascii_lowercase();
-    if !combined.contains("http error 403") {
-        return false;
-    }
-    let is_auth_or_restricted = combined.contains("sign in")
-        || combined.contains("age-restricted")
-        || combined.contains("private video")
-        || combined.contains("members-only")
-        || combined.contains("login required");
-    !is_auth_or_restricted
+    combined.contains("http error 403")
 }
 
 fn is_informative_log_line(trimmed_lower: &str) -> bool {
@@ -1989,7 +2393,7 @@ pub fn classify_download_error(logs: &[String]) -> String {
         || combined.contains("cookies are needed")
         || combined.contains("cookies-from-browser")
     {
-        return "Este contenido requiere iniciar sesión (es privado, +18 o delicado). Activá 'Automático' o usá 'Iniciar sesión' en Ajustes → Sesión y red.".to_string();
+        return "Algunos videos requieren cuenta. Activá 'Automático' o iniciá sesión en Ajustes → Sesión y red.".to_string();
     }
 
     // 6. Unavailable / deleted / HTTP 404
@@ -2091,6 +2495,111 @@ pub fn is_trusted_gif_cdn_url(candidate: &str) -> bool {
     parsed
         .host_str()
         .is_some_and(|h| is_trusted_gif_cdn_host(&h.to_ascii_lowercase()))
+}
+
+/// Maximum clipboard text length scanned for supported URLs.
+pub const MAX_CLIPBOARD_SCAN_CHARS: usize = 4096;
+
+/// Extracts and normalizes a supported platform or GIF URL from clipboard text.
+/// Only returns URLs for recognized media sources (YouTube, Twitter/X, Instagram, or direct/page GIFs)
+/// so unrelated copied links never trigger noisy suggestions.
+pub fn extract_supported_clipboard_url(raw: &str) -> Option<(String, DetectedPlatform)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let bounded: String = trimmed.chars().take(MAX_CLIPBOARD_SCAN_CHARS).collect();
+    let lower = bounded.to_ascii_lowercase();
+    let candidate = if let Some(idx) = lower.find("https://").or_else(|| lower.find("http://")) {
+        let rest = &bounded[idx..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        rest[..end].trim_end_matches(['.', ',', ';', '!', ')', ']', '"', '\''])
+    } else if !bounded.chars().any(char::is_whitespace) {
+        bounded.trim_end_matches(['.', ',', ';', '!', ')', ']', '"', '\''])
+    } else {
+        return None;
+    };
+
+    let normalized = normalize_url(candidate).ok()?;
+    let platform = DetectedPlatform::detect(&normalized);
+    let is_supported = matches!(
+        platform,
+        DetectedPlatform::YouTube | DetectedPlatform::Twitter | DetectedPlatform::Instagram
+    ) || is_direct_gif_url(&normalized)
+        || is_gif_page_host(&normalized);
+
+    is_supported.then_some((normalized, platform))
+}
+
+/// Tracks opt-in clipboard link suggestions while remembering the last dismissed or accepted link
+/// so the same URL is never suggested twice.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ClipboardSuggestionTracker {
+    pending: Option<(String, DetectedPlatform)>,
+    last_handled: Option<String>,
+}
+
+impl ClipboardSuggestionTracker {
+    pub fn pending(&self) -> Option<(&str, DetectedPlatform)> {
+        self.pending.as_ref().map(|(url, p)| (url.as_str(), *p))
+    }
+
+    pub fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn evaluate(
+        &mut self,
+        clipboard_text: &str,
+        current_input_url: &str,
+    ) -> Option<(&str, DetectedPlatform)> {
+        let Some((normalized, platform)) = extract_supported_clipboard_url(clipboard_text) else {
+            return self.pending();
+        };
+
+        let current_norm = normalize_url(current_input_url).ok();
+        if current_norm.as_deref() == Some(normalized.as_str())
+            || self.last_handled.as_deref() == Some(normalized.as_str())
+        {
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|(p_url, _)| p_url == &normalized)
+            {
+                self.pending = None;
+            }
+            return self.pending();
+        }
+
+        self.pending = Some((normalized, platform));
+        self.pending()
+    }
+
+    pub fn accept(&mut self) -> Option<String> {
+        let (url, _) = self.pending.take()?;
+        self.last_handled = Some(url.clone());
+        Some(url)
+    }
+
+    pub fn dismiss(&mut self) {
+        if let Some((url, _)) = self.pending.take() {
+            self.last_handled = Some(url);
+        }
+    }
+
+    pub fn mark_handled_url(&mut self, raw_url: &str) {
+        if let Ok(normalized) = normalize_url(raw_url) {
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|(p_url, _)| p_url == &normalized)
+            {
+                self.pending = None;
+            }
+            self.last_handled = Some(normalized);
+        }
+    }
 }
 
 /// Returns true if the URL points directly to a `.gif` file over HTTP/HTTPS.
@@ -2207,8 +2716,51 @@ fn build_gif_download_curl_args(url: &str, dest_path: &Path) -> Result<Vec<OsStr
     ])
 }
 
+fn strip_gif_suffix_case_insensitive(s: &str) -> Option<&str> {
+    if s.len() >= 4
+        && s.is_char_boundary(s.len() - 4)
+        && s[s.len() - 4..].eq_ignore_ascii_case(".gif")
+    {
+        Some(&s[..s.len() - 4])
+    } else {
+        None
+    }
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).trim_end();
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Builds a safe `.gif` filename from a direct GIF URL, avoiding collisions in `target_dir`.
 fn build_unique_gif_path(target_dir: &Path, gif_url: &str) -> std::path::PathBuf {
+    const MAX_STEM_CHARS: usize = 120;
+
     let raw_name = Url::parse(gif_url)
         .ok()
         .and_then(|u| {
@@ -2219,23 +2771,37 @@ fn build_unique_gif_path(target_dir: &Path, gif_url: &str) -> std::path::PathBuf
 
     let sanitized: String = raw_name
         .chars()
+        .filter(|c| !c.is_control())
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             other => other,
         })
         .collect();
     let trimmed = sanitized.trim().trim_matches('.');
-    let stem = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("giphy.gif") {
+    let mut stem = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("giphy.gif") {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         format!("gif_{ts}")
-    } else if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".gif") {
-        trimmed[..trimmed.len() - 4].to_string()
+    } else if let Some(stripped) = strip_gif_suffix_case_insensitive(trimmed) {
+        stripped.trim().trim_matches('.').to_string()
     } else {
         trimmed.to_string()
     };
+
+    if stem.chars().count() > MAX_STEM_CHARS {
+        stem = stem.chars().take(MAX_STEM_CHARS).collect::<String>();
+        stem = stem.trim().trim_matches('.').to_string();
+    }
+
+    if stem.is_empty() || is_windows_reserved_device_name(&stem) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        stem = format!("gif_{ts}");
+    }
 
     unique_numbered_path(target_dir, &stem, "gif", None)
 }
@@ -2264,11 +2830,35 @@ fn resolve_direct_gif_url(
 }
 
 const DOWNLOAD_TEMP_DIR_PREFIX: &str = ".download-any-tmp-";
+#[cfg(windows)]
+const PYINSTALLER_TEMP_DIR_PREFIX: &str = "da-mei-";
 
-/// Scans the top level of `dir` and removes abandoned `.download-any-tmp-*` directories
-/// whose modification time is at least `max_age` old. Never follows symlinks and never
-/// removes regular files or unrelated user folders.
-pub fn cleanup_stale_temp_dirs_in(dir: &Path, max_age: Duration) -> usize {
+#[cfg(windows)]
+fn set_hidden_attribute_windows(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+        fn SetFileAttributesW(lp_file_name: *const u16, dw_file_attributes: u32) -> i32;
+    }
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return;
+    }
+    wide.push(0);
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 buffer alive for both calls.
+    unsafe {
+        let existing = GetFileAttributesW(wide.as_ptr());
+        if existing != u32::MAX {
+            let _ = SetFileAttributesW(wide.as_ptr(), existing | FILE_ATTRIBUTE_HIDDEN);
+        }
+    }
+}
+
+fn cleanup_stale_prefixed_dirs_in(dir: &Path, prefix: &str, max_age: Duration) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -2280,7 +2870,7 @@ pub fn cleanup_stale_temp_dirs_in(dir: &Path, max_age: Duration) -> usize {
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        if !name.starts_with(DOWNLOAD_TEMP_DIR_PREFIX) {
+        if !name.starts_with(prefix) {
             continue;
         }
 
@@ -2311,6 +2901,29 @@ pub fn cleanup_stale_temp_dirs_in(dir: &Path, max_age: Duration) -> usize {
     removed
 }
 
+/// Scans the top level of `dir` and removes abandoned `.download-any-tmp-*` directories
+/// whose modification time is at least `max_age` old. Never follows symlinks and never
+/// removes regular files or unrelated user folders.
+pub fn cleanup_stale_temp_dirs_in(dir: &Path, max_age: Duration) -> usize {
+    cleanup_stale_prefixed_dirs_in(dir, DOWNLOAD_TEMP_DIR_PREFIX, max_age)
+}
+
+/// Removes abandoned per-process Windows PyInstaller temp directories (`da-mei-*`) from
+/// the system temp directory so cancelled downloads do not leak `_MEI*` folders.
+pub fn cleanup_stale_pyinstaller_temp_dirs(max_age: Duration) -> usize {
+    #[cfg(windows)]
+    {
+        cleanup_stale_prefixed_dirs_in(&std::env::temp_dir(), PYINSTALLER_TEMP_DIR_PREFIX, max_age)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = max_age;
+        0
+    }
+}
+
+static DOWNLOAD_TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Per-download temporary staging folder placed inside the output directory so
 /// completed files move atomically on the same filesystem while cancelled or failed
 /// downloads leave zero partial/intermediate files behind.
@@ -2325,7 +2938,24 @@ impl DownloadTempDir {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = target_dir.join(format!("{DOWNLOAD_TEMP_DIR_PREFIX}{pid}-{nanos}"));
+        let seq = DOWNLOAD_TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = target_dir.join(format!("{DOWNLOAD_TEMP_DIR_PREFIX}{pid}-{nanos}-{seq}"));
+        std::fs::create_dir_all(&path).ok()?;
+        #[cfg(windows)]
+        set_hidden_attribute_windows(&path);
+        Some(Self { path })
+    }
+
+    #[cfg(windows)]
+    fn create_pyinstaller_temp() -> Option<Self> {
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = DOWNLOAD_TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("{PYINSTALLER_TEMP_DIR_PREFIX}{pid}-{nanos}-{seq}"));
         std::fs::create_dir_all(&path).ok()?;
         Some(Self { path })
     }
@@ -2367,6 +2997,7 @@ pub fn start_download(
     let cancelled = cancel_handle.cancelled.clone();
 
     std::thread::spawn(move || {
+        let mut profiler = DownloadStageProfiler::start();
         let _ = tx.send(DownloadEvent::Stage(DownloadStage::preparing()));
 
         let url = match normalize_url(&raw_url) {
@@ -2394,6 +3025,7 @@ pub fn start_download(
 
         // Handle direct `.gif` URLs and Tenor/Giphy pages directly (yt-dlp rejects `image/gif`).
         if is_direct_gif_url(&url) || is_gif_page_host(&url) {
+            profiler.enter(DownloadPhase::Metadata);
             let _ = tx.send(DownloadEvent::Stage(DownloadStage::new(
                 "Analizando enlace",
                 "Buscando animación GIF...",
@@ -2429,6 +3061,7 @@ pub fn start_download(
                 command_preview: preview.clone(),
             });
 
+            profiler.enter(DownloadPhase::Download);
             let _ = tx.send(DownloadEvent::Stage(DownloadStage::new(
                 "Descargando GIF",
                 "Descargando animación...",
@@ -2452,6 +3085,7 @@ pub fn start_download(
                     });
                 }
                 Ok(Some(out)) if out.status.success() && dest_path.is_file() => {
+                    profiler.enter(DownloadPhase::Save);
                     if !has_valid_gif_magic(&dest_path) {
                         let _ = std::fs::remove_file(&dest_path);
                         let logs = vec![
@@ -2465,6 +3099,7 @@ pub fn start_download(
                         });
                         return;
                     }
+                    let _ = tx.send(DownloadEvent::Log(profiler.format_summary()));
                     let _ = tx.send(DownloadEvent::Progress {
                         percent: 100.0,
                         speed: String::new(),
@@ -2485,6 +3120,7 @@ pub fn start_download(
                     } else {
                         vec![err_text]
                     };
+                    let _ = tx.send(DownloadEvent::Log(profiler.format_summary()));
                     write_error_log(&target_dir, &url, &preview, &logs);
                     let _ = tx.send(DownloadEvent::Finished {
                         success: false,
@@ -2524,6 +3160,7 @@ pub fn start_download(
             runtime.qjs_path.as_deref(),
             temp_dir_path,
             None,
+            false,
         ) {
             Ok(a) => a,
             Err(err) => {
@@ -2535,7 +3172,7 @@ pub fn start_download(
                 return;
             }
         };
-        let preview = format_redacted_command("yt-dlp", &args);
+        let preview = format_redacted_command_os("yt-dlp", &args);
         let _ = tx.send(DownloadEvent::Started {
             command_preview: preview.clone(),
         });
@@ -2554,8 +3191,15 @@ pub fn start_download(
                 return;
             }
 
+            #[cfg(windows)]
+            let _pyinstaller_tmp = DownloadTempDir::create_pyinstaller_temp();
+
             let mut cmd = ytdlp_command(&runtime.ytdlp_path);
             configure_process_group(&mut cmd);
+            #[cfg(windows)]
+            if let Some(ref py_tmp) = _pyinstaller_tmp {
+                cmd.env("TEMP", py_tmp.path()).env("TMP", py_tmp.path());
+            }
             cmd.args(&current_args)
                 .env("PYTHONUNBUFFERED", "1")
                 .stdin(Stdio::null())
@@ -2595,8 +3239,8 @@ pub fn start_download(
 
             // Read stderr in a helper thread so pipes never deadlock
             let tx_err = tx.clone();
-            let err_thread = std::thread::spawn(move || -> Vec<String> {
-                let mut lines = Vec::new();
+            let err_thread = std::thread::spawn(move || -> VecDeque<String> {
+                let mut lines = VecDeque::new();
                 if let Some(stderr) = stderr {
                     for_each_line_lossy(stderr, |line| {
                         let trimmed = line.trim();
@@ -2612,31 +3256,32 @@ pub fn start_download(
                             }
                             let s = redact_sensitive_text(trimmed);
                             let _ = tx_err.send(DownloadEvent::Log(s.clone()));
-                            lines.push(s);
+                            push_bounded_log(&mut lines, s);
                         }
                     });
                 }
                 lines
             });
 
-            let mut collected_logs = Vec::new();
+            let mut collected_logs_queue = VecDeque::new();
             let mut detected_twitter_gif = false;
             let mut deferred_gif_files: Vec<PathBuf> = Vec::new();
             if let Some(stdout) = stdout {
                 for_each_line_lossy(stdout, |line| {
                     if let Some(is_gif) = parse_media_url_is_twitter_gif(line) {
-                        if is_gif {
-                            detected_twitter_gif = true;
-                        }
+                        detected_twitter_gif = is_gif;
                     } else if let Some(title) = parse_item_title_line(line) {
                         let _ = tx.send(DownloadEvent::PlaylistItemTitle(title));
                     } else if let Some(saved_path) = parse_saved_file_line(line) {
+                        profiler.enter(DownloadPhase::Save);
                         if detected_twitter_gif {
                             deferred_gif_files.push(saved_path);
                         } else {
                             let _ = tx.send(DownloadEvent::FileSaved(saved_path));
                         }
+                        detected_twitter_gif = false;
                     } else if let Some((percent, speed, eta, total)) = parse_progress_line(line) {
+                        profiler.enter(DownloadPhase::Download);
                         let _ = tx.send(DownloadEvent::Progress {
                             percent,
                             speed,
@@ -2653,19 +3298,23 @@ pub fn start_download(
                                 });
                             }
                             if let Some(stage) = parse_download_stage(trimmed, is_audio_only) {
+                                profiler.enter_stage(&stage);
                                 let _ = tx.send(DownloadEvent::Stage(stage));
                             }
                             let s = redact_sensitive_text(trimmed);
                             let _ = tx.send(DownloadEvent::Log(s.clone()));
-                            collected_logs.push(s);
+                            push_bounded_log(&mut collected_logs_queue, s);
                         }
                     }
                 });
             }
 
             if let Ok(err_lines) = err_thread.join() {
-                collected_logs.extend(err_lines);
+                for line in err_lines {
+                    push_bounded_log(&mut collected_logs_queue, line);
+                }
             }
+            let collected_logs: Vec<String> = collected_logs_queue.into_iter().collect();
 
             let exit_status = child_slot
                 .lock()
@@ -2703,6 +3352,7 @@ pub fn start_download(
                         let final_path = if already_gif {
                             saved_path.clone()
                         } else {
+                            profiler.enter(DownloadPhase::PostProcess);
                             let _ = tx.send(DownloadEvent::Stage(DownloadStage::new(
                                 "Convirtiendo a GIF",
                                 "Generando animación GIF...",
@@ -2738,9 +3388,11 @@ pub fn start_download(
                                 }
                             }
                         };
+                        profiler.enter(DownloadPhase::Save);
                         let _ = tx.send(DownloadEvent::FileSaved(final_path));
                     }
                     drop(temp_dir_guard);
+                    let _ = tx.send(DownloadEvent::Log(profiler.format_summary()));
                     let _ = tx.send(DownloadEvent::Finished {
                         success: true,
                         message: "¡Descarga completada!".to_string(),
@@ -2749,16 +3401,20 @@ pub fn start_download(
                 }
                 Some(status) => {
                     if attempt == 0 && should_retry_youtube_403(platform, &collected_logs) {
+                        profiler.enter(DownloadPhase::Retry);
                         let _ = tx.send(DownloadEvent::Stage(DownloadStage::new(
                             "Reintentando descarga",
-                            "YouTube rechazó la conexión, reintentando automáticamente...",
+                            "YouTube rechazó el stream directo, probando formato HLS alternativo...",
                             false,
                         )));
                         let _ = tx.send(DownloadEvent::Log(
-                            "YouTube devolvió HTTP 403; reintentando automáticamente con una extracción nueva..."
+                            "YouTube devolvió HTTP 403; reintentando automáticamente con formato HLS alternativo..."
                                 .to_string(),
                         ));
-                        for _ in 0..15 {
+                        if let Some(tmp_path) = temp_dir_path {
+                            let _ = clear_partial_retry_artifacts(tmp_path);
+                        }
+                        for _ in 0..8 {
                             if cancelled.load(Ordering::SeqCst) {
                                 drop(temp_dir_guard);
                                 let _ = tx.send(DownloadEvent::Finished {
@@ -2769,13 +3425,36 @@ pub fn start_download(
                             }
                             std::thread::sleep(std::time::Duration::from_millis(100));
                         }
-                        insert_ytdlp_flag_before_url(&mut current_args, "--no-cache-dir");
+                        current_args = match build_ytdlp_args_inner(
+                            &url,
+                            &effective_config,
+                            &runtime.ffmpeg_dir,
+                            runtime.qjs_path.as_deref(),
+                            temp_dir_path,
+                            None,
+                            true,
+                        ) {
+                            Ok(mut a) => {
+                                insert_ytdlp_flag_before_url(&mut a, "--no-cache-dir");
+                                a
+                            }
+                            Err(err) => {
+                                drop(temp_dir_guard);
+                                let _ = tx.send(DownloadEvent::Finished {
+                                    success: false,
+                                    message: err.to_string(),
+                                });
+                                return;
+                            }
+                        };
+                        profiler.enter(DownloadPhase::Metadata);
                         continue;
                     }
                     if attempt == 0
                         && let Some((stripped_url, media_index)) =
                             should_retry_twitter_media_index(platform, &url, &collected_logs)
                     {
+                        profiler.enter(DownloadPhase::Retry);
                         let _ = tx.send(DownloadEvent::Stage(DownloadStage::new(
                             "Reintentando descarga",
                             format!("Obteniendo el archivo #{media_index} de la publicación..."),
@@ -2784,6 +3463,9 @@ pub fn start_download(
                         let _ = tx.send(DownloadEvent::Log(format!(
                             "Reintentando publicación múltiple de Twitter seleccionando el elemento #{media_index}..."
                         )));
+                        if let Some(tmp_path) = temp_dir_path {
+                            let _ = clear_partial_retry_artifacts(tmp_path);
+                        }
                         current_args = match build_ytdlp_args_inner(
                             &stripped_url,
                             &effective_config,
@@ -2791,6 +3473,7 @@ pub fn start_download(
                             runtime.qjs_path.as_deref(),
                             temp_dir_path,
                             Some(media_index),
+                            false,
                         ) {
                             Ok(a) => a,
                             Err(err) => {
@@ -2802,15 +3485,25 @@ pub fn start_download(
                                 return;
                             }
                         };
+                        profiler.enter(DownloadPhase::Metadata);
                         continue;
                     }
                     drop(temp_dir_guard);
-                    let msg = if status.code().is_some() {
-                        let attempt_preview = format_redacted_command("yt-dlp", &current_args);
+                    let _ = tx.send(DownloadEvent::Log(profiler.format_summary()));
+                    let attempt_preview = format_redacted_command_os("yt-dlp", &current_args);
+                    let msg = if cancelled.load(Ordering::SeqCst) {
+                        "Descarga cancelada.".to_string()
+                    } else if status.code().is_some() {
                         write_error_log(&target_dir, &url, &attempt_preview, &collected_logs);
                         classify_download_error(&collected_logs)
                     } else {
-                        "Descarga cancelada.".to_string()
+                        let mut crash_logs = collected_logs;
+                        crash_logs.push(format!(
+                            "Proceso yt-dlp terminado inesperadamente sin código de salida ({status})."
+                        ));
+                        write_error_log(&target_dir, &url, &attempt_preview, &crash_logs);
+                        "El proceso de descarga se cerró inesperadamente. Abrí el registro para ver el detalle."
+                            .to_string()
                     };
                     let _ = tx.send(DownloadEvent::Finished {
                         success: false,
@@ -2820,14 +3513,409 @@ pub fn start_download(
                 }
                 None => {
                     drop(temp_dir_guard);
+                    let msg = if cancelled.load(Ordering::SeqCst) {
+                        "Descarga cancelada.".to_string()
+                    } else {
+                        "El proceso de descarga se cerró inesperadamente.".to_string()
+                    };
                     let _ = tx.send(DownloadEvent::Finished {
                         success: false,
-                        message: "Descarga cancelada.".to_string(),
+                        message: msg,
                     });
                     return;
                 }
             }
         }
+    });
+
+    cancel_handle
+}
+
+/// Returns true if the URL is a dedicated YouTube / YouTube Music playlist URL
+/// (e.g. `youtube.com/playlist?list=...`, `music.youtube.com/playlist?list=...`, or `music.youtube.com/browse/VL...`),
+/// as opposed to a single video URL that merely carries a `&list=...` parameter.
+pub fn is_dedicated_youtube_playlist_url(raw_url: &str) -> bool {
+    if DetectedPlatform::detect(raw_url) != DetectedPlatform::YouTube {
+        return false;
+    }
+    let Some(parsed) = parse_url_with_default_scheme(raw_url) else {
+        return false;
+    };
+    let path = parsed.path().trim_end_matches('/');
+    if path.eq_ignore_ascii_case("/playlist") {
+        let has_list = parsed
+            .query_pairs()
+            .any(|(k, v)| k.eq_ignore_ascii_case("list") && !v.trim().is_empty());
+        let has_video = parsed
+            .query_pairs()
+            .any(|(k, v)| k.eq_ignore_ascii_case("v") && !v.trim().is_empty());
+        return has_list && !has_video;
+    }
+    if path.starts_with("/browse/VL") || path.starts_with("/browse/OLAK") {
+        return true;
+    }
+    false
+}
+
+/// Returns true if a YouTube URL references a playlist or multi-video collection
+/// (either a dedicated playlist URL, a watch/short link with `list=...`, or a channel/album path).
+pub fn has_youtube_playlist_hint(raw_url: &str) -> bool {
+    if DetectedPlatform::detect(raw_url) != DetectedPlatform::YouTube {
+        return false;
+    }
+    if is_dedicated_youtube_playlist_url(raw_url) {
+        return true;
+    }
+    let Some(parsed) = parse_url_with_default_scheme(raw_url) else {
+        return false;
+    };
+    if parsed
+        .query_pairs()
+        .any(|(k, v)| k.eq_ignore_ascii_case("list") && !v.trim().is_empty())
+    {
+        return true;
+    }
+    let path = parsed.path();
+    path.starts_with("/@")
+        || path.starts_with("/channel/")
+        || path.starts_with("/c/")
+        || path.starts_with("/user/")
+        || path.starts_with("/browse/")
+}
+
+/// Decides whether a submitted URL should be expanded into individual parallel queue items
+/// via `yt-dlp --flat-playlist` before downloading.
+pub fn should_expand_playlist_url(raw_url: &str, download_youtube_playlist: bool) -> bool {
+    if DetectedPlatform::detect(raw_url) != DetectedPlatform::YouTube {
+        return false;
+    }
+    is_dedicated_youtube_playlist_url(raw_url)
+        || (download_youtube_playlist && has_youtube_playlist_hint(raw_url))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistEntry {
+    pub url: String,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPlaylist {
+    pub playlist_title: Option<String>,
+    pub entries: Vec<PlaylistEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub enum PlaylistExpansionEvent {
+    Progress {
+        found: usize,
+        playlist_title: Option<String>,
+    },
+    Log(String),
+    Finished(Result<ResolvedPlaylist, String>),
+}
+
+fn is_music_youtube_url(raw_url: &str) -> bool {
+    parse_url_with_default_scheme(raw_url)
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("music.youtube.com")))
+        .unwrap_or(false)
+}
+
+fn is_unavailable_playlist_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "[private video]" | "[deleted video]" | "[unavailable video]"
+    )
+}
+
+/// Parses one NDJSON line emitted by `yt-dlp --flat-playlist --dump-json`.
+/// Returns `(entry, optional_playlist_title)` or `None` for non-entry / unavailable items.
+pub fn parse_flat_playlist_entry_json(
+    line: &str,
+    source_url: &str,
+) -> Option<(PlaylistEntry, Option<String>)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+
+    let title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref t) = title
+        && is_unavailable_playlist_title(t)
+    {
+        return None;
+    }
+
+    let id = val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let http_candidate = val
+        .get("webpage_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .or_else(|| {
+            val.get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        });
+
+    let music_source = is_music_youtube_url(source_url);
+    let raw_entry_url = if music_source {
+        if let Some(vid) = id {
+            let candidate_is_yt = http_candidate
+                .is_none_or(|c| DetectedPlatform::detect(c) == DetectedPlatform::YouTube);
+            if candidate_is_yt {
+                format!("https://music.youtube.com/watch?v={vid}")
+            } else {
+                http_candidate.unwrap().to_string()
+            }
+        } else {
+            http_candidate?.to_string()
+        }
+    } else if let Some(candidate) = http_candidate {
+        candidate.to_string()
+    } else if let Some(vid) = id {
+        format!("https://www.youtube.com/watch?v={vid}")
+    } else {
+        return None;
+    };
+
+    let normalized_entry_url = normalize_url(&raw_entry_url).ok()?;
+    let playlist_title = val
+        .get("playlist_title")
+        .or_else(|| val.get("playlist"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    Some((
+        PlaylistEntry {
+            url: normalized_entry_url,
+            title,
+        },
+        playlist_title,
+    ))
+}
+
+/// Builds yt-dlp CLI arguments for fast flat-playlist metadata extraction.
+pub fn build_playlist_probe_args(
+    url: &str,
+    config: &DownloadConfig,
+    qjs_path: Option<&Path>,
+) -> Result<Vec<OsString>> {
+    if url.trim().is_empty() || url.chars().any(char::is_control) {
+        bail!("La URL proporcionada no es válida.");
+    }
+    let cookies_file = validate_cookies_file(&config.cookies_file)?;
+
+    let mut args: Vec<OsString> = vec![
+        OsString::from("--flat-playlist"),
+        OsString::from("--dump-json"),
+        OsString::from("--yes-playlist"),
+        OsString::from("--no-warnings"),
+        OsString::from("--ignore-errors"),
+        OsString::from("--socket-timeout"),
+        OsString::from("20"),
+    ];
+
+    if let Some(qjs) = qjs_path {
+        args.push(OsString::from("--no-js-runtimes"));
+        args.push(OsString::from("--js-runtimes"));
+        args.push(prefix_os_str("quickjs:", qjs.as_os_str()));
+    }
+
+    if let Some(cookies_file) = cookies_file {
+        args.push(OsString::from("--cookies"));
+        args.push(OsString::from(cookies_file));
+    } else if let Some(browser_arg) =
+        crate::cookies::resolve_cookies_browser_arg(config.cookies_browser)
+    {
+        args.push(OsString::from("--cookies-from-browser"));
+        args.push(OsString::from(browser_arg));
+    }
+
+    args.push(OsString::from("--"));
+    args.push(OsString::from(url));
+    Ok(args)
+}
+
+/// Resolves a playlist URL into individual entries via `yt-dlp --flat-playlist --dump-json`
+/// in a background thread, streaming progress and returning a `CancelHandle`.
+pub fn start_playlist_expansion(
+    runtime: BundledRuntime,
+    raw_url: String,
+    config: DownloadConfig,
+    tx: Sender<PlaylistExpansionEvent>,
+) -> CancelHandle {
+    let cancel_handle = CancelHandle::new();
+    let child_slot = Arc::clone(&cancel_handle.child);
+    let cancelled = Arc::clone(&cancel_handle.cancelled);
+
+    std::thread::spawn(move || {
+        let url = match normalize_url(&raw_url) {
+            Ok(u) => u,
+            Err(err) => {
+                let _ = tx.send(PlaylistExpansionEvent::Finished(Err(err.to_string())));
+                return;
+            }
+        };
+
+        let args = match build_playlist_probe_args(&url, &config, runtime.qjs_path.as_deref()) {
+            Ok(a) => a,
+            Err(err) => {
+                let _ = tx.send(PlaylistExpansionEvent::Finished(Err(err.to_string())));
+                return;
+            }
+        };
+
+        let preview = format_redacted_command_os("yt-dlp", &args);
+        let _ = tx.send(PlaylistExpansionEvent::Log(format!("$ {preview}")));
+
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = tx.send(PlaylistExpansionEvent::Finished(Err(
+                "Descarga cancelada.".to_string(),
+            )));
+            return;
+        }
+
+        #[cfg(windows)]
+        let _pyinstaller_tmp = DownloadTempDir::create_pyinstaller_temp();
+
+        let mut cmd = ytdlp_command(&runtime.ytdlp_path);
+        configure_process_group(&mut cmd);
+        #[cfg(windows)]
+        if let Some(ref py_tmp) = _pyinstaller_tmp {
+            cmd.env("TEMP", py_tmp.path()).env("TMP", py_tmp.path());
+        }
+        cmd.args(&args)
+            .env("PYTHONUNBUFFERED", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = tx.send(PlaylistExpansionEvent::Finished(Err(format!(
+                    "No se pudo ejecutar yt-dlp empaquetado: {err}"
+                ))));
+                return;
+            }
+        };
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        {
+            if let Ok(mut guard) = child_slot.lock() {
+                if cancelled.load(Ordering::SeqCst) {
+                    kill_process_tree(&mut child);
+                    let _ = child.wait();
+                    let _ = tx.send(PlaylistExpansionEvent::Finished(Err(
+                        "Descarga cancelada.".to_string(),
+                    )));
+                    return;
+                }
+                *guard = Some(child);
+            }
+        }
+
+        let tx_err = tx.clone();
+        let err_thread = std::thread::spawn(move || -> VecDeque<String> {
+            let mut lines = VecDeque::new();
+            if let Some(stderr) = stderr {
+                for_each_line_lossy(stderr, |line| {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let s = redact_sensitive_text(trimmed);
+                        let _ = tx_err.send(PlaylistExpansionEvent::Log(s.clone()));
+                        push_bounded_log(&mut lines, s);
+                    }
+                });
+            }
+            lines
+        });
+
+        let mut entries = Vec::new();
+        let mut seen_urls = std::collections::HashSet::new();
+        let mut playlist_title: Option<String> = None;
+        let mut collected_logs = VecDeque::new();
+
+        if let Some(stdout) = stdout {
+            for_each_line_lossy(stdout, |line| {
+                if let Some((entry, pl_title)) = parse_flat_playlist_entry_json(line, &url) {
+                    if playlist_title.is_none() && pl_title.is_some() {
+                        playlist_title = pl_title;
+                    }
+                    if seen_urls.insert(entry.url.clone()) {
+                        entries.push(entry);
+                        let count = entries.len();
+                        if count == 1 || count % 5 == 0 {
+                            let _ = tx.send(PlaylistExpansionEvent::Progress {
+                                found: count,
+                                playlist_title: playlist_title.clone(),
+                            });
+                        }
+                    }
+                } else {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with('{') {
+                        let s = redact_sensitive_text(trimmed);
+                        let _ = tx.send(PlaylistExpansionEvent::Log(s.clone()));
+                        push_bounded_log(&mut collected_logs, s);
+                    }
+                }
+            });
+        }
+
+        if let Ok(err_lines) = err_thread.join() {
+            for line in err_lines {
+                push_bounded_log(&mut collected_logs, line);
+            }
+        }
+
+        let exit_status = child_slot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+            .and_then(|mut c| c.wait().ok());
+
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = tx.send(PlaylistExpansionEvent::Finished(Err(
+                "Descarga cancelada.".to_string(),
+            )));
+            return;
+        }
+
+        if !entries.is_empty() {
+            let _ = tx.send(PlaylistExpansionEvent::Finished(Ok(ResolvedPlaylist {
+                playlist_title,
+                entries,
+            })));
+            return;
+        }
+
+        let logs_vec: Vec<String> = collected_logs.into_iter().collect();
+        let err_msg = match exit_status {
+            Some(status) if !status.success() && !logs_vec.is_empty() => {
+                classify_download_error(&logs_vec)
+            }
+            _ => "No se encontraron elementos disponibles en esta playlist.".to_string(),
+        };
+        let _ = tx.send(PlaylistExpansionEvent::Finished(Err(err_msg)));
     });
 
     cancel_handle
@@ -2877,18 +3965,23 @@ pub fn is_newer_ytdlp_version(current: &str, remote: &str) -> bool {
     false
 }
 
-/// Queries the bundled yt-dlp version string (runs completely locally).
-pub fn query_bundled_version(runtime: &BundledRuntime) -> String {
-    ytdlp_command(&runtime.ytdlp_path)
+/// Queries the version string of a specific `yt-dlp` executable locally.
+pub(crate) fn query_ytdlp_version_at(ytdlp_path: &Path) -> Option<String> {
+    ytdlp_command(ytdlp_path)
         .arg("--version")
         .stdin(Stdio::null())
         .output()
         .ok()
+        .filter(|o| o.status.success())
         .and_then(|o| {
             let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
             (!s.is_empty()).then_some(s)
         })
-        .unwrap_or_else(|| "desconocida".to_string())
+}
+
+/// Queries the bundled yt-dlp version string (runs completely locally).
+pub fn query_bundled_version(runtime: &BundledRuntime) -> String {
+    query_ytdlp_version_at(&runtime.ytdlp_path).unwrap_or_else(|| "desconocida".to_string())
 }
 
 /// Lightweight, read-only startup check for whether a newer yt-dlp release exists on GitHub.
@@ -3081,15 +4174,15 @@ fn run_command_with_timeout_and_cancel(
 
     let on_line = Arc::new(on_line);
     let on_stdout = on_line.clone();
-    let out_thread = std::thread::spawn(move || -> Vec<String> {
-        let mut lines = Vec::new();
+    let out_thread = std::thread::spawn(move || -> VecDeque<String> {
+        let mut lines = VecDeque::new();
         if let Some(stdout) = stdout {
             for_each_line_lossy(stdout, |line| {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
                     let s = redact_sensitive_text(trimmed);
                     on_stdout(&s);
-                    lines.push(s);
+                    push_bounded_log(&mut lines, s);
                 }
             });
         }
@@ -3097,15 +4190,15 @@ fn run_command_with_timeout_and_cancel(
     });
 
     let on_stderr = on_line;
-    let err_thread = std::thread::spawn(move || -> Vec<String> {
-        let mut lines = Vec::new();
+    let err_thread = std::thread::spawn(move || -> VecDeque<String> {
+        let mut lines = VecDeque::new();
         if let Some(stderr) = stderr {
             for_each_line_lossy(stderr, |line| {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
                     let s = redact_sensitive_text(trimmed);
                     on_stderr(&s);
-                    lines.push(s);
+                    push_bounded_log(&mut lines, s);
                 }
             });
         }
@@ -3114,10 +4207,13 @@ fn run_command_with_timeout_and_cancel(
 
     let outcome = wait_child_with_timeout_and_cancel(cancel_handle, timeout);
 
-    let mut collected = out_thread.join().unwrap_or_default();
+    let mut collected_queue = out_thread.join().unwrap_or_default();
     if let Ok(err_lines) = err_thread.join() {
-        collected.extend(err_lines);
+        for line in err_lines {
+            push_bounded_log(&mut collected_queue, line);
+        }
     }
+    let collected: Vec<String> = collected_queue.into_iter().collect();
 
     Ok((outcome, collected))
 }
@@ -3177,7 +4273,6 @@ fn run_ytdlp_self_update_with_timeout(
             let combined_lower = collected.join("\n").to_ascii_lowercase();
             if status.success() {
                 runtime.cleanup_stale_old_binary();
-                runtime.mark_ytdlp_self_updated();
                 let ver = query_bundled_version(runtime);
                 if combined_lower.contains("is up to date") {
                     YtdlpUpdateOutcome::UpToDate
@@ -3513,19 +4608,26 @@ mod tests {
             None,
             Some(Path::new("/tmp/session-tmp")),
             Some(2),
+            false,
         )
         .expect("valid twitter retry args");
-        assert!(tw_retry_args.contains(&"temp:/tmp/session-tmp".to_string()));
-        assert!(!tw_retry_args.contains(&"--no-playlist".to_string()));
+        assert!(tw_retry_args.contains(&OsString::from("temp:/tmp/session-tmp")));
+        assert!(!tw_retry_args.contains(&OsString::from("--no-playlist")));
         assert_eq!(
-            tw_retry_args.iter().filter(|a| a.as_str() == "--playlist-items").count(),
+            tw_retry_args
+                .iter()
+                .filter(|a| a.as_os_str() == "--playlist-items")
+                .count(),
             1
         );
         let pos = tw_retry_args
             .iter()
             .position(|a| a == "--playlist-items")
             .unwrap();
-        assert_eq!(tw_retry_args.get(pos + 1).map(String::as_str), Some("2"));
+        assert_eq!(
+            tw_retry_args.get(pos + 1).and_then(|s| s.to_str()),
+            Some("2")
+        );
     }
 
     #[test]
@@ -3633,7 +4735,7 @@ mod tests {
         let age = classify_download_error(&[
             "ERROR: [youtube] abc: Sign in to confirm your age. This video may be inappropriate for some users.".to_string(),
         ]);
-        assert!(age.contains("Este contenido requiere iniciar sesión"));
+        assert!(age.contains("Algunos videos requieren cuenta"));
 
         // Network / DNS
         let net = classify_download_error(&[
@@ -3760,7 +4862,7 @@ mod tests {
             "ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication.".to_string(),
         ]);
         assert!(
-            yt_bot_auth.contains("Este contenido requiere iniciar sesión"),
+            yt_bot_auth.contains("Algunos videos requieren cuenta"),
             "expected auth error for YouTube bot check, got: {yt_bot_auth}"
         );
 
@@ -3768,7 +4870,7 @@ mod tests {
             "ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication.",
         )]);
         assert!(
-            yt_bot_auth_redacted.contains("Este contenido requiere iniciar sesión"),
+            yt_bot_auth_redacted.contains("Algunos videos requieren cuenta"),
             "expected auth error for redacted YouTube bot check, got: {yt_bot_auth_redacted}"
         );
 
@@ -3776,7 +4878,7 @@ mod tests {
             "ERROR: [x] 123: This tweet contains sensitive content".to_string(),
         ]);
         assert!(
-            x_sensitive.contains("Este contenido requiere iniciar sesión"),
+            x_sensitive.contains("Algunos videos requieren cuenta"),
             "expected auth error for X sensitive content, got: {x_sensitive}"
         );
 
@@ -3784,7 +4886,7 @@ mod tests {
             "ERROR: [instagram] xyz: Login required".to_string(),
         ]);
         assert!(
-            ig_login.contains("Este contenido requiere iniciar sesión"),
+            ig_login.contains("Algunos videos requieren cuenta"),
             "expected auth error for Instagram login required, got: {ig_login}"
         );
 
@@ -3793,7 +4895,7 @@ mod tests {
             "ERROR: [youtube] abc: Video unavailable. This video is private".to_string(),
         ]);
         assert!(
-            yt_private.contains("Este contenido requiere iniciar sesión"),
+            yt_private.contains("Algunos videos requieren cuenta"),
             "expected auth error for private YouTube video, got: {yt_private}"
         );
     }
@@ -4618,10 +5720,10 @@ mod tests {
         let cfg = DownloadConfig::default();
         let ffmpeg_dir = PathBuf::from("/tmp/bundled-runtime/bin");
         let url = "https://youtu.be/abc";
-        let mut args = build_ytdlp_args(url, &cfg, &ffmpeg_dir, None);
+        let mut args = try_build_ytdlp_args_os(url, &cfg, &ffmpeg_dir, None).unwrap();
 
-        assert_eq!(args.get(args.len() - 2).map(String::as_str), Some("--"));
-        assert_eq!(args.last().map(String::as_str), Some(url));
+        assert_eq!(args.get(args.len() - 2).and_then(|s| s.to_str()), Some("--"));
+        assert_eq!(args.last().and_then(|s| s.to_str()), Some(url));
 
         // Simulating a YouTube 403 retry must insert `--no-cache-dir` BEFORE `--`
         insert_ytdlp_flag_before_url(&mut args, "--no-cache-dir");
@@ -4631,7 +5733,7 @@ mod tests {
             .position(|a| a == "--no-cache-dir")
             .expect("missing --no-cache-dir");
         assert!(cache_pos < dash_pos);
-        assert_eq!(args.get(dash_pos + 1).map(String::as_str), Some(url));
+        assert_eq!(args.get(dash_pos + 1).and_then(|s| s.to_str()), Some(url));
     }
 
     #[test]
@@ -5335,5 +6437,323 @@ mod tests {
         )
         .expect("pre-cancelled command should return Ok");
         assert_eq!(pre_outcome, ChildWaitOutcome::Cancelled);
+    }
+
+    #[test]
+    fn m10_parsing_and_path_edge_cases() {
+        // parse_progress_line rejects NaN and +/-inf
+        assert!(parse_progress_line("PROG|NaN%|1MiB/s|00:01|10MiB").is_none());
+        assert!(parse_progress_line("PROG|inf%|1MiB/s|00:01|10MiB").is_none());
+        assert!(parse_progress_line("PROG|-inf%|1MiB/s|00:01|10MiB").is_none());
+        let ok = parse_progress_line("PROG| 42.5% | 2.0MiB/s | 00:05 | 10MiB ").unwrap();
+        assert!((ok.0 - 42.5).abs() < 0.01);
+
+        // normalize_url handles uppercase HTTPS:// and rejects dotless hosts like "foo"
+        assert_eq!(
+            normalize_url("HTTPS://YouTube.com/watch?v=abc").unwrap(),
+            "https://youtube.com/watch?v=abc"
+        );
+        assert!(normalize_url("foo").is_err());
+        assert!(normalize_url("https://foo/bar").is_err());
+
+        // split_shell_args preserves empty quoted arguments
+        assert_eq!(
+            split_shell_args(r#"--output-na-placeholder "" --no-mtime ''"#),
+            vec!["--output-na-placeholder", "", "--no-mtime", ""]
+        );
+
+        // build_unique_gif_path never panics on multibyte UTF-8, caps length, and avoids reserved Windows names
+        let dir = std::env::temp_dir().join(format!(
+            "download-any-gif-path-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let utf8_path = build_unique_gif_path(&dir, "https://media.tenor.com/🚀a");
+        assert!(utf8_path.to_string_lossy().ends_with(".gif"));
+
+        let reserved_path = build_unique_gif_path(&dir, "https://media.tenor.com/CON.gif");
+        let reserved_stem = reserved_path.file_stem().unwrap().to_str().unwrap();
+        assert!(!is_windows_reserved_device_name(reserved_stem));
+
+        let long_name = "a".repeat(250);
+        let long_url = format!("https://media.tenor.com/{long_name}.gif");
+        let long_path = build_unique_gif_path(&dir, &long_url);
+        let long_stem_len = long_path.file_stem().unwrap().to_str().unwrap().chars().count();
+        assert!(long_stem_len <= 120);
+
+        // for_each_line_lossy bounds line memory while continuing to read subsequent lines
+        let mut huge = vec![b'x'; MAX_PIPE_LINE_BYTES + 4096];
+        huge.push(b'\n');
+        huge.extend_from_slice(b"next-line\n");
+        let mut lines = Vec::new();
+        for_each_line_lossy(std::io::Cursor::new(huge), |l| lines.push(l.to_string()));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), MAX_PIPE_LINE_BYTES);
+        assert_eq!(lines[1], "next-line");
+
+        // push_bounded_log caps length cleanly
+        let mut q = VecDeque::new();
+        for i in 0..(MAX_COLLECTED_LOGS + 50) {
+            push_bounded_log(&mut q, format!("line-{i}"));
+        }
+        assert_eq!(q.len(), MAX_COLLECTED_LOGS);
+        assert_eq!(q.front().map(String::as_str), Some("line-50"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_ytdlp_args_preserves_os_string_paths() {
+        let mut cfg = DownloadConfig::default();
+        let ffmpeg = Path::new("/opt/ffmpeg/bin");
+        let qjs = Path::new("/opt/qjs/qjs");
+        cfg.output_dir = "/tmp/descargas".to_string();
+        let args = try_build_ytdlp_args_os(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            &cfg,
+            ffmpeg,
+            Some(qjs),
+        )
+        .unwrap();
+        assert!(args.contains(&OsString::from("/opt/ffmpeg/bin")));
+        assert!(args.contains(&OsString::from("quickjs:/opt/qjs/qjs")));
+        assert!(args.contains(&OsString::from("home:/tmp/descargas")));
+    }
+
+    #[test]
+    fn default_download_performance_flags_applied_and_respect_user_overrides() {
+        let cfg = DownloadConfig::default();
+        let args = build_ytdlp_args("https://www.youtube.com/watch?v=dQw4w9WgXcQ", &cfg, Path::new("/ff"), None);
+        assert!(args.windows(2).any(|w| w == ["--concurrent-fragments", "4"]));
+        assert!(args.windows(2).any(|w| w == ["--socket-timeout", "20"]));
+        assert!(args.windows(2).any(|w| w == ["--retries", "3"]));
+        assert!(args.windows(2).any(|w| w == ["--fragment-retries", "3"]));
+
+        // User overrides in extra_args must prevent duplicate defaults
+        let custom = DownloadConfig {
+            extra_args: "--concurrent-fragments 8 --socket-timeout 15 --retries 1 --fragment-retries 2"
+                .to_string(),
+            ..Default::default()
+        };
+        let custom_args = build_ytdlp_args("https://www.youtube.com/watch?v=dQw4w9WgXcQ", &custom, Path::new("/ff"), None);
+        assert_eq!(custom_args.iter().filter(|a| a.as_str() == "--concurrent-fragments").count(), 1);
+        assert!(custom_args.windows(2).any(|w| w == ["--concurrent-fragments", "8"]));
+        assert_eq!(custom_args.iter().filter(|a| a.as_str() == "--socket-timeout").count(), 1);
+        assert!(custom_args.windows(2).any(|w| w == ["--socket-timeout", "15"]));
+        assert_eq!(custom_args.iter().filter(|a| a.as_str() == "--retries").count(), 1);
+        assert!(custom_args.windows(2).any(|w| w == ["--retries", "1"]));
+        assert_eq!(custom_args.iter().filter(|a| a.as_str() == "--fragment-retries").count(), 1);
+        assert!(custom_args.windows(2).any(|w| w == ["--fragment-retries", "2"]));
+    }
+
+    #[test]
+    fn download_stage_profiler_tracks_durations_and_formats_summary() {
+        let t0 = Instant::now();
+        let mut profiler = DownloadStageProfiler::start_at(t0);
+        profiler.enter_at(DownloadPhase::Metadata, t0 + Duration::from_millis(120));
+        profiler.enter_at(DownloadPhase::Download, t0 + Duration::from_millis(620));
+        profiler.enter_at(DownloadPhase::PostProcess, t0 + Duration::from_millis(2120));
+        profiler.enter_at(DownloadPhase::Save, t0 + Duration::from_millis(2620));
+        profiler.finish_at(t0 + Duration::from_millis(2820));
+
+        assert_eq!(profiler.duration_of(DownloadPhase::Startup), Duration::from_millis(120));
+        assert_eq!(profiler.duration_of(DownloadPhase::Metadata), Duration::from_millis(500));
+        assert_eq!(profiler.duration_of(DownloadPhase::Download), Duration::from_millis(1500));
+        assert_eq!(profiler.duration_of(DownloadPhase::PostProcess), Duration::from_millis(500));
+        assert_eq!(profiler.duration_of(DownloadPhase::Save), Duration::from_millis(200));
+
+        let summary = profiler.format_summary_at(t0 + Duration::from_millis(2820));
+        assert!(summary.contains("Perfil de descarga:"));
+        assert!(summary.contains("inicio 0.1s"));
+        assert!(summary.contains("metadatos 0.5s"));
+        assert!(summary.contains("descarga 1.5s"));
+        assert!(summary.contains("FFmpeg 0.5s"));
+        assert!(summary.contains("guardado 0.2s"));
+    }
+
+    #[test]
+    fn retries_fail_fast_on_definitive_errors_and_cleanup_removes_only_partials() {
+        // Definitive errors block retries even when HTTP 403 or media index text appears
+        assert!(is_definitive_download_error(&[
+            "ERROR: [youtube] xyz: Video unavailable".to_string()
+        ]));
+        assert!(is_definitive_download_error(&[
+            "ERROR: Sign in to confirm your age".to_string()
+        ]));
+        assert!(is_definitive_download_error(&[
+            "ERROR: [Errno 28] No space left on device".to_string()
+        ]));
+        assert!(!is_definitive_download_error(&[
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden".to_string()
+        ]));
+
+        assert!(!should_retry_youtube_403(
+            DetectedPlatform::YouTube,
+            &[
+                "HTTP Error 403: Forbidden".to_string(),
+                "ERROR: Video unavailable".to_string(),
+            ],
+        ));
+        assert!(should_retry_youtube_403(
+            DetectedPlatform::YouTube,
+            &["ERROR: unable to download video data: HTTP Error 403: Forbidden".to_string()],
+        ));
+
+        // Partial retry artifact cleanup removes .part/.ytdl/.temp.* and keeps finished files
+        let dir = std::env::temp_dir().join(format!(
+            "download-any-partial-cleanup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("clip.mp4.part"), b"partial").unwrap();
+        std::fs::write(dir.join("clip.mp4.part-Frag1"), b"frag").unwrap();
+        std::fs::write(dir.join("clip.mp4.ytdl"), b"meta").unwrap();
+        std::fs::write(dir.join("clip.temp.mp4"), b"tmp").unwrap();
+        std::fs::write(dir.join("clip [abc].f398.mp4"), b"unmerged").unwrap();
+        std::fs::write(dir.join("finished.mp4"), b"keep").unwrap();
+
+        let removed = clear_partial_retry_artifacts(&dir);
+        assert_eq!(removed, 5);
+        assert!(dir.join("finished.mp4").is_file());
+        assert!(!dir.join("clip.mp4.part").exists());
+        assert!(!dir.join("clip.temp.mp4").exists());
+        assert!(!dir.join("clip [abc].f398.mp4").exists());
+
+        // HLS fallback retry switches format selector and sort order to prefer m3u8
+        let hls_args: Vec<String> = build_ytdlp_args_inner(
+            "https://music.youtube.com/watch?v=2zWUlVbtHHc",
+            &DownloadConfig::default(),
+            Path::new("/tmp/ffmpeg"),
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let f_pos = hls_args.iter().position(|a| a == "-f").unwrap();
+        assert!(hls_args[f_pos + 1].contains("protocol^=m3u8"));
+        let s_pos = hls_args.iter().position(|a| a == "-S").unwrap();
+        assert_eq!(hls_args[s_pos + 1], HLS_FALLBACK_SORT_ORDER);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_url_extraction_and_tracker_deduplicate_handled_and_dismissed_links() {
+        // Supported platforms extracted cleanly even from surrounding text
+        let yt = extract_supported_clipboard_url("Mirá este video https://youtu.be/dQw4w9WgXcQ!").unwrap();
+        assert_eq!(yt.0, "https://youtu.be/dQw4w9WgXcQ");
+        assert_eq!(yt.1, DetectedPlatform::YouTube);
+
+        let x = extract_supported_clipboard_url("https://x.com/user/status/123456").unwrap();
+        assert_eq!(x.1, DetectedPlatform::Twitter);
+
+        let ig = extract_supported_clipboard_url("https://www.instagram.com/reel/ABC123/").unwrap();
+        assert_eq!(ig.1, DetectedPlatform::Instagram);
+
+        // Unsupported domains or non-URLs are ignored
+        assert!(extract_supported_clipboard_url("https://example.com/page").is_none());
+        assert!(extract_supported_clipboard_url("just some copied text").is_none());
+
+        // Tracker behavior: suggest once, dismiss remembers, accept clears and remembers
+        let mut tracker = ClipboardSuggestionTracker::default();
+        assert!(tracker.evaluate("https://youtu.be/abc123", "").is_some());
+        assert_eq!(
+            tracker.pending(),
+            Some(("https://youtu.be/abc123", DetectedPlatform::YouTube))
+        );
+
+        // Same URL does not re-notify after dismiss
+        tracker.dismiss();
+        assert!(tracker.pending().is_none());
+        assert!(tracker.evaluate("https://youtu.be/abc123", "").is_none());
+
+        // Already present in input is ignored
+        assert!(tracker.evaluate("https://x.com/a/status/99", "https://x.com/a/status/99").is_none());
+
+        // New URL triggers suggestion, accept returns it and prevents duplicate prompts
+        assert!(tracker.evaluate("https://x.com/a/status/100", "").is_some());
+        assert_eq!(tracker.accept().as_deref(), Some("https://x.com/a/status/100"));
+        assert!(tracker.evaluate("https://x.com/a/status/100", "").is_none());
+    }
+
+    #[test]
+    fn playlist_url_detection_and_flat_json_parsing_work_as_expected() {
+        // Dedicated YouTube & YouTube Music playlist URLs auto-expand even when toggle is off
+        assert!(is_dedicated_youtube_playlist_url(
+            "https://music.youtube.com/playlist?list=PLR2bJ4YrGOsQ"
+        ));
+        assert!(is_dedicated_youtube_playlist_url(
+            "https://www.youtube.com/playlist?list=PL12345"
+        ));
+        assert!(should_expand_playlist_url(
+            "https://music.youtube.com/playlist?list=PLR2bJ4YrGOsQ",
+            false
+        ));
+
+        // Watch URL with list= only expands when toggle is enabled
+        assert!(!is_dedicated_youtube_playlist_url(
+            "https://www.youtube.com/watch?v=abc123&list=PL12345"
+        ));
+        assert!(!should_expand_playlist_url(
+            "https://www.youtube.com/watch?v=abc123&list=PL12345",
+            false
+        ));
+        assert!(should_expand_playlist_url(
+            "https://www.youtube.com/watch?v=abc123&list=PL12345",
+            true
+        ));
+
+        // Plain single YouTube video does not waste a flat-playlist probe even with toggle on
+        assert!(!should_expand_playlist_url(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            true
+        ));
+        assert!(!should_expand_playlist_url(
+            "https://x.com/user/status/123",
+            true
+        ));
+
+        // Flat-playlist NDJSON parsing preserves music.youtube.com host and filters private/deleted
+        let music_line = r#"{"_type":"url","id":"abc123XYZ_-","url":"https://www.youtube.com/watch?v=abc123XYZ_-","title":"Track One","playlist_title":"My Mix"}"#;
+        let (entry, pl_title) = parse_flat_playlist_entry_json(
+            music_line,
+            "https://music.youtube.com/playlist?list=PLR2bJ4YrGOsQ",
+        )
+        .expect("should parse music entry");
+        assert_eq!(entry.url, "https://music.youtube.com/watch?v=abc123XYZ_-");
+        assert_eq!(entry.title.as_deref(), Some("Track One"));
+        assert_eq!(pl_title.as_deref(), Some("My Mix"));
+
+        let yt_id_only = r#"{"id":"dQw4w9WgXcQ","title":"Regular Video"}"#;
+        let (yt_entry, _) = parse_flat_playlist_entry_json(
+            yt_id_only,
+            "https://www.youtube.com/playlist?list=PL123",
+        )
+        .expect("should parse id-only entry");
+        assert_eq!(yt_entry.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+        let deleted_line = r#"{"id":"dead0000000","title":"[Deleted video]"}"#;
+        assert!(
+            parse_flat_playlist_entry_json(
+                deleted_line,
+                "https://www.youtube.com/playlist?list=PL123"
+            )
+            .is_none()
+        );
+        let private_line = r#"{"id":"priv0000000","title":"[Private video]"}"#;
+        assert!(
+            parse_flat_playlist_entry_json(
+                private_line,
+                "https://www.youtube.com/playlist?list=PL123"
+            )
+            .is_none()
+        );
     }
 }

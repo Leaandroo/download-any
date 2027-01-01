@@ -3,7 +3,9 @@
 /vendor/bin
 /vendor/tmp
 *.log
+error-log.txt
 AGENTS.md
+TODO.md
 /Android/.gradle
 /Android/build
 /Android/app/build

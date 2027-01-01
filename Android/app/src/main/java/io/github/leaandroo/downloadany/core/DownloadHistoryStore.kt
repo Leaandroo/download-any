@@ -53,6 +53,7 @@ object DownloadHistoryStore {
     internal const val FILE_PROVIDER_SUFFIX = ".fileprovider"
     private const val MANAGED_MANIFEST_FILE_NAME = "managed_downloads.json"
     private const val MANIFEST_VERSION = 1
+    private val PART_FRAG_REGEX = Regex("""\.part-frag\d*(?:\.|$)""")
 
     private val lock = Any()
 
@@ -1120,7 +1121,11 @@ object DownloadHistoryStore {
 
     internal fun isTempDownloadArtifact(name: String): Boolean {
         val lower = name.lowercase(Locale.ROOT)
-        return lower.endsWith(".part") || lower.endsWith(".ytdl") || lower.endsWith(".temp")
+        return lower.endsWith(".part") ||
+            PART_FRAG_REGEX.containsMatchIn(lower) ||
+            lower.endsWith(".ytdl") ||
+            lower.endsWith(".temp") ||
+            lower.contains(".temp.")
     }
 
     private fun isSupportedMediaFileName(name: String, mimeType: String?): Boolean {

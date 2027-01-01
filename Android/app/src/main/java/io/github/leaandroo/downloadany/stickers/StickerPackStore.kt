@@ -1,9 +1,11 @@
 package io.github.leaandroo.downloadany.stickers
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
+import android.os.Build
 import androidx.core.content.ContextCompat
 import io.github.leaandroo.downloadany.R
 import org.json.JSONArray
@@ -13,6 +15,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.nio.file.Files
 import java.util.Locale
 import java.util.UUID
 
@@ -48,8 +51,29 @@ object StickerPackStore {
     const val MIN_STICKERS_FOR_WHATSAPP = 3
     const val MAX_STICKERS_PER_PACK = 30
     private const val META_FILE = "pack_meta.json"
+    private val PACK_ID_REGEX = Regex("^[A-Za-z0-9_.-]{1,128}$")
 
     private val lock = Any()
+
+    internal fun generateUniquePackId(): String =
+        "da_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+
+    internal fun isValidPackId(identifier: String?): Boolean =
+        !identifier.isNullOrBlank() && PACK_ID_REGEX.matches(identifier)
+
+    /**
+     * Resolves a unique per-installation WhatsApp pack identifier so packs exported by different
+     * users never collide in WhatsApp's `authority + identifier` registry. Migrates missing,
+     * invalid, or legacy fixed (`download_any_pack`) identifiers to a persisted UUID.
+     */
+    internal fun resolvePackIdentifier(storedIdentifier: String?): Pair<String, Boolean> {
+        val trimmed = storedIdentifier?.trim().orEmpty()
+        return if (trimmed.isEmpty() || trimmed == PACK_ID || !isValidPackId(trimmed)) {
+            generateUniquePackId() to true
+        } else {
+            trimmed to false
+        }
+    }
 
     fun packDir(context: Context): File {
         val dir = File(context.applicationContext.filesDir, "whatsapp_stickers/$PACK_ID")
@@ -93,9 +117,12 @@ object StickerPackStore {
             val dir = packDir(context)
             val metaFile = File(dir, META_FILE)
             if (!metaFile.isFile) {
-                return StickerPackState()
+                val initial = StickerPackState(identifier = generateUniquePackId())
+                writePackMeta(dir, initial)
+                return initial
             }
             val parsed = deserializePack(runCatching { metaFile.readText(Charsets.UTF_8) }.getOrDefault(""))
+            val (effectiveIdentifier, migratedIdentifier) = resolvePackIdentifier(parsed.identifier)
             val alive = parsed.stickers.filter { entry ->
                 isAllowedStickerAssetFileName(entry.imageFileName) &&
                     resolveAllowedAssetFile(dir, setOf(entry.imageFileName), entry.imageFileName) != null
@@ -113,10 +140,11 @@ object StickerPackStore {
                 )
             }
             val state = parsed.copy(
+                identifier = effectiveIdentifier,
                 trayImageFile = TRAY_ICON_FILE,
                 stickers = alive,
             )
-            if (alive.size != parsed.stickers.size) {
+            if (migratedIdentifier || alive.size != parsed.stickers.size) {
                 writePackMeta(dir, state)
             }
             return state
@@ -230,10 +258,12 @@ object StickerPackStore {
     }
 
     fun resolveAssetFile(context: Context, packId: String, fileName: String): File? {
-        if (packId != PACK_ID) return null
+        if (!isValidPackId(packId)) return null
         if (!isSafeSingleFileName(fileName)) return null
         if (fileName != TRAY_ICON_FILE && !isAllowedStickerAssetFileName(fileName)) return null
         synchronized(lock) {
+            val pack = loadPack(context)
+            if (packId != pack.identifier) return null
             val dir = packDir(context)
             if (fileName == TRAY_ICON_FILE) {
                 ensureTrayIcon(context)
@@ -243,7 +273,6 @@ object StickerPackStore {
                     requestedFileName = fileName,
                 )
             }
-            val pack = loadPack(context)
             return resolveAllowedAssetFile(
                 packDir = dir,
                 allowedStickerFileNames = allowedStickerAssetFileNames(pack),
@@ -284,6 +313,24 @@ object StickerPackStore {
         }
     }
 
+    @SuppressLint("NewApi")
+    private fun resolveRealFile(file: File): File? = runCatching {
+        if (Build.VERSION.SDK_INT == 0 || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            file.toPath().toRealPath().toFile()
+        } else {
+            file.canonicalFile
+        }
+    }.getOrNull()
+
+    @SuppressLint("NewApi")
+    private fun isSymbolicLink(file: File): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT == 0 || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Files.isSymbolicLink(file.toPath())
+        } else {
+            false
+        }
+    }.getOrDefault(false)
+
     internal fun resolveAllowedAssetFile(
         packDir: File,
         allowedStickerFileNames: Set<String>,
@@ -294,11 +341,12 @@ object StickerPackStore {
             (requestedFileName in allowedStickerFileNames && isAllowedStickerAssetFileName(requestedFileName))
         if (!isAllowed) return null
 
-        val canonicalBase = runCatching { packDir.canonicalFile }.getOrNull() ?: return null
+        val canonicalBase = resolveRealFile(packDir) ?: return null
         if (!canonicalBase.isDirectory) return null
 
         val candidate = File(canonicalBase, requestedFileName)
-        val canonicalCandidate = runCatching { candidate.canonicalFile }.getOrNull() ?: return null
+        if (isSymbolicLink(candidate)) return null
+        val canonicalCandidate = resolveRealFile(candidate) ?: return null
 
         val basePath = canonicalBase.path
         val expectedPrefix = if (basePath.endsWith(File.separator)) basePath else basePath + File.separator

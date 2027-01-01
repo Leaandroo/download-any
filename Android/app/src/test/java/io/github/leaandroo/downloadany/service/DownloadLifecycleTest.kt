@@ -435,4 +435,54 @@ class DownloadLifecycleTest {
             parseForegroundServiceCommand("io.github.leaandroo.downloadany.action.OTHER"),
         )
     }
+
+    @Test
+    fun multiSessionTrackerIsolatesCancellationAndStopsServiceOnlyAfterLastSessionFinishes() {
+        val tracker = DownloadSessionTracker<FakeJob>(defaultMaxConcurrent = 2)
+        val job1 = FakeJob("job-1")
+        val job2 = FakeJob("job-2")
+        val job3 = FakeJob("job-3")
+
+        val s1 = tracker.tryStartSession("dl-1", maxConcurrent = 2)
+        val s2 = tracker.tryStartSession("dl-2", maxConcurrent = 2)
+        assertNotNull(s1)
+        assertNotNull(s2)
+        assertTrue(tracker.attachJob(s1!!, job1) { it.cancel() })
+        assertTrue(tracker.attachJob(s2!!, job2) { it.cancel() })
+        assertEquals(2, tracker.runningCount())
+
+        // Capacity reached: third concurrent start is rejected
+        assertNull(tracker.tryStartSession("dl-3", maxConcurrent = 2))
+
+        // Cancelling ONLY session 1 leaves session 2 completely intact
+        val cancelled1 = tracker.cancelSession("dl-1", "Cancelado por el usuario")
+        assertNotNull(cancelled1)
+        assertEquals("dl-1", cancelled1!!.processId)
+        assertSame(job1, cancelled1.job)
+        assertTrue(s1.isCancelled)
+        assertFalse(s2.isCancelled)
+        assertTrue(tracker.isCurrent(s2))
+        assertEquals(1, tracker.runningCount())
+
+        // Slot freed immediately so session 3 can start while session 1 cleans up
+        val s3 = tracker.tryStartSession("dl-3", maxConcurrent = 2)
+        assertNotNull(s3)
+        assertTrue(tracker.attachJob(s3!!, job3) { it.cancel() })
+        assertEquals(2, tracker.runningCount())
+
+        // Late finally for session 1 must NOT stop foreground service
+        assertFalse(tracker.finishSession(s1))
+        assertTrue(tracker.isCurrent(s2))
+        assertTrue(tracker.isCurrent(s3))
+
+        // Finishing session 2 leaves session 3 running -> still must NOT stop service
+        assertFalse(tracker.finishSession(s2))
+        assertTrue(tracker.isCurrent(s3))
+        assertTrue(tracker.hasRunningSession())
+
+        // Finishing last active session 3 -> NOW safe to stop service
+        assertTrue(tracker.finishSession(s3))
+        assertFalse(tracker.hasRunningSession())
+        assertEquals(0, tracker.runningCount())
+    }
 }

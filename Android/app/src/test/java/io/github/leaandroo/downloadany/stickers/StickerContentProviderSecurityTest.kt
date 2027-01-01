@@ -298,4 +298,30 @@ class StickerContentProviderSecurityTest {
         assertNull(mimeTypeForAssetFileName("../sticker_1.webp"))
         assertNull(mimeTypeForAssetFileName(""))
     }
+
+    @Test
+    fun resolvePackIdentifierGeneratesUniqueIdsAndMigratesLegacyFixedPackId() {
+        val (migratedLegacy, legacyNeedsPersist) = StickerPackStore.resolvePackIdentifier(
+            StickerPackStore.PACK_ID,
+        )
+        assertTrue(legacyNeedsPersist)
+        assertTrue(StickerPackStore.isValidPackId(migratedLegacy))
+        assertTrue(migratedLegacy != StickerPackStore.PACK_ID)
+
+        val (migratedBlank, blankNeedsPersist) = StickerPackStore.resolvePackIdentifier("   ")
+        assertTrue(blankNeedsPersist)
+        assertTrue(StickerPackStore.isValidPackId(migratedBlank))
+
+        val (migratedInvalid, invalidNeedsPersist) = StickerPackStore.resolvePackIdentifier("../bad id")
+        assertTrue(invalidNeedsPersist)
+        assertTrue(StickerPackStore.isValidPackId(migratedInvalid))
+
+        val existingUnique = StickerPackStore.generateUniquePackId()
+        val (preserved, preservedNeedsPersist) = StickerPackStore.resolvePackIdentifier(existingUnique)
+        assertFalse(preservedNeedsPersist)
+        assertEquals(existingUnique, preserved)
+
+        val anotherUnique = StickerPackStore.generateUniquePackId()
+        assertTrue(existingUnique != anotherUnique)
+    }
 }

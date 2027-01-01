@@ -387,8 +387,63 @@ pub fn cleanup_stale_old_exe() {
     }
 }
 
-/// Parses a version string like `v0.2.0`, `0.2`, or `V1.4.2-beta.1+build` into `(major, minor, patch)`.
-pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrereleaseId {
+    Numeric(u64),
+    AlphaNumeric(String),
+}
+
+impl Ord for PrereleaseId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            // SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence than non-numeric.
+            (Self::Numeric(_), Self::AlphaNumeric(_)) => Ordering::Less,
+            (Self::AlphaNumeric(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PrereleaseId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<PrereleaseId>,
+}
+
+impl Ord for ParsedSemver {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let core = (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch));
+        if core != Ordering::Equal {
+            return core;
+        }
+        // SemVer 2.0.0 §11.3: a normal version has higher precedence than a pre-release version.
+        match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => self.prerelease.cmp(&other.prerelease),
+        }
+    }
+}
+
+impl PartialOrd for ParsedSemver {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver_full(raw: &str) -> Option<ParsedSemver> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -399,9 +454,14 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
 
-    let core = without_v.split(['-', '+']).next()?;
-    let mut parts = core.split('.');
+    // Strip build metadata (+...) which does not affect precedence per SemVer 2.0.0 §10.
+    let without_build = without_v.split('+').next()?;
+    let (core, pre_opt) = match without_build.split_once('-') {
+        Some((c, pre)) => (c, Some(pre)),
+        None => (without_build, None),
+    };
 
+    let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next()?.parse::<u64>().ok()?;
     let patch = match parts.next() {
@@ -413,12 +473,46 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
         return None;
     }
 
-    Some((major, minor, patch))
+    let mut prerelease = Vec::new();
+    if let Some(pre) = pre_opt {
+        if pre.is_empty() {
+            return None;
+        }
+        for ident in pre.split('.') {
+            if ident.is_empty()
+                || !ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+            if ident.bytes().all(|b| b.is_ascii_digit()) {
+                let n = ident.parse::<u64>().ok()?;
+                prerelease.push(PrereleaseId::Numeric(n));
+            } else {
+                prerelease.push(PrereleaseId::AlphaNumeric(ident.to_string()));
+            }
+        }
+    }
+
+    Some(ParsedSemver {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
 }
 
-/// Returns true when `remote` is strictly newer than `current`.
+/// Parses a version string like `v0.2.0`, `0.2`, or `V1.4.2-beta.1+build` into `(major, minor, patch)`.
+#[cfg(test)]
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let parsed = parse_semver_full(raw)?;
+    Some((parsed.major, parsed.minor, parsed.patch))
+}
+
+/// Returns true when `remote` is strictly newer than `current` (including SemVer prerelease precedence).
 pub fn is_newer_version(current: &str, remote: &str) -> bool {
-    match (parse_semver(current), parse_semver(remote)) {
+    match (parse_semver_full(current), parse_semver_full(remote)) {
         (Some(cur), Some(rem)) => rem > cur,
         _ => false,
     }
@@ -861,6 +955,14 @@ mod tests {
         assert!(!is_newer_version("0.2.0", "0.2.0"));
         assert!(!is_newer_version("0.3.0", "v0.2.9"));
         assert!(!is_newer_version("0.2.0", "invalid"));
+
+        // SemVer 2.0.0 prerelease precedence
+        assert!(is_newer_version("0.5.3-beta.1", "0.5.3"));
+        assert!(is_newer_version("0.5.3-alpha.1", "0.5.3-beta.1"));
+        assert!(is_newer_version("0.5.3-beta.2", "0.5.3-beta.10"));
+        assert!(is_newer_version("0.5.3-1", "0.5.3-alpha"));
+        assert!(!is_newer_version("0.5.3", "0.5.3-beta.1"));
+        assert!(!is_newer_version("0.5.3-beta.1", "0.5.3-beta.1+build.9"));
     }
 
     #[test]

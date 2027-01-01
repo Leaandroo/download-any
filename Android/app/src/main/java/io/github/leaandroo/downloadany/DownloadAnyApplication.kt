@@ -8,6 +8,7 @@ class DownloadAnyApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        DownloadEngine.purgeStaleCacheDirsAsync(this)
         DownloadEngine.initRuntime(this)
     }
 

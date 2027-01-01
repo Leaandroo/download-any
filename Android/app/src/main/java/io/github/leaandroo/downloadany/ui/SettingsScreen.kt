@@ -7,10 +7,10 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,13 +19,18 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
@@ -48,6 +53,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,6 +61,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -64,6 +71,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.leaandroo.downloadany.core.AudioFormat
 import io.github.leaandroo.downloadany.core.AutoDeleteAfter
 import io.github.leaandroo.downloadany.core.CookiesManager
@@ -120,9 +130,11 @@ fun SettingsScreen(
     onUpdateConfig: ((DownloadConfig) -> DownloadConfig) -> Unit,
     onChooseFolder: () -> Unit,
     modifier: Modifier = Modifier,
+    feedback: Pair<Boolean, String>? = null,
+    onDismissFeedback: () -> Unit = {},
 ) {
-    var activeTab by remember { mutableStateOf(SettingsTab.Format) }
-    var pendingAutoDeleteConfirm by remember { mutableStateOf<AutoDeleteAfter?>(null) }
+    var activeTab by rememberSaveable { mutableStateOf(SettingsTab.Format) }
+    var pendingAutoDeleteConfirm by rememberSaveable { mutableStateOf<AutoDeleteAfter?>(null) }
     var pendingAutoDeletePreviewCount by remember { mutableStateOf<Int?>(null) }
     val appContext = LocalContext.current.applicationContext
     val coroutineScope = rememberCoroutineScope()
@@ -149,6 +161,7 @@ fun SettingsScreen(
         modifier = modifier
             .fillMaxSize()
             .background(PureBlack)
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -160,6 +173,14 @@ fun SettingsScreen(
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace,
         )
+
+        if (feedback != null) {
+            FeedbackBanner(
+                isSuccess = feedback.first,
+                message = feedback.second,
+                onDismiss = onDismissFeedback,
+            )
+        }
 
         // Pill tab bar
         Row(
@@ -178,7 +199,12 @@ fun SettingsScreen(
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
                         .background(if (selected) PillWhite else Color.Transparent)
-                        .clickable { activeTab = tab }
+                        .selectable(
+                            selected = selected,
+                            role = Role.Tab,
+                            onClick = { activeTab = tab },
+                        )
+                        .defaultMinSize(minHeight = 40.dp)
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -344,6 +370,26 @@ fun SettingsScreen(
                         onToggle = {
                             onUpdateConfig { it.copy(sponsorblockRemove = !it.sponsorblockRemove) }
                         },
+                    )
+                }
+
+                // Clipboard detection card (opt-in)
+                SettingsCard {
+                    SectionLabel("PORTAPAPELES")
+
+                    SettingsToggleRow(
+                        label = "Detectar enlaces del portapapeles",
+                        checked = config.autoDetectClipboard,
+                        onToggle = {
+                            onUpdateConfig { it.copy(autoDetectClipboard = !it.autoDetectClipboard) }
+                        },
+                    )
+
+                    Text(
+                        text = "Lee el portapapeles y sugiere enlaces compatibles",
+                        color = TextMuted,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
                     )
                 }
             }
@@ -530,8 +576,8 @@ fun SettingsScreen(
             SettingsTab.Network -> {
                 var hasSavedCookies by remember { mutableStateOf(false) }
                 var isCookieActionBusy by remember { mutableStateOf(false) }
-                var sessionMessage by remember { mutableStateOf<String?>(null) }
-                var activeLoginSite by remember { mutableStateOf<LoginSite?>(null) }
+                var sessionMessage by rememberSaveable { mutableStateOf<String?>(null) }
+                var activeLoginSite by rememberSaveable { mutableStateOf<LoginSite?>(null) }
 
                 LaunchedEffect(appContext) {
                     hasSavedCookies = withContext(Dispatchers.IO) {
@@ -545,7 +591,7 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        SectionLabel("SESIÓN (CONTENIDO DELICADO O PRIVADO)")
+                        SectionLabel("SESIÓN")
                     }
 
                     Text(
@@ -557,7 +603,7 @@ fun SettingsScreen(
                     )
 
                     Text(
-                        text = "Iniciá sesión para descargar videos privados, +18 o con contenido delicado.",
+                        text = "Algunos videos requieren cuenta.",
                         color = TextMuted,
                         fontSize = 12.sp,
                         lineHeight = 17.sp,
@@ -690,6 +736,40 @@ fun SettingsScreen(
                         onUpdateConfig { it.copy(extraArgs = value) }
                     },
                 )
+
+                SettingsCard {
+                    SectionLabel("COLA DE DESCARGAS")
+
+                    Text(
+                        text = "Descargas simultáneas",
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        (DownloadConfig.MIN_CONCURRENT_DOWNLOADS..DownloadConfig.MAX_CONCURRENT_DOWNLOADS)
+                            .forEach { limit ->
+                                PillOptionButton(
+                                    label = limit.toString(),
+                                    selected = config.effectiveMaxConcurrentDownloads() == limit,
+                                    onClick = {
+                                        onUpdateConfig { it.copy(maxConcurrentDownloads = limit) }
+                                    },
+                                )
+                            }
+                    }
+
+                    Text(
+                        text = "Máximo de descargas activas al mismo tiempo.",
+                        color = TextMuted,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                }
 
                 SettingsCard {
                     SectionLabel("RED Y OPCIONES PERSONALIZADAS")
@@ -893,6 +973,7 @@ private fun SettingsToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(if (checked) Color(0xFF1E1E1E) else InputDark)
             .border(
@@ -900,7 +981,11 @@ private fun SettingsToggleRow(
                 color = if (checked) Color(0xFF4A4A4A) else BorderDark,
                 shape = RoundedCornerShape(10.dp),
             )
-            .clickable(onClick = onToggle)
+            .toggleable(
+                value = checked,
+                role = Role.Checkbox,
+                onValueChange = { onToggle() },
+            )
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1015,14 +1100,53 @@ private fun WebViewLoginDialog(
     onSaveSession: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    DisposableEffect(lifecycleOwner, webViewRef) {
+        val currentWebView = webViewRef
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    currentWebView?.onPause()
+                    currentWebView?.pauseTimers()
+                }
+
+                Lifecycle.Event.ON_RESUME -> {
+                    currentWebView?.onResume()
+                    currentWebView?.resumeTimers()
+                }
+
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     Dialog(
         onDismissRequest = { if (!isSaving) onDismiss() },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
+        BackHandler(enabled = !isSaving) {
+            val wv = webViewRef
+            if (wv != null && wv.canGoBack()) {
+                wv.goBack()
+            } else {
+                onDismiss()
+            }
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(PureBlack),
+                .background(PureBlack)
+                .safeDrawingPadding(),
         ) {
             Row(
                 modifier = Modifier
@@ -1127,12 +1251,18 @@ private fun WebViewLoginDialog(
                             ): Boolean = WebViewSecurityPolicy.shouldBlockNavigation(url)
                         }
 
+                        onResume()
+                        resumeTimers()
                         if (WebViewSecurityPolicy.isAllowedNavigationUrl(site.loginUrl)) {
                             loadUrl(site.loginUrl)
                         }
-                    }
+                    }.also { webViewRef = it }
                 },
                 onRelease = { webView ->
+                    if (webViewRef === webView) {
+                        webViewRef = null
+                    }
+                    webView.onPause()
                     webView.stopLoading()
                     webView.destroy()
                 },

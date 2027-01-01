@@ -52,6 +52,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,6 +84,7 @@ import io.github.leaandroo.downloadany.ui.theme.SurfaceDark
 import io.github.leaandroo.downloadany.ui.theme.TextMuted
 import io.github.leaandroo.downloadany.ui.theme.TextPrimary
 import io.github.leaandroo.downloadany.ui.theme.TextSecondary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -210,7 +212,7 @@ private fun decodeSampledBitmapFromBytes(
     return scaleBitmapDownIfNeeded(decoded, maxWidth, maxHeight)
 }
 
-private fun decodeSampledImageFromUri(
+internal fun decodeSampledImageFromUri(
     context: Context,
     uri: Uri,
     maxWidth: Int,
@@ -268,20 +270,28 @@ private suspend fun loadThumbnail(
     var bitmap: Bitmap? = null
 
     if (uri.scheme == "content" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        bitmap = runCatching {
+        bitmap = try {
             val loaded = context.contentResolver.loadThumbnail(
                 uri,
                 Size(maxWidth, maxHeight),
                 null,
             )
             scaleBitmapDownIfNeeded(loaded, maxWidth, maxHeight)
-        }.getOrNull()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
     }
 
     if (bitmap == null && isImage) {
-        bitmap = runCatching {
+        bitmap = try {
             decodeSampledImageFromUri(context, uri, maxWidth, maxHeight)
-        }.getOrNull()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
     }
 
     if (bitmap == null && !isImage) {
@@ -318,7 +328,9 @@ private suspend fun loadThumbnail(
                     maxHeight = maxHeight,
                 )
             }
-        } catch (_: Throwable) {
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
             bitmap = null
         } finally {
             runCatching { retriever.release() }
@@ -383,15 +395,22 @@ fun DownloadsScreen(
     onConsumeRenameFallback: () -> Unit = {},
 ) {
     val context = LocalContext.current
-    var renameTarget by remember { mutableStateOf<DownloadHistoryItem?>(null) }
-    var renameInput by remember { mutableStateOf("") }
-    var deleteTarget by remember { mutableStateOf<DownloadHistoryItem?>(null) }
+    var renameTargetId by rememberSaveable { mutableStateOf<String?>(null) }
+    var renameInput by rememberSaveable { mutableStateOf("") }
+    var deleteTargetId by rememberSaveable { mutableStateOf<String?>(null) }
     var localFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var localFeedbackSeq by remember { mutableStateOf(0) }
 
+    val renameTarget = remember(renameTargetId, downloads) {
+        renameTargetId?.let { id -> downloads.firstOrNull { it.id == id } }
+    }
+    val deleteTarget = remember(deleteTargetId, downloads) {
+        deleteTargetId?.let { id -> downloads.firstOrNull { it.id == id } }
+    }
+
     LaunchedEffect(pendingRenameFallback) {
         if (pendingRenameFallback != null) {
-            renameTarget = pendingRenameFallback
+            renameTargetId = pendingRenameFallback.id
             renameInput = pendingRenameFallback.fileName
             onConsumeRenameFallback()
         }
@@ -459,7 +478,7 @@ fun DownloadsScreen(
             ) {
                 IconButton(
                     onClick = onRefresh,
-                    modifier = Modifier.size(36.dp),
+                    modifier = Modifier.size(48.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
@@ -534,11 +553,11 @@ fun DownloadsScreen(
                             }
                         },
                         onRenameClick = {
-                            renameTarget = item
+                            renameTargetId = item.id
                             renameInput = item.fileName
                         },
                         onDeleteClick = {
-                            deleteTarget = item
+                            deleteTargetId = item.id
                         },
                         onStickerClick = {
                             onCreateSticker(item)
@@ -562,16 +581,16 @@ fun DownloadsScreen(
             helperText = "Si no escribís una extensión, se mantiene la original.",
             onConfirm = {
                 onRename(currentRenameTarget, renameInput)
-                renameTarget = null
+                renameTargetId = null
             },
-            onDismiss = { renameTarget = null },
+            onDismiss = { renameTargetId = null },
         )
     }
 
     val currentDeleteTarget = deleteTarget
     if (currentDeleteTarget != null) {
         AlertDialog(
-            onDismissRequest = { deleteTarget = null },
+            onDismissRequest = { deleteTargetId = null },
             containerColor = SurfaceDark,
             titleContentColor = TextPrimary,
             textContentColor = TextSecondary,
@@ -595,7 +614,7 @@ fun DownloadsScreen(
                 Surface(
                     onClick = {
                         onDelete(currentDeleteTarget)
-                        deleteTarget = null
+                        deleteTargetId = null
                     },
                     shape = RoundedCornerShape(10.dp),
                     color = StatusRedBg,
@@ -612,7 +631,7 @@ fun DownloadsScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deleteTarget = null }) {
+                TextButton(onClick = { deleteTargetId = null }) {
                     Text(
                         text = "Cancelar",
                         color = TextMuted,
@@ -634,14 +653,14 @@ private fun DownloadItemCard(
     onStickerClick: () -> Unit,
     onTrimClick: () -> Unit,
 ) {
-    val context = LocalContext.current
+    val appContext = LocalContext.current.applicationContext
     val isAudio = item.mimeType.startsWith("audio/", ignoreCase = true)
     val thumbnail by produceState<ImageBitmap?>(
         initialValue = ThumbnailCache.get(item.uriString),
         key1 = item.uriString,
     ) {
         if (value == null) {
-            value = loadThumbnail(context, item.uriString, item.mimeType)
+            value = loadThumbnail(appContext, item.uriString, item.mimeType)
         }
     }
 

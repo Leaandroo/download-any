@@ -56,5 +56,16 @@ data class DownloadConfig(
     val rateLimit: String = "",
     val extraArgs: String = "",
     val autoDeleteAfter: AutoDeleteAfter = AutoDeleteAfter.Never,
+    val autoDetectClipboard: Boolean = false,
+    val maxConcurrentDownloads: Int = DEFAULT_MAX_CONCURRENT_DOWNLOADS,
     val lastSeenChangelogVersion: String = "",
-)
+) {
+    fun effectiveMaxConcurrentDownloads(): Int =
+        maxConcurrentDownloads.coerceIn(MIN_CONCURRENT_DOWNLOADS, MAX_CONCURRENT_DOWNLOADS)
+
+    companion object {
+        const val MIN_CONCURRENT_DOWNLOADS = 1
+        const val DEFAULT_MAX_CONCURRENT_DOWNLOADS = 2
+        const val MAX_CONCURRENT_DOWNLOADS = 4
+    }
+}

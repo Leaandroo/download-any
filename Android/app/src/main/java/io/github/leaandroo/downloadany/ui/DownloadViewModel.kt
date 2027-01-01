@@ -9,13 +9,17 @@ import io.github.leaandroo.downloadany.core.AutoDeleteAfter
 import io.github.leaandroo.downloadany.core.ChangelogParser
 import io.github.leaandroo.downloadany.core.ChangelogRelease
 import io.github.leaandroo.downloadany.core.ConfigStore
+import io.github.leaandroo.downloadany.core.DetectedPlatform
 import io.github.leaandroo.downloadany.core.DownloadConfig
 import io.github.leaandroo.downloadany.core.DownloadHistoryItem
 import io.github.leaandroo.downloadany.core.DownloadHistoryStore
+import io.github.leaandroo.downloadany.core.YtDlpConfigBuilder
 import io.github.leaandroo.downloadany.service.AppUpdater
+import io.github.leaandroo.downloadany.service.DiagnosticReport
 import io.github.leaandroo.downloadany.service.DownloadEngine
 import io.github.leaandroo.downloadany.service.DownloadEngineState
 import io.github.leaandroo.downloadany.service.DownloadStatus
+import io.github.leaandroo.downloadany.service.HealthDiagnostics
 import io.github.leaandroo.downloadany.service.RuntimeState
 import io.github.leaandroo.downloadany.service.UpdateStatus
 import io.github.leaandroo.downloadany.stickers.ExclusiveOperationGate
@@ -70,6 +74,9 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val _url = MutableStateFlow("")
     val url: StateFlow<String> = _url.asStateFlow()
 
+    private val _inputFeedback = MutableStateFlow<String?>(null)
+    val inputFeedback: StateFlow<String?> = _inputFeedback.asStateFlow()
+
     private val _downloadYoutubePlaylist = MutableStateFlow(false)
     val downloadYoutubePlaylist: StateFlow<Boolean> = _downloadYoutubePlaylist.asStateFlow()
 
@@ -81,6 +88,9 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     private val _downloadsFeedback = MutableStateFlow<Pair<Boolean, String>?>(null)
     val downloadsFeedback: StateFlow<Pair<Boolean, String>?> = _downloadsFeedback.asStateFlow()
+
+    private val _settingsFeedback = MutableStateFlow<Pair<Boolean, String>?>(null)
+    val settingsFeedback: StateFlow<Pair<Boolean, String>?> = _settingsFeedback.asStateFlow()
 
     private val _stickerPack = MutableStateFlow(StickerPackState())
     val stickerPack: StateFlow<StickerPackState> = _stickerPack.asStateFlow()
@@ -114,6 +124,19 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     private val _updateAvailableModal = MutableStateFlow<AvailableUpdatesInfo?>(null)
     val updateAvailableModal: StateFlow<AvailableUpdatesInfo?> = _updateAvailableModal.asStateFlow()
+
+    private val clipboardTracker = YtDlpConfigBuilder.ClipboardSuggestionTracker()
+    private val _clipboardSuggestion = MutableStateFlow<Pair<String, DetectedPlatform>?>(null)
+    val clipboardSuggestion: StateFlow<Pair<String, DetectedPlatform>?> =
+        _clipboardSuggestion.asStateFlow()
+
+    private val _diagnosticReport = MutableStateFlow<DiagnosticReport?>(null)
+    val diagnosticReport: StateFlow<DiagnosticReport?> = _diagnosticReport.asStateFlow()
+
+    private val _diagnosticRunning = MutableStateFlow(false)
+    val diagnosticRunning: StateFlow<Boolean> = _diagnosticRunning.asStateFlow()
+
+    private var diagnosticJob: Job? = null
 
     private enum class MediaOpKind {
         STICKER,
@@ -160,6 +183,10 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     }
 
     init {
+        DownloadEngine.setMaxConcurrentDownloads(
+            application,
+            _config.value.effectiveMaxConcurrentDownloads(),
+        )
         loadWhatsNewIfUnseen()
         refreshDownloads()
         refreshStickerPack()
@@ -178,6 +205,13 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun setUrl(value: String) {
         _url.value = value
+        if (_inputFeedback.value != null) {
+            _inputFeedback.value = null
+        }
+    }
+
+    fun dismissInputFeedback() {
+        _inputFeedback.value = null
     }
 
     fun setYoutubePlaylist(enabled: Boolean) {
@@ -193,11 +227,49 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         val updated = transform(previous)
         _config.value = updated
         configStore.save(updated)
+        if (!updated.autoDetectClipboard) {
+            clipboardTracker.clearPending()
+            _clipboardSuggestion.value = null
+        }
+        if (updated.effectiveMaxConcurrentDownloads() != previous.effectiveMaxConcurrentDownloads()) {
+            DownloadEngine.setMaxConcurrentDownloads(
+                getApplication(),
+                updated.effectiveMaxConcurrentDownloads(),
+            )
+        }
         if (updated.autoDeleteAfter != previous.autoDeleteAfter &&
             updated.autoDeleteAfter.maxAgeMillis != null
         ) {
             refreshDownloads()
         }
+    }
+
+    fun evaluateClipboardText(rawText: CharSequence?) {
+        if (!_config.value.autoDetectClipboard) {
+            clipboardTracker.clearPending()
+            _clipboardSuggestion.value = null
+            return
+        }
+        _clipboardSuggestion.value = clipboardTracker.evaluate(rawText, _url.value)
+    }
+
+    fun acceptClipboardSuggestion() {
+        val suggestedUrl = clipboardTracker.accept() ?: return
+        _clipboardSuggestion.value = null
+        val updating = engineState.value.updateStatus is UpdateStatus.Updating
+        if (!updating) {
+            enqueueUrl(suggestedUrl, clearInputOnSuccess = false)
+        }
+    }
+
+    fun dismissClipboardSuggestion() {
+        clipboardTracker.dismiss()
+        _clipboardSuggestion.value = null
+    }
+
+    fun markClipboardUrlHandled(rawUrl: String) {
+        clipboardTracker.markHandledUrl(rawUrl)
+        _clipboardSuggestion.value = clipboardTracker.pending()
     }
 
     suspend fun previewExpiredManagedCount(period: AutoDeleteAfter): Int {
@@ -238,13 +310,55 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun startDownload() {
-        DownloadEngine.startDownload(
+        enqueueUrl(_url.value, clearInputOnSuccess = true)
+    }
+
+    private fun enqueueUrl(rawUrl: String, clearInputOnSuccess: Boolean) {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) {
+            _inputFeedback.value = "Pegá un enlace antes de descargar."
+            return
+        }
+        markClipboardUrlHandled(trimmed)
+        val result = DownloadEngine.enqueueDownload(
             context = getApplication(),
-            rawUrl = _url.value,
+            rawUrl = trimmed,
             config = _config.value,
             downloadYoutubePlaylist = _downloadYoutubePlaylist.value,
             asWhatsAppSticker = _asWhatsAppSticker.value,
         )
+        result.fold(
+            onSuccess = {
+                _inputFeedback.value = null
+                if (clearInputOnSuccess) {
+                    _url.value = ""
+                }
+            },
+            onFailure = { err ->
+                _inputFeedback.value = err.message?.takeIf { it.isNotBlank() }
+                    ?: "No se pudo agregar la descarga a la cola."
+            },
+        )
+    }
+
+    fun cancelQueueItem(itemId: String) {
+        DownloadEngine.cancelQueueItem(getApplication(), itemId)
+    }
+
+    fun retryQueueItem(itemId: String) {
+        val res = DownloadEngine.retryQueueItem(getApplication(), itemId, _config.value)
+        res.onFailure { err ->
+            _inputFeedback.value = err.message?.takeIf { it.isNotBlank() }
+                ?: "No se pudo reintentar la descarga."
+        }
+    }
+
+    fun removeQueueItem(itemId: String) {
+        DownloadEngine.removeQueueItem(itemId)
+    }
+
+    fun clearFinishedQueueItems() {
+        DownloadEngine.clearFinishedQueueItems()
     }
 
     fun cancelDownload() {
@@ -301,6 +415,18 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setSettingsFeedback(isSuccess: Boolean, message: String) {
+        _settingsFeedback.value = isSuccess to message
+    }
+
+    fun dismissSettingsFeedback() {
+        _settingsFeedback.value = null
+    }
+
+    fun retryInitRuntime() {
+        DownloadEngine.retryInitRuntime(getApplication())
+    }
+
     fun startUpdate() {
         startupUpdateSuppressed.set(true)
         _updateAvailableModal.value = null
@@ -314,7 +440,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     private fun checkForStartupUpdates() {
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
+            try {
                 val appCheck = async {
                     AppUpdater.checkForAppUpdate(BuildConfig.VERSION_NAME)
                 }
@@ -339,12 +465,36 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 ) {
                     _updateAvailableModal.value = info
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Non-fatal startup check
             }
         }
     }
 
     fun clearLogs() {
         DownloadEngine.clearLogs()
+    }
+
+    fun runHealthDiagnostics() {
+        if (_diagnosticRunning.value) return
+        diagnosticJob?.cancel()
+        _diagnosticRunning.value = true
+        diagnosticJob = viewModelScope.launch {
+            try {
+                val report = HealthDiagnostics.runDiagnostics(
+                    context = getApplication(),
+                    config = _config.value,
+                    engineState = DownloadEngine.state.value,
+                )
+                _diagnosticReport.value = report
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                _diagnosticRunning.value = false
+            }
+        }
     }
 
     fun dismissDownloadStatus() {
@@ -512,7 +662,11 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         op.attachJob(job)
     }
 
-    fun confirmStickerTrim(startSeconds: Float, durationSeconds: Float) {
+    fun confirmStickerTrim(
+        startSeconds: Float,
+        durationSeconds: Float,
+        speedUpToFit: Boolean = false,
+    ) {
         val token = mediaOperationGate.tryAcquire("sticker_trim") ?: return
         val pending = _pendingStickerTrim.getAndUpdate { null } ?: run {
             mediaOperationGate.release(token)
@@ -532,6 +686,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                     sourceUri = pending.sourceUri,
                     startSeconds = startSeconds,
                     durationSeconds = durationSeconds,
+                    speedUpToFit = speedUpToFit,
                     notifyDownloadsFeedback = pending.notifyDownloadsFeedback,
                     isCancelled = { op.isCancelled },
                 )
@@ -703,12 +858,14 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         sourceFilePath: String,
         startSeconds: Float,
         durationSeconds: Float,
+        speedUpToFit: Boolean = false,
     ) {
         DownloadEngine.finalizePendingStickerTrim(
             context = getApplication(),
             sourceFilePath = sourceFilePath,
             startSeconds = startSeconds,
             durationSeconds = durationSeconds,
+            speedUpToFit = speedUpToFit,
         )
     }
 
@@ -721,6 +878,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         startSeconds: Float,
         durationSeconds: Float,
         notifyDownloadsFeedback: Boolean,
+        speedUpToFit: Boolean = false,
         isCancelled: () -> Boolean = { false },
     ) {
         currentCoroutineContext().ensureActive()
@@ -735,6 +893,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 workDir = workDir,
                 startSeconds = startSeconds,
                 requestedDurationSeconds = durationSeconds,
+                speedUpToFit = speedUpToFit,
                 isCancelled = isCancelled,
             ) { logLine ->
                 _stickerProgressText.value = logLine

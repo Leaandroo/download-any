@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 pub const PREVIEW_WIDTH: u32 = 460;
 pub const PREVIEW_HEIGHT: u32 = 190;
+pub const PREVIEW_AUDIO_SUPPORTED: bool = cfg!(any(target_os = "linux", windows));
 const PREVIEW_FPS: u32 = 24;
 const PREVIEW_FRAME_BYTES: usize = (PREVIEW_WIDTH as usize) * (PREVIEW_HEIGHT as usize) * 4;
 

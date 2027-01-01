@@ -337,35 +337,59 @@ internal data class CancelSessionResult<J : Any>(
 )
 
 /**
- * Thread-safe registry for the single active [DownloadSession].
+ * Thread-safe registry for active [DownloadSession]s with configurable concurrency.
+ * Isolates every download by `processId` / session instance so cancelling or
+ * finishing one item never interferes with sibling downloads.
  */
-internal class DownloadSessionTracker<J : Any> {
+internal class DownloadSessionTracker<J : Any>(
+    private val defaultMaxConcurrent: Int = 1,
+) {
     private val lock = Any()
-    private var activeSession: DownloadSession<J>? = null
+    private val sessions = LinkedHashMap<String, DownloadSession<J>>()
+    private var lastStartedProcessId: String? = null
 
     val currentProcessId: String?
-        get() = synchronized(lock) { activeSession?.processId }
+        get() = synchronized(lock) {
+            sessions[lastStartedProcessId]?.processId ?: sessions.values.lastOrNull()?.processId
+        }
 
     val currentJob: J?
-        get() = synchronized(lock) { activeSession?.job }
+        get() = synchronized(lock) {
+            sessions[lastStartedProcessId]?.job ?: sessions.values.lastOrNull()?.job
+        }
+
+    fun runningCount(): Int = synchronized(lock) {
+        sessions.values.count { !it.isCancelled && !it.isFinished }
+    }
 
     fun hasRunningSession(): Boolean = synchronized(lock) {
-        val current = activeSession
-        current != null && !current.isCancelled && !current.isFinished
+        sessions.values.any { !it.isCancelled && !it.isFinished }
     }
 
     /**
-     * Starts a new session if no live (non-cancelled, non-finished) session is
-     * currently active. Replaces a session that was already cancelled or marked
-     * finished (e.g. still deleting its temp directory in `finally`).
+     * Starts a new session if live (non-cancelled, non-finished) sessions are
+     * below [maxConcurrent]. Prunes already-cancelled or finished sessions first
+     * so a replacement download can start immediately while an older one cleans
+     * up its temp directory in `finally`.
      */
-    fun tryStartSession(processId: String): DownloadSession<J>? = synchronized(lock) {
-        val existing = activeSession
-        if (existing != null && !existing.isCancelled && !existing.isFinished) {
+    fun tryStartSession(
+        processId: String,
+        maxConcurrent: Int = defaultMaxConcurrent,
+    ): DownloadSession<J>? = synchronized(lock) {
+        val limit = maxConcurrent.coerceAtLeast(1)
+        val iter = sessions.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next().value
+            if (entry.isCancelled || entry.isFinished) {
+                iter.remove()
+            }
+        }
+        if (sessions.size >= limit || sessions.containsKey(processId)) {
             return null
         }
         val created = DownloadSession<J>(processId)
-        activeSession = created
+        sessions[processId] = created
+        lastStartedProcessId = processId
         created
     }
 
@@ -381,7 +405,7 @@ internal class DownloadSessionTracker<J : Any> {
     ): Boolean {
         val cancelImmediately = synchronized(lock) {
             session.job = job
-            session.isCancelled || activeSession !== session
+            session.isCancelled || sessions[session.processId] !== session
         }
         if (cancelImmediately) {
             onAlreadyCancelled(job)
@@ -391,11 +415,11 @@ internal class DownloadSessionTracker<J : Any> {
     }
 
     fun isCurrent(session: DownloadSession<J>): Boolean = synchronized(lock) {
-        activeSession === session
+        sessions[session.processId] === session
     }
 
     fun isCurrentProcess(processId: String): Boolean = synchronized(lock) {
-        activeSession?.processId == processId
+        sessions.containsKey(processId)
     }
 
     /**
@@ -409,12 +433,32 @@ internal class DownloadSessionTracker<J : Any> {
     }
 
     /**
-     * Cancels the currently active non-finished session and returns a snapshot
+     * Cancels a specific active non-finished session by [processId] without
+     * affecting any sibling sessions.
+     */
+    fun cancelSession(
+        processId: String,
+        reason: String? = null,
+    ): CancelSessionResult<J>? = synchronized(lock) {
+        val target = sessions[processId] ?: return null
+        if (target.isFinished) return null
+        target.markCancelled(reason)
+        CancelSessionResult(
+            session = target,
+            processId = target.processId,
+            job = target.job,
+            reason = target.cancelReason,
+        )
+    }
+
+    /**
+     * Cancels the most recent active non-finished session and returns a snapshot
      * of its `processId`, `job`, and `reason`, or `null` if none is cancellable.
      */
     fun cancelActive(reason: String? = null): CancelSessionResult<J>? = synchronized(lock) {
-        val current = activeSession ?: return null
-        if (current.isFinished) return null
+        val current = sessions[lastStartedProcessId]?.takeIf { !it.isFinished }
+            ?: sessions.values.lastOrNull { !it.isFinished }
+            ?: return null
         current.markCancelled(reason)
         CancelSessionResult(
             session = current,
@@ -425,21 +469,44 @@ internal class DownloadSessionTracker<J : Any> {
     }
 
     /**
+     * Cancels every active non-finished session and returns their snapshots.
+     */
+    fun cancelAllActive(reason: String? = null): List<CancelSessionResult<J>> = synchronized(lock) {
+        val cancelled = mutableListOf<CancelSessionResult<J>>()
+        for (session in sessions.values) {
+            if (!session.isFinished) {
+                session.markCancelled(reason)
+                cancelled.add(
+                    CancelSessionResult(
+                        session = session,
+                        processId = session.processId,
+                        job = session.job,
+                        reason = session.cancelReason,
+                    ),
+                )
+            }
+        }
+        cancelled
+    }
+
+    /**
      * Finalizes [session] from a `finally` block.
      *
-     * Clears `currentProcessId` and `currentJob` and returns `true` ONLY when
-     * [session] still owns the active slot (same instance and `processId`).
-     * Returns `false` if a newer download has replaced it, leaving the newer
-     * session untouched so the caller does not stop the foreground service.
+     * Removes ONLY [session] if it still owns its slot, and returns `true` ONLY
+     * when [session] was removed AND no other sessions remain tracked so the
+     * caller does not stop the foreground service while sibling downloads run.
      */
     fun finishSession(session: DownloadSession<J>): Boolean = synchronized(lock) {
         session.markFinished()
-        val current = activeSession
-        if (current === session && current.processId == session.processId) {
-            activeSession = null
+        val removed = if (sessions[session.processId] === session) {
+            sessions.remove(session.processId)
             true
         } else {
             false
         }
+        if (lastStartedProcessId == session.processId) {
+            lastStartedProcessId = sessions.values.lastOrNull()?.processId
+        }
+        removed && sessions.isEmpty()
     }
 }

@@ -7,7 +7,10 @@ import android.content.pm.PackageManager
 import android.content.pm.Signature
 import android.os.Build
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -53,6 +56,106 @@ private fun parseNumericVersionParts(raw: String): List<Int>? {
     return parsed
 }
 
+internal sealed class SemverPrereleaseId : Comparable<SemverPrereleaseId> {
+    data class Numeric(val value: Long) : SemverPrereleaseId()
+    data class AlphaNum(val value: String) : SemverPrereleaseId()
+
+    override fun compareTo(other: SemverPrereleaseId): Int = when (this) {
+        is Numeric -> when (other) {
+            is Numeric -> value.compareTo(other.value)
+            is AlphaNum -> -1
+        }
+
+        is AlphaNum -> when (other) {
+            is Numeric -> 1
+            is AlphaNum -> value.compareTo(other.value)
+        }
+    }
+}
+
+internal data class ParsedSemver(
+    val major: Int,
+    val minor: Int,
+    val patch: Int,
+    val prerelease: List<SemverPrereleaseId> = emptyList(),
+) : Comparable<ParsedSemver> {
+    override fun compareTo(other: ParsedSemver): Int {
+        if (major != other.major) return major.compareTo(other.major)
+        if (minor != other.minor) return minor.compareTo(other.minor)
+        if (patch != other.patch) return patch.compareTo(other.patch)
+
+        val selfEmpty = prerelease.isEmpty()
+        val otherEmpty = other.prerelease.isEmpty()
+        if (selfEmpty && otherEmpty) return 0
+        if (selfEmpty) return 1
+        if (otherEmpty) return -1
+
+        val minSize = minOf(prerelease.size, other.prerelease.size)
+        for (i in 0 until minSize) {
+            val cmp = prerelease[i].compareTo(other.prerelease[i])
+            if (cmp != 0) return cmp
+        }
+        return prerelease.size.compareTo(other.prerelease.size)
+    }
+}
+
+internal fun parseSemverFull(raw: String): ParsedSemver? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+
+    val withoutPrefix = if (trimmed.startsWith('v', ignoreCase = true)) {
+        trimmed.substring(1)
+    } else {
+        trimmed
+    }
+
+    val withoutBuild = withoutPrefix.substringBefore('+').trim()
+    if (withoutBuild.isEmpty()) return null
+
+    val dashIdx = withoutBuild.indexOf('-')
+    val core = if (dashIdx >= 0) withoutBuild.substring(0, dashIdx).trim() else withoutBuild
+    val rawPrerelease = if (dashIdx >= 0) withoutBuild.substring(dashIdx + 1).trim() else null
+
+    if (core.isEmpty()) return null
+    val parts = core.split('.')
+    if (parts.size !in 2..3) return null
+
+    val numbers = ArrayList<Int>(3)
+    for (part in parts) {
+        val number = part.toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        numbers.add(number)
+    }
+
+    val prereleaseIds = if (rawPrerelease != null) {
+        if (rawPrerelease.isEmpty()) return null
+        val segments = rawPrerelease.split('.')
+        val parsedIds = ArrayList<SemverPrereleaseId>(segments.size)
+        for (segment in segments) {
+            if (segment.isEmpty()) return null
+            if (!segment.all { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' || it == '-' }) {
+                return null
+            }
+            val id = if (segment.all { it in '0'..'9' }) {
+                segment.toLongOrNull()?.let { SemverPrereleaseId.Numeric(it) }
+                    ?: SemverPrereleaseId.AlphaNum(segment)
+            } else {
+                SemverPrereleaseId.AlphaNum(segment)
+            }
+            parsedIds.add(id)
+        }
+        parsedIds
+    } else {
+        emptyList()
+    }
+
+    return ParsedSemver(
+        major = numbers[0],
+        minor = numbers[1],
+        patch = numbers.getOrElse(2) { 0 },
+        prerelease = prereleaseIds,
+    )
+}
+
 fun parseSemver(raw: String): Triple<Int, Int, Int>? {
     val parts = parseNumericVersionParts(raw) ?: return null
     if (parts.size > 3) return null
@@ -60,16 +163,9 @@ fun parseSemver(raw: String): Triple<Int, Int, Int>? {
 }
 
 fun isNewerVersion(current: String, remote: String): Boolean {
-    val currentSemver = parseSemver(current) ?: return false
-    val remoteSemver = parseSemver(remote) ?: return false
-
-    if (remoteSemver.first != currentSemver.first) {
-        return remoteSemver.first > currentSemver.first
-    }
-    if (remoteSemver.second != currentSemver.second) {
-        return remoteSemver.second > currentSemver.second
-    }
-    return remoteSemver.third > currentSemver.third
+    val currentSemver = parseSemverFull(current) ?: return false
+    val remoteSemver = parseSemverFull(remote) ?: return false
+    return remoteSemver > currentSemver
 }
 
 fun parseDotVersion(raw: String): List<Int>? = parseNumericVersionParts(raw)
@@ -279,10 +375,26 @@ object AppUpdater {
     )
 
     suspend fun checkForAppUpdate(currentVersion: String): String? = withContext(Dispatchers.IO) {
-        runCatching {
-            val tagName = fetchLatestReleaseTag(LATEST_RELEASE_URL) ?: return@runCatching null
+        try {
+            val tagName = fetchLatestReleaseTagCancellable(LATEST_RELEASE_URL)
+                ?: return@withContext null
             if (isNewerVersion(currentVersion, tagName)) tagName else null
-        }.getOrNull()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal suspend fun fetchLatestReleaseTagCancellable(urlString: String): String? {
+        val responseText = fetchTextCancellable(
+            urlString = urlString,
+            acceptHeader = "application/vnd.github+json",
+            connectTimeoutMs = CHECK_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = CHECK_READ_TIMEOUT_MS,
+        )
+        val releaseJson = JSONObject(responseText)
+        return releaseJson.optString("tag_name").trim().ifEmpty { null }
     }
 
     internal fun fetchLatestReleaseTag(urlString: String): String? {
@@ -296,14 +408,14 @@ object AppUpdater {
         return releaseJson.optString("tag_name").trim().ifEmpty { null }
     }
 
-    fun checkAndDownloadApk(
+    suspend fun checkAndDownloadApk(
         context: Context,
         currentVersion: String,
         onLog: (String) -> Unit,
     ): AppUpdateCheckResult {
         onLog("Consultando última versión de la app en GitHub...")
 
-        val responseText = fetchText(
+        val responseText = fetchTextCancellable(
             urlString = LATEST_RELEASE_URL,
             acceptHeader = "application/vnd.github+json",
         )
@@ -359,7 +471,7 @@ object AppUpdater {
         requireHttpsUrl(chosenApk.downloadUrl)
 
         onLog("Descargando SHA256SUMS.txt para verificar integridad...")
-        val sumsText = fetchText(
+        val sumsText = fetchTextCancellable(
             urlString = shaAsset.downloadUrl,
             acceptHeader = "text/plain",
         )
@@ -383,7 +495,7 @@ object AppUpdater {
 
         onLog("Descargando ${chosenApk.name}...")
         try {
-            downloadToFile(chosenApk.downloadUrl, apkFile)
+            downloadToFileCancellable(chosenApk.downloadUrl, apkFile)
 
             onLog("Verificando integridad SHA-256...")
             val actualSha = computeSha256(apkFile)
@@ -674,6 +786,33 @@ object AppUpdater {
         return conn
     }
 
+    private suspend fun fetchTextCancellable(
+        urlString: String,
+        acceptHeader: String?,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): String {
+        val conn = openConnection(urlString, acceptHeader, connectTimeoutMs, readTimeoutMs)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                runCatching { conn.disconnect() }
+            }
+        }
+        try {
+            val code = conn.responseCode
+            if (!conn.url.protocol.equals("https", ignoreCase = true)) {
+                throw IOException("Se rechazó una redirección no HTTPS al consultar actualizaciones.")
+            }
+            if (code !in 200..299) {
+                throw IOException("Error HTTP $code al consultar actualizaciones.")
+            }
+            return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } finally {
+            cancelHandle?.dispose()
+            conn.disconnect()
+        }
+    }
+
     private fun fetchText(
         urlString: String,
         acceptHeader: String?,
@@ -695,8 +834,13 @@ object AppUpdater {
         }
     }
 
-    private fun downloadToFile(urlString: String, destination: File) {
+    private suspend fun downloadToFileCancellable(urlString: String, destination: File) {
         val conn = openConnection(urlString, "application/octet-stream")
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                runCatching { conn.disconnect() }
+            }
+        }
         try {
             val code = conn.responseCode
             if (!conn.url.protocol.equals("https", ignoreCase = true)) {
@@ -711,6 +855,7 @@ object AppUpdater {
                 }
             }
         } finally {
+            cancelHandle?.dispose()
             conn.disconnect()
         }
     }

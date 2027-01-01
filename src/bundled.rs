@@ -20,7 +20,7 @@ const KIND_EXEC: u8 = 1;
 const KIND_SYMLINK: u8 = 2;
 
 const YTDLP_BUNDLED_HASH_FILE: &str = "bundled.hash";
-const YTDLP_SELF_UPDATED_MARKER: &str = ".self-updated";
+const YTDLP_LEGACY_SELF_UPDATED_MARKER: &str = ".self-updated";
 const BUNDLE_COMPLETE_MARKER: &str = ".complete";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +99,7 @@ impl BundledRuntime {
 
         let ytdlp_path = ytdlp_dir.join(&ytdlp_name);
         let bundled_hash_path = ytdlp_dir.join(YTDLP_BUNDLED_HASH_FILE);
-        let self_updated_marker = ytdlp_dir.join(YTDLP_SELF_UPDATED_MARKER);
+        let legacy_self_updated_marker = ytdlp_dir.join(YTDLP_LEGACY_SELF_UPDATED_MARKER);
 
         // Clean up any leftover yt-dlp.exe.old from a previous Windows self-update
         remove_stale_old_for(&ytdlp_path);
@@ -107,15 +107,49 @@ impl BundledRuntime {
         let recorded_hash = fs::read_to_string(&bundled_hash_path)
             .ok()
             .map(|s| s.trim().to_string());
-        let needs_ytdlp_extract = !is_valid_binary(&ytdlp_path)
-            || (recorded_hash.as_deref() != Some(assets::YTDLP_HASH)
-                && !self_updated_marker.exists());
 
-        if needs_ytdlp_extract {
+        if !is_valid_binary(&ytdlp_path) {
             write_raw_atomic(&ytdlp_path, assets::YTDLP_BYTES)
                 .context("Error al extraer yt-dlp empaquetado")?;
             make_executable(&ytdlp_path)?;
-            let _ = fs::write(&bundled_hash_path, assets::YTDLP_HASH);
+            let _ = write_raw_atomic(&bundled_hash_path, assets::YTDLP_HASH.as_bytes());
+            let _ = fs::remove_file(&legacy_self_updated_marker);
+        } else if recorded_hash.as_deref() != Some(assets::YTDLP_HASH) {
+            // A different bundled yt-dlp was shipped with an app upgrade. Compare actual
+            // versions so a newer bundled yt-dlp upgrades an older binary while preserving
+            // a newer binary obtained via `yt-dlp -U`.
+            let candidate_tmp = unique_sibling_path(&ytdlp_path, "bundled.tmp");
+            let write_res = (|| -> Result<()> {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate_tmp)?;
+                f.write_all(assets::YTDLP_BYTES)?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&candidate_tmp);
+                return Err(err).context("Error al preparar yt-dlp empaquetado");
+            }
+            if let Err(err) = make_executable(&candidate_tmp) {
+                let _ = fs::remove_file(&candidate_tmp);
+                return Err(err);
+            }
+
+            let installed_ver = crate::ytdlp::query_ytdlp_version_at(&ytdlp_path);
+            let bundled_ver = crate::ytdlp::query_ytdlp_version_at(&candidate_tmp);
+            if should_replace_ytdlp_with_bundled(
+                installed_ver.as_deref(),
+                bundled_ver.as_deref(),
+            ) {
+                finish_atomic_replace(&candidate_tmp, &ytdlp_path)
+                    .context("Error al actualizar yt-dlp empaquetado")?;
+            } else {
+                let _ = fs::remove_file(&candidate_tmp);
+            }
+            let _ = write_raw_atomic(&bundled_hash_path, assets::YTDLP_HASH.as_bytes());
+            let _ = fs::remove_file(&legacy_self_updated_marker);
         }
 
         let ffmpeg_path = ffmpeg_bin_dir.join(&ffmpeg_name);
@@ -134,8 +168,12 @@ impl BundledRuntime {
             .context("Error al extraer ffmpeg y ffprobe empaquetados")?;
         }
 
+        let current_ffmpeg_dir_name = format!("ffmpeg-{}", assets::FFMPEG_HASH);
+        let mut current_qjs_dir_name: Option<String> = None;
+
         let qjs_path = if assets::HAS_BUNDLED_QJS {
-            let qjs_dir = runtime_root.join(format!("qjs-{}", assets::QJS_HASH));
+            let dir_name = format!("qjs-{}", assets::QJS_HASH);
+            let qjs_dir = runtime_root.join(&dir_name);
             fs::create_dir_all(&qjs_dir).with_context(|| {
                 format!(
                     "No se pudo crear el directorio runtime de QuickJS: {}",
@@ -148,10 +186,17 @@ impl BundledRuntime {
                     .context("Error al extraer QuickJS empaquetado")?;
                 make_executable(&path)?;
             }
+            current_qjs_dir_name = Some(dir_name);
             Some(path)
         } else {
             None
         };
+
+        cleanup_obsolete_runtime_dirs(
+            &runtime_root,
+            &current_ffmpeg_dir_name,
+            current_qjs_dir_name.as_deref(),
+        );
 
         Ok(Self {
             ytdlp_path,
@@ -168,16 +213,71 @@ impl BundledRuntime {
     pub fn cleanup_stale_old_binary(&self) {
         remove_stale_old_for(&self.ytdlp_path);
     }
+}
 
-    /// Marks `yt-dlp` as user-updated so future app upgrades do not overwrite it with an older bundled copy.
-    pub fn mark_ytdlp_self_updated(&self) {
-        if self.source != RuntimeSource::EmbeddedExtracted {
-            return;
-        }
-        if let Some(parent) = self.ytdlp_path.parent() {
-            let _ = fs::write(parent.join(YTDLP_SELF_UPDATED_MARKER), "1");
+/// Decides whether an existing `yt-dlp` binary should be replaced by a newly bundled copy
+/// during an app upgrade by comparing real version strings.
+///
+/// - Preserves the existing binary when its version is equal to or newer than the bundled one.
+/// - Replaces when the bundled version is strictly newer, or when the existing binary's version
+///   cannot be queried/parsed.
+fn should_replace_ytdlp_with_bundled(
+    installed_version: Option<&str>,
+    bundled_version: Option<&str>,
+) -> bool {
+    let (Some(inst), Some(bund)) = (installed_version, bundled_version) else {
+        return installed_version.is_none();
+    };
+    let (Some(inst_parsed), Some(bund_parsed)) = (
+        crate::ytdlp::parse_ytdlp_version(inst),
+        crate::ytdlp::parse_ytdlp_version(bund),
+    ) else {
+        return crate::ytdlp::parse_ytdlp_version(inst).is_none();
+    };
+    let len = inst_parsed.len().max(bund_parsed.len());
+    for i in 0..len {
+        let a = inst_parsed.get(i).copied().unwrap_or(0);
+        let b = bund_parsed.get(i).copied().unwrap_or(0);
+        if b != a {
+            return b > a;
         }
     }
+    false
+}
+
+/// Removes obsolete `ffmpeg-<old_hash>` and `qjs-<old_hash>` directories from `runtime_root`
+/// while preserving the active directories, `ytdlp`, files, and symlinks.
+fn cleanup_obsolete_runtime_dirs(
+    runtime_root: &Path,
+    keep_ffmpeg_dir: &str,
+    keep_qjs_dir: Option<&str>,
+) -> usize {
+    let Ok(entries) = fs::read_dir(runtime_root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let is_obsolete_ffmpeg = name.starts_with("ffmpeg-") && name != keep_ffmpeg_dir;
+        let is_obsolete_qjs = name.starts_with("qjs-") && keep_qjs_dir != Some(name);
+        if !is_obsolete_ffmpeg && !is_obsolete_qjs {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        if fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn resolve_runtime_dir_with_fallback(
@@ -1048,6 +1148,73 @@ mod tests {
         let bad_kind_dir = dir.join("ffmpeg-bad-kind");
         assert!(extract_bundle_atomic(&dir, &bad_kind_dir, &unknown_kind_gz).is_err());
         assert!(!bad_kind_dir.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_replace_ytdlp_compares_actual_versions() {
+        // Newer bundled version upgrades older installed version (even if previously self-updated)
+        assert!(should_replace_ytdlp_with_bundled(
+            Some("2025.12.01"),
+            Some("2026.03.13")
+        ));
+        assert!(should_replace_ytdlp_with_bundled(
+            Some("2026.03.13"),
+            Some("2026.03.13.1")
+        ));
+        // Equal or newer installed version is preserved
+        assert!(!should_replace_ytdlp_with_bundled(
+            Some("2026.03.13"),
+            Some("2026.03.13")
+        ));
+        assert!(!should_replace_ytdlp_with_bundled(
+            Some("2026.04.01"),
+            Some("2026.03.13")
+        ));
+        // Unparseable or missing installed version is replaced
+        assert!(should_replace_ytdlp_with_bundled(None, Some("2026.03.13")));
+        assert!(should_replace_ytdlp_with_bundled(
+            Some("desconocida"),
+            Some("2026.03.13")
+        ));
+        // Valid installed version is preserved if bundled probe failed
+        assert!(!should_replace_ytdlp_with_bundled(
+            Some("2026.03.13"),
+            None
+        ));
+    }
+
+    #[test]
+    fn cleanup_obsolete_runtime_dirs_removes_only_stale_hash_directories() {
+        let dir = make_temp_dir("obsolete-runtime");
+        let old_ffmpeg = dir.join("ffmpeg-aaaa1111");
+        let cur_ffmpeg = dir.join("ffmpeg-bbbb2222");
+        let old_qjs = dir.join("qjs-cccc3333");
+        let cur_qjs = dir.join("qjs-dddd4444");
+        let ytdlp_dir = dir.join("ytdlp");
+        let stray_file = dir.join("ffmpeg-not-a-dir");
+
+        for d in [&old_ffmpeg, &cur_ffmpeg, &old_qjs, &cur_qjs, &ytdlp_dir] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("marker.txt"), b"x").unwrap();
+        }
+        fs::write(&stray_file, b"file").unwrap();
+
+        let removed = cleanup_obsolete_runtime_dirs(&dir, "ffmpeg-bbbb2222", Some("qjs-dddd4444"));
+        assert_eq!(removed, 2);
+        assert!(!old_ffmpeg.exists());
+        assert!(!old_qjs.exists());
+        assert!(cur_ffmpeg.is_dir());
+        assert!(cur_qjs.is_dir());
+        assert!(ytdlp_dir.is_dir());
+        assert!(stray_file.is_file());
+
+        // When no qjs is bundled, all qjs-* dirs are pruned
+        let removed_qjs = cleanup_obsolete_runtime_dirs(&dir, "ffmpeg-bbbb2222", None);
+        assert_eq!(removed_qjs, 1);
+        assert!(!cur_qjs.exists());
+        assert!(cur_ffmpeg.is_dir());
 
         let _ = fs::remove_dir_all(&dir);
     }

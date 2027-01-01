@@ -1,5 +1,15 @@
 # Novedades
 
+## 0.5.4
+- Optimizaciones en procesos internos
+- Arreglos de seguridad
+- Descargas paralelas
+- Detección automática de links copiados
+
+Próxima versión:
+- Enviar descargas entre PC y Mobile
+- Más optimizaciones
+
 ## 0.5.3
 - Vista previa de cualquier sticker en Android
 - Opción para crear stickers desde videos o GIFs guardados en el celular
