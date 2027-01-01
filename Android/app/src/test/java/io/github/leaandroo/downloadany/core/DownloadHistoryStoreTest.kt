@@ -280,4 +280,216 @@ class DownloadHistoryStoreTest {
             ).isEmpty(),
         )
     }
+
+    @Test
+    fun resolveOpenTargetPassesContentUrisDirectlyWithoutFileProvider() {
+        val mediaUri = "content://media/external/video/media/123"
+        val safUri = "content://com.android.externalstorage.documents/tree/primary%3AMovies/document/primary%3AMovies%2Fclip.mp4"
+        var providerInvoked = false
+
+        val mediaResult = DownloadHistoryStore.resolveOpenTarget(
+            uriString = "  $mediaUri  ",
+            parseDirectUri = { it },
+            provideFileUri = {
+                providerInvoked = true
+                error("FileProvider must not be invoked for content:// URIs")
+            },
+        )
+        assertTrue(mediaResult is OpenTargetResult.Ready)
+        assertEquals(mediaUri, (mediaResult as OpenTargetResult.Ready).uri)
+        assertFalse(providerInvoked)
+
+        val safResult = DownloadHistoryStore.resolveOpenTarget(
+            uriString = safUri,
+            parseDirectUri = { it },
+            provideFileUri = {
+                providerInvoked = true
+                error("FileProvider must not be invoked for content:// URIs")
+            },
+        )
+        assertTrue(safResult is OpenTargetResult.Ready)
+        assertEquals(safUri, (safResult as OpenTargetResult.Ready).uri)
+        assertFalse(providerInvoked)
+    }
+
+    @Test
+    fun resolveOpenTargetConvertsExistingFileUriViaFileProvider() {
+        val tempDir = Files.createTempDirectory("download-any-open-existing").toFile()
+        try {
+            val file = File(tempDir, "clip.mp4")
+            file.writeBytes(byteArrayOf(0, 1, 2, 3))
+
+            val authority = DownloadHistoryStore.fileProviderAuthority(
+                "io.github.leaandroo.downloadany",
+            )
+            assertEquals("io.github.leaandroo.downloadany.fileprovider", authority)
+
+            var receivedFile: File? = null
+            val result = DownloadHistoryStore.resolveOpenTarget(
+                uriString = file.toURI().toString(),
+                parseDirectUri = { error("parseDirectUri must not be invoked for file:// URIs") },
+                provideFileUri = { target ->
+                    receivedFile = target
+                    "content://$authority/external_downloads/${target.name}"
+                },
+            )
+
+            assertTrue(result is OpenTargetResult.Ready)
+            assertEquals(
+                "content://$authority/external_downloads/clip.mp4",
+                (result as OpenTargetResult.Ready).uri,
+            )
+            assertEquals(file.canonicalFile, receivedFile?.canonicalFile)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resolveOpenTargetReturnsFileNotFoundWhenFileMissingOrDirectory() {
+        val tempDir = Files.createTempDirectory("download-any-open-missing").toFile()
+        try {
+            val missingFile = File(tempDir, "deleted_video.mp4")
+            var providerInvoked = false
+
+            val missingResult = DownloadHistoryStore.resolveOpenTarget(
+                uriString = missingFile.toURI().toString(),
+                parseDirectUri = { it },
+                provideFileUri = {
+                    providerInvoked = true
+                    "content://unexpected"
+                },
+            )
+            assertTrue(missingResult is OpenTargetResult.FileNotFound)
+            assertTrue((missingResult as OpenTargetResult.FileNotFound).message.isNotBlank())
+            assertFalse(providerInvoked)
+
+            val dirResult = DownloadHistoryStore.resolveOpenTarget(
+                uriString = tempDir.toURI().toString(),
+                parseDirectUri = { it },
+                provideFileUri = {
+                    providerInvoked = true
+                    "content://unexpected"
+                },
+            )
+            assertTrue(dirResult is OpenTargetResult.FileNotFound)
+            assertFalse(providerInvoked)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resolveOpenTargetDecodesPercentEncodedSpacesAndSpecialChars() {
+        val tempDir = Files.createTempDirectory("download-any-open-encoded").toFile()
+        try {
+            val subDir = File(tempDir, "Download Any").apply { mkdirs() }
+            val specialFile = File(subDir, "Mi video #1 (100% + más) [HD].mp4")
+            specialFile.writeBytes(byteArrayOf(4, 5, 6))
+
+            // 1. Standard Java/RFC URI encoding (%20, %23, %25, %5B, %5D, UTF-8)
+            var resolvedFromJavaUri: File? = null
+            val javaUriResult = DownloadHistoryStore.resolveOpenTarget(
+                uriString = specialFile.toURI().toString(),
+                parseDirectUri = { it },
+                provideFileUri = { target ->
+                    resolvedFromJavaUri = target
+                    "content://io.github.leaandroo.downloadany.fileprovider/external_downloads/encoded"
+                },
+            )
+            assertTrue(javaUriResult is OpenTargetResult.Ready)
+            assertEquals(specialFile.canonicalFile, resolvedFromJavaUri?.canonicalFile)
+
+            // 2. Explicit Android-style file:/// URI with %20 and percent-encoded symbols
+            val forwardPath = specialFile.absolutePath.replace('\\', '/')
+            val leadingSlashPath = if (forwardPath.startsWith("/")) forwardPath else "/$forwardPath"
+            val androidStyleUri = "file://" + leadingSlashPath
+                .replace("%", "%25")
+                .replace(" ", "%20")
+                .replace("#", "%23")
+                .replace("[", "%5B")
+                .replace("]", "%5D")
+                .replace("á", "%C3%A1")
+
+            var resolvedFromAndroidStyle: File? = null
+            val androidStyleResult = DownloadHistoryStore.resolveOpenTarget(
+                uriString = androidStyleUri,
+                parseDirectUri = { it },
+                provideFileUri = { target ->
+                    resolvedFromAndroidStyle = target
+                    "content://io.github.leaandroo.downloadany.fileprovider/external_downloads/android-style"
+                },
+            )
+            assertTrue(androidStyleResult is OpenTargetResult.Ready)
+            assertEquals(specialFile.canonicalFile, resolvedFromAndroidStyle?.canonicalFile)
+
+            // 3. Fallback with unencoded spaces and brackets in file:/// URI
+            val rawSpaceFile = File(subDir, "clip [1] with spaces.mp4")
+            rawSpaceFile.writeBytes(byteArrayOf(7, 8, 9))
+            val rawForwardPath = rawSpaceFile.absolutePath.replace('\\', '/')
+            val rawLeadingSlashPath = if (rawForwardPath.startsWith("/")) rawForwardPath else "/$rawForwardPath"
+            val unencodedUri = "file://$rawLeadingSlashPath"
+
+            var resolvedFromUnencoded: File? = null
+            val unencodedResult = DownloadHistoryStore.resolveOpenTarget(
+                uriString = unencodedUri,
+                parseDirectUri = { it },
+                provideFileUri = { target ->
+                    resolvedFromUnencoded = target
+                    "content://io.github.leaandroo.downloadany.fileprovider/external_downloads/raw"
+                },
+            )
+            assertTrue(unencodedResult is OpenTargetResult.Ready)
+            assertEquals(rawSpaceFile.canonicalFile, resolvedFromUnencoded?.canonicalFile)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resolveOpenTargetReturnsProviderErrorWhenFileProviderFails() {
+        val tempDir = Files.createTempDirectory("download-any-open-provider-error").toFile()
+        try {
+            val file = File(tempDir, "outside_root.mp4")
+            file.writeBytes(byteArrayOf(9, 8, 7))
+            val providerFailure = IllegalArgumentException(
+                "Failed to find configured root that contains ${file.absolutePath}",
+            )
+
+            val result = DownloadHistoryStore.resolveOpenTarget(
+                uriString = file.toURI().toString(),
+                parseDirectUri = { it },
+                provideFileUri = { throw providerFailure },
+            )
+
+            assertTrue(result is OpenTargetResult.ProviderError)
+            val err = result as OpenTargetResult.ProviderError
+            assertTrue(err.message.isNotBlank())
+            assertEquals(providerFailure, err.cause)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resolveOpenTargetRejectsInvalidAndUnsupportedUris() {
+        val invalidInputs = listOf(
+            "",
+            "   ",
+            "not-a-uri",
+            "content://",
+            "http://example.com/video.mp4",
+            "file://evil.com/storage/video.mp4",
+            "file:///tmp/bad%00name.mp4",
+        )
+
+        for (raw in invalidInputs) {
+            val result = DownloadHistoryStore.resolveOpenTarget(
+                uriString = raw,
+                parseDirectUri = { it },
+                provideFileUri = { error("Provider must not be called for invalid URI: $raw") },
+            )
+            assertTrue("Expected InvalidUri for '$raw', got $result", result is OpenTargetResult.InvalidUri)
+        }
+    }
 }

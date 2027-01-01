@@ -1,5 +1,9 @@
 package io.github.leaandroo.downloadany.ui
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -22,6 +26,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,6 +64,7 @@ import io.github.leaandroo.downloadany.ui.theme.SurfaceDark
 import io.github.leaandroo.downloadany.ui.theme.TextMuted
 import io.github.leaandroo.downloadany.ui.theme.TextPrimary
 import io.github.leaandroo.downloadany.ui.theme.TextSecondary
+import java.io.File
 
 private data class CreditItem(
     val name: String,
@@ -101,6 +110,7 @@ fun AboutScreen(
 ) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
+    var updateActionMessage by remember(engineState.updateStatus) { mutableStateOf<String?>(null) }
     val isDownloading = engineState.downloadStatus is DownloadStatus.Running
     val isUpdating = engineState.updateStatus is UpdateStatus.Updating
     val isReady = engineState.runtimeState is RuntimeState.Ready
@@ -236,7 +246,12 @@ fun AboutScreen(
                 )
 
                 Surface(
-                    onClick = { if (canUpdate) onStartUpdate() },
+                    onClick = {
+                        if (canUpdate) {
+                            updateActionMessage = null
+                            onStartUpdate()
+                        }
+                    },
                     enabled = canUpdate,
                     shape = RoundedCornerShape(12.dp),
                     color = if (canUpdate) PillWhite else Color(0xFF222222),
@@ -288,9 +303,42 @@ fun AboutScreen(
                         if (status.apkPath != null) {
                             Surface(
                                 onClick = {
-                                    context.startActivity(
-                                        AppUpdater.createInstallIntent(context, status.apkPath),
-                                    )
+                                    val apkFile = File(status.apkPath)
+                                    if (!apkFile.isFile) {
+                                        updateActionMessage =
+                                            "El archivo de actualización ya no está disponible en la caché. Buscá actualizaciones nuevamente para descargarlo de nuevo."
+                                    } else if (
+                                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                                        !context.packageManager.canRequestPackageInstalls()
+                                    ) {
+                                        val settingsIntent = Intent(
+                                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                            Uri.parse("package:${context.packageName}"),
+                                        ).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                        val openedSettings = runCatching {
+                                            context.startActivity(settingsIntent)
+                                        }
+                                        updateActionMessage = if (openedSettings.isSuccess) {
+                                            "Habilitá el permiso \"Instalar apps desconocidas\" para Download Any y volvé a pulsar \"Instalar actualización\"."
+                                        } else {
+                                            "Necesitás habilitar el permiso \"Instalar apps desconocidas\" para Download Any desde los ajustes de Android antes de instalar."
+                                        }
+                                    } else {
+                                        updateActionMessage = runCatching {
+                                            val installIntent = AppUpdater.createInstallIntent(
+                                                context,
+                                                status.apkPath,
+                                            )
+                                            context.startActivity(installIntent)
+                                        }.fold(
+                                            onSuccess = { null },
+                                            onFailure = {
+                                                "No se pudo abrir el instalador del sistema. Verificá los permisos de instalación o volvé a descargar la actualización."
+                                            },
+                                        )
+                                    }
                                 },
                                 shape = RoundedCornerShape(12.dp),
                                 color = PillWhite,
@@ -308,7 +356,24 @@ fun AboutScreen(
 
                         if (status.manualReleaseUrl != null) {
                             Surface(
-                                onClick = { uriHandler.openUri(status.manualReleaseUrl) },
+                                onClick = {
+                                    AppUpdater.validateGitHubReleaseUrl(status.manualReleaseUrl).fold(
+                                        onSuccess = { validUrl ->
+                                            updateActionMessage = runCatching {
+                                                uriHandler.openUri(validUrl)
+                                            }.fold(
+                                                onSuccess = { null },
+                                                onFailure = {
+                                                    "No se pudo abrir el enlace en el navegador. Verificá que tengas un navegador instalado."
+                                                },
+                                            )
+                                        },
+                                        onFailure = {
+                                            updateActionMessage =
+                                                "No se pudo abrir el enlace de descarga porque la URL no pertenece al repositorio oficial de Download Any en GitHub."
+                                        },
+                                    )
+                                },
                                 shape = RoundedCornerShape(12.dp),
                                 color = SurfaceDark,
                                 border = BorderStroke(1.dp, Color(0xFF333333)),
@@ -339,6 +404,22 @@ fun AboutScreen(
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                             )
                         }
+                    }
+                }
+
+                updateActionMessage?.let { actionError ->
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = StatusRedBg,
+                        border = BorderStroke(1.dp, StatusRedBorder),
+                    ) {
+                        Text(
+                            text = actionError,
+                            color = StatusRed,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        )
                     }
                 }
             }

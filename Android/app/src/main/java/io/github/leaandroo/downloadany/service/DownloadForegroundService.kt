@@ -1,5 +1,6 @@
 package io.github.leaandroo.downloadany.service
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,6 +11,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -26,37 +29,71 @@ class DownloadForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observerJob: Job? = null
+    private var lastStartId: Int? = null
 
     override fun onCreate() {
         super.onCreate()
+        lifecycleController.onServiceCreated()
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_CANCEL) {
-            DownloadEngine.cancelDownload()
-            stopServiceCleanly()
-            return START_NOT_STICKY
-        }
-
-        val initialNotification = buildNotification(DownloadEngine.state.value)
-        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        } else {
-            0
-        }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, initialNotification, serviceType)
-
-        startObservingEngine()
+        lastStartId = startId
+        val command = parseForegroundServiceCommand(intent?.action)
+        lifecycleController.handleStartCommand(
+            command = command,
+            promoteForeground = { promoteToForeground(buildNotification(DownloadEngine.state.value)) },
+            cancelDownload = { DownloadEngine.cancelDownload() },
+            stopForegroundAndSelf = { stopServiceCleanly(startId) },
+            startObserving = { startObservingEngine() },
+        )
         return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(
+            TAG,
+            "Foreground service timeout reached (startId=$startId, fgsType=$fgsType); cancelling active download and stopping service.",
+        )
+        lifecycleController.handleTimeout(
+            cancelDownload = { DownloadEngine.cancelDownload(reason = FOREGROUND_TIMEOUT_CANCEL_REASON) },
+            stopForegroundAndSelf = { stopServiceCleanly(startId = null) },
+        )
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
         observerJob?.cancel()
+        observerJob = null
         serviceScope.cancel()
+        lifecycleController.onServiceDestroyed()
         super.onDestroy()
+    }
+
+    private fun promoteToForeground(notification: Notification): Boolean {
+        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            0
+        }
+        return try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
+            true
+        } catch (e: SecurityException) {
+            Log.w(TAG, "SecurityException while promoting download service to foreground", e)
+            false
+        } catch (e: IllegalStateException) {
+            if (isForegroundServiceStartNotAllowed(e)) {
+                Log.w(TAG, "OS disallowed promoting download service to foreground", e)
+            } else {
+                Log.w(TAG, "IllegalStateException while promoting download service to foreground", e)
+            }
+            false
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Unexpected runtime failure promoting download service to foreground", e)
+            false
+        }
     }
 
     private fun startObservingEngine() {
@@ -68,19 +105,32 @@ class DownloadForegroundService : Service() {
                 when (engineState.downloadStatus) {
                     is DownloadStatus.Running -> {
                         seenRunning = true
-                        manager?.notify(NOTIFICATION_ID, buildNotification(engineState))
+                        if (lifecycleController.isCurrentlyForeground) {
+                            runCatching {
+                                manager?.notify(NOTIFICATION_ID, buildNotification(engineState))
+                            }.onFailure { err ->
+                                Log.w(TAG, "Failed to update download notification", err)
+                            }
+                        }
                     }
 
                     is DownloadStatus.Success,
                     is DownloadStatus.PendingStickerTrim,
                     is DownloadStatus.Error,
                     -> {
-                        stopServiceCleanly()
+                        if (lifecycleController.canStopFromObserver() && !DownloadEngine.hasActiveDownload()) {
+                            lifecycleController.onStoppingSelf()
+                            stopServiceCleanly(lastStartId)
+                        }
                     }
 
                     is DownloadStatus.Idle -> {
-                        if (seenRunning) {
-                            stopServiceCleanly()
+                        if (
+                            (seenRunning || !DownloadEngine.hasActiveDownload()) &&
+                            lifecycleController.canStopFromObserver()
+                        ) {
+                            lifecycleController.onStoppingSelf()
+                            stopServiceCleanly(lastStartId)
                         }
                     }
                 }
@@ -88,11 +138,19 @@ class DownloadForegroundService : Service() {
         }
     }
 
-    private fun stopServiceCleanly() {
+    private fun stopServiceCleanly(startId: Int? = null) {
         observerJob?.cancel()
         observerJob = null
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        runCatching {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }.onFailure { err ->
+            Log.w(TAG, "stopForeground failed while stopping download service", err)
+        }
+        if (startId != null) {
+            stopSelf(startId)
+        } else {
+            stopSelf()
+        }
     }
 
     private fun buildNotification(engineState: DownloadEngineState): Notification {
@@ -160,26 +218,73 @@ class DownloadForegroundService : Service() {
     }
 
     companion object {
+        private const val TAG = "DownloadForegroundSvc"
         const val CHANNEL_ID = "download_any_channel"
         private const val NOTIFICATION_ID = 1001
         private const val REQUEST_CODE_CANCEL = 2001
         private const val REQUEST_CODE_OPEN = 2002
 
-        const val ACTION_START = "io.github.leaandroo.downloadany.action.START"
-        const val ACTION_CANCEL = "io.github.leaandroo.downloadany.action.CANCEL"
+        const val ACTION_START = FOREGROUND_ACTION_START
+        const val ACTION_CANCEL = FOREGROUND_ACTION_CANCEL
+        const val ACTION_STOP = FOREGROUND_ACTION_STOP
+
+        internal val lifecycleController = ForegroundServiceLifecycleController()
 
         fun start(context: Context) {
             val appContext = context.applicationContext
             val intent = Intent(appContext, DownloadForegroundService::class.java).apply {
                 action = ACTION_START
             }
-            ContextCompat.startForegroundService(appContext, intent)
+            val generation = lifecycleController.requestStart()
+            try {
+                ContextCompat.startForegroundService(appContext, intent)
+            } catch (e: SecurityException) {
+                lifecycleController.onStartDispatchFailed(generation)
+                Log.w(TAG, "SecurityException while starting download foreground service", e)
+            } catch (e: IllegalStateException) {
+                lifecycleController.onStartDispatchFailed(generation)
+                if (isForegroundServiceStartNotAllowed(e)) {
+                    Log.w(TAG, "OS disallowed starting download foreground service", e)
+                } else {
+                    Log.w(TAG, "IllegalStateException while starting download foreground service", e)
+                }
+            } catch (e: RuntimeException) {
+                lifecycleController.onStartDispatchFailed(generation)
+                Log.w(TAG, "Unexpected runtime failure starting download foreground service", e)
+            }
         }
 
         fun stop(context: Context) {
             val appContext = context.applicationContext
-            val intent = Intent(appContext, DownloadForegroundService::class.java)
-            appContext.stopService(intent)
+            when (lifecycleController.requestStop()) {
+                StopRequestDecision.NO_OP,
+                StopRequestDecision.DEFER_UNTIL_PROMOTED,
+                -> Unit
+
+                StopRequestDecision.STOP_SERVICE_NOW -> {
+                    val intent = Intent(appContext, DownloadForegroundService::class.java)
+                    val stopped = runCatching {
+                        appContext.stopService(intent)
+                    }.onFailure { err ->
+                        Log.w(TAG, "Failed to stop download foreground service", err)
+                    }.getOrDefault(false)
+                    if (!stopped) {
+                        lifecycleController.onServiceDestroyed()
+                    }
+                }
+            }
+        }
+
+        private fun isForegroundServiceStartNotAllowed(throwable: Throwable): Boolean {
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                Api31Helper.isForegroundServiceStartNotAllowed(throwable)
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private object Api31Helper {
+        fun isForegroundServiceStartNotAllowed(throwable: Throwable): Boolean {
+            return throwable is ForegroundServiceStartNotAllowedException
         }
     }
 }

@@ -5,6 +5,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class AppUpdaterTest {
 
@@ -132,8 +134,120 @@ class AppUpdaterTest {
         )
         assertEquals(
             "https://github.com/Leaandroo/download-any/releases/latest",
+            sanitizeGitHubReleaseUrl("https://github.com/attacker/repo/releases"),
+        )
+        assertEquals(
+            "https://github.com/Leaandroo/download-any/releases/latest",
             sanitizeGitHubReleaseUrl(null),
         )
+    }
+
+    @Test
+    fun validateGitHubReleaseUrl_acceptsTrustedReleaseUrls() {
+        val validUrls = listOf(
+            "https://github.com/Leaandroo/download-any/releases",
+            "https://github.com/Leaandroo/download-any/releases/",
+            "https://github.com/Leaandroo/download-any/releases/latest",
+            "https://github.com/Leaandroo/download-any/releases/tag/v0.6.0",
+            "HTTPS://GITHUB.COM/leaandroo/Download-Any/releases/tag/v1.2.3",
+            "https://github.com:443/Leaandroo/download-any/releases/latest",
+        )
+
+        for (url in validUrls) {
+            val result = AppUpdater.validateGitHubReleaseUrl(url)
+            assertTrue("Expected valid release URL: $url", result.isSuccess)
+            assertEquals(url, result.getOrNull())
+            assertTrue("Expected trusted release URL: $url", isTrustedGitHubReleaseUrl(url))
+            assertEquals(url, sanitizeGitHubReleaseUrl(url))
+        }
+    }
+
+    @Test
+    fun validateGitHubReleaseUrl_rejectsUntrustedSchemesHostsPathsAndInjections() {
+        val rejectedUrls = listOf(
+            // Forbidden schemes
+            "http://github.com/Leaandroo/download-any/releases/latest",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "cmd:/c calc",
+            "ftp://github.com/Leaandroo/download-any/releases/latest",
+            // Deceptive hosts
+            "https://github.com.evil.com/Leaandroo/download-any/releases/latest",
+            "https://evil-github.com/Leaandroo/download-any/releases/latest",
+            "https://sub.github.com/Leaandroo/download-any/releases/latest",
+            "https://github.com./Leaandroo/download-any/releases/latest",
+            // Embedded userinfo / @
+            "https://github.com@evil.com/Leaandroo/download-any/releases/latest",
+            "https://user:pass@github.com/Leaandroo/download-any/releases/latest",
+            "https://@github.com/Leaandroo/download-any/releases/latest",
+            // Non-standard ports
+            "https://github.com:8443/Leaandroo/download-any/releases/latest",
+            "https://github.com:80/Leaandroo/download-any/releases/latest",
+            "https://github.com:/Leaandroo/download-any/releases/latest",
+            // Wrong GitHub repository or non-releases path / traversal
+            "https://github.com/attacker/repo/releases",
+            "https://github.com/attacker/download-any/releases/latest",
+            "https://github.com/Leaandroo/other-repo/releases/latest",
+            "https://github.com/Leaandroo/download-any",
+            "https://github.com/Leaandroo/download-any/issues",
+            "https://github.com/Leaandroo/download-any/releases-fake",
+            "https://github.com/Leaandroo/download-any/releases/../../attacker/repo/releases",
+            "https://github.com/Leaandroo/download-any/releases/%2e%2e/%2e%2e/attacker/repo/releases",
+            "https://github.com/Leaandroo/download-any/releases/%2f..%2fattacker",
+            // Backslashes, whitespace, and control chars
+            "https://github.com\\Leaandroo\\download-any\\releases",
+            "https://github.com\\@evil.com/Leaandroo/download-any/releases",
+            "https://github.com/Leaandroo/download-any/releases/latest\n",
+            "https://github.com/Leaandroo/download-any/releases/latest\r\n",
+            "https://github.com/Leaandroo/download-any/releases/tag/v1\u0000",
+            "https://github.com/Leaandroo/download-any/releases/tag/v1 2",
+            " https://github.com/Leaandroo/download-any/releases/latest",
+            "",
+            "   ",
+        )
+
+        for (bad in rejectedUrls) {
+            assertTrue(
+                "Expected rejection for '$bad'",
+                AppUpdater.validateGitHubReleaseUrl(bad).isFailure,
+            )
+            assertFalse(
+                "Expected untrusted for '$bad'",
+                isTrustedGitHubReleaseUrl(bad),
+            )
+            assertEquals(
+                "https://github.com/Leaandroo/download-any/releases/latest",
+                sanitizeGitHubReleaseUrl(bad),
+            )
+        }
+        assertTrue(AppUpdater.validateGitHubReleaseUrl(null).isFailure)
+        assertFalse(isTrustedGitHubReleaseUrl(null))
+    }
+
+    @Test
+    fun validateInstallableApkFile_requiresExistingRegularFile() {
+        assertTrue(AppUpdater.validateInstallableApkFile(null).isFailure)
+        assertTrue(AppUpdater.validateInstallableApkFile("").isFailure)
+        assertTrue(AppUpdater.validateInstallableApkFile("   ").isFailure)
+
+        val tempDir = Files.createTempDirectory("download-any-apk-test").toFile()
+        try {
+            // Directory must be rejected
+            assertTrue(AppUpdater.validateInstallableApkFile(tempDir.absolutePath).isFailure)
+
+            // Non-existent file must be rejected (e.g., cache purged by Android)
+            val missingApk = File(tempDir, "missing-update.apk")
+            assertTrue(AppUpdater.validateInstallableApkFile(missingApk.absolutePath).isFailure)
+
+            // Existing regular file must pass
+            val existingApk = File(tempDir, "download-any-v0.6.0.apk")
+            existingApk.writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04))
+            val result = AppUpdater.validateInstallableApkFile(existingApk.absolutePath)
+            assertTrue(result.isSuccess)
+            assertEquals(existingApk.absolutePath, result.getOrNull()?.absolutePath)
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
     @Test

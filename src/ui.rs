@@ -157,6 +157,8 @@ pub struct DownloadAnyApp {
     // Active download & updater state
     status: DownloadStatus,
     update_status: UpdateStatus,
+    update_run_id: u64,
+    update_cancel_handle: Option<CancelHandle>,
     download_modal_open: bool,
     download_run_id: u64,
     current_stage: DownloadStage,
@@ -284,6 +286,13 @@ impl DownloadAnyApp {
         if let Some(max_age) = config.auto_delete_after.max_age_secs() {
             let _ = cleanup_expired_downloads_in_dir(&initial_dir, max_age);
         }
+        let stale_tmp_dir = initial_dir.clone();
+        std::thread::spawn(move || {
+            let _ = crate::ytdlp::cleanup_stale_temp_dirs_in(
+                &stale_tmp_dir,
+                Duration::from_secs(2 * 60 * 60),
+            );
+        });
         let downloads = list_downloads_in_dir(&initial_dir);
 
         let whats_new_modal = latest_embedded_release()
@@ -377,6 +386,8 @@ impl DownloadAnyApp {
             extra_args_input,
             status: DownloadStatus::Idle,
             update_status: UpdateStatus::Idle,
+            update_run_id: 0,
+            update_cancel_handle: None,
             download_modal_open: false,
             download_run_id: 0,
             current_stage: DownloadStage::preparing(),
@@ -1188,6 +1199,25 @@ impl DownloadAnyApp {
         .detach();
     }
 
+    fn shutdown_background_tasks(&mut self) {
+        if let Some(handle) = self.cancel_handle.take() {
+            handle.cancel();
+        }
+        if let Some(handle) = self.update_cancel_handle.take() {
+            handle.cancel();
+        }
+        if let Some(trim) = self.trim_modal.as_mut() {
+            trim.preview_play_seq = trim.preview_play_seq.wrapping_add(1);
+            if let Some(handle) = trim.preview_handle.take() {
+                handle.stop();
+            }
+            trim.preview_playhead_secs = None;
+        }
+        if let Some(session) = self.login_session.take() {
+            session.close();
+        }
+    }
+
     fn trigger_update(&mut self, cx: &mut Context<Self>) {
         if self.status == DownloadStatus::Running || self.update_status == UpdateStatus::Updating {
             return;
@@ -1200,13 +1230,16 @@ impl DownloadAnyApp {
 
         self.update_available_modal = None;
         self.update_modal_dismissed = true;
+        self.update_run_id = self.update_run_id.wrapping_add(1);
+        let run_id = self.update_run_id;
         self.update_status = UpdateStatus::Updating;
         self.logs.clear();
         self.show_logs = false;
         self.logs_copied = false;
 
         let (tx, rx) = mpsc::channel::<UpdateEvent>();
-        start_update(runtime, tx);
+        let handle = start_update(runtime, tx);
+        self.update_cancel_handle = Some(handle);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1227,6 +1260,10 @@ impl DownloadAnyApp {
 
                 if !batch.is_empty() || disconnected {
                     let update_res = this.update(cx, |app, cx| {
+                        if app.update_run_id != run_id {
+                            finished = true;
+                            return;
+                        }
                         for ev in batch {
                             match ev {
                                 UpdateEvent::Started => {
@@ -1253,6 +1290,7 @@ impl DownloadAnyApp {
                                             manual_url: manual_release_url,
                                         }
                                     };
+                                    app.update_cancel_handle = None;
                                     finished = true;
                                 }
                             }
@@ -1265,6 +1303,7 @@ impl DownloadAnyApp {
                                     manual_url: None,
                                 };
                             }
+                            app.update_cancel_handle = None;
                             finished = true;
                         }
                         cx.notify();
@@ -1282,6 +1321,18 @@ impl DownloadAnyApp {
             }
         })
         .detach();
+    }
+
+    fn cancel_update(&mut self, cx: &mut Context<Self>) {
+        self.update_run_id = self.update_run_id.wrapping_add(1);
+        if let Some(handle) = self.update_cancel_handle.take() {
+            handle.cancel();
+        }
+        self.update_status = UpdateStatus::Error {
+            message: "Actualización de yt-dlp cancelada.".to_string(),
+            manual_url: None,
+        };
+        cx.notify();
     }
 
     fn cancel_download(&mut self, cx: &mut Context<Self>) {
@@ -1302,7 +1353,7 @@ impl DownloadAnyApp {
     }
 
     fn push_log(&mut self, line: String) {
-        self.logs.push(line);
+        self.logs.push(crate::ytdlp::redact_sensitive_text(&line));
         self.logs_copied = false;
         if self.logs.len() > 400 {
             let drain_count = self.logs.len() - 400;
@@ -1462,13 +1513,11 @@ impl DownloadAnyApp {
     }
 
     fn clear_saved_cookies(&mut self, cx: &mut Context<Self>) {
-        let current = self.config.cookies_file.trim();
-        if !current.is_empty()
-            && let Some(managed) = crate::cookies::managed_cookies_path()
-            && Path::new(current) == managed.as_path()
-        {
-            let _ = std::fs::remove_file(managed);
+        if let Some(session) = self.login_session.take() {
+            session.close();
         }
+        self.login_capturing = false;
+        crate::cookies::clear_managed_session();
         self.config.cookies_file.clear();
         self.config.save();
         self.login_status = None;
@@ -3190,6 +3239,27 @@ impl DownloadAnyApp {
                                                 "Buscar actualizaciones"
                                             }),
                                     )
+                                    .when(is_updating, |row| {
+                                        row.child(
+                                            div()
+                                                .id("cancel-update-btn")
+                                                .px_3p5()
+                                                .py_2()
+                                                .rounded_xl()
+                                                .cursor_pointer()
+                                                .bg(rgb(0x181818))
+                                                .border_1()
+                                                .border_color(rgb(0x2c2c2c))
+                                                .hover(|s| s.bg(rgb(0x242424)))
+                                                .font_family(MONO_FONT)
+                                                .text_xs()
+                                                .text_color(rgb(0xd4d4d4))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_update(cx);
+                                                }))
+                                                .child("Cancelar"),
+                                        )
+                                    })
                                     .when(restart_required, |row| {
                                         row.child(
                                             div()
@@ -3205,8 +3275,9 @@ impl DownloadAnyApp {
                                                 .hover(|s| s.bg(rgb(0xffffff)))
                                                 .text_color(rgb(0x0a0a0a))
                                                 .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.shutdown_background_tasks();
                                                     match crate::updater::restart_current_app() {
-                                                        Ok(()) => std::process::exit(0),
+                                                        Ok(()) => cx.quit(),
                                                         Err(err) => {
                                                             this.push_log(format!(
                                                                 "Error al reiniciar la aplicación: {err:#}"
@@ -3237,8 +3308,25 @@ impl DownloadAnyApp {
                                                 .font_family(MONO_FONT)
                                                 .text_xs()
                                                 .text_color(rgb(0xd4d4d4))
-                                                .on_click(cx.listener(move |_, _, _, cx| {
-                                                    cx.open_url(&url);
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    match crate::updater::validate_github_release_url(
+                                                        &url,
+                                                    ) {
+                                                        Ok(valid_url) => {
+                                                            cx.open_url(valid_url);
+                                                        }
+                                                        Err(err) => {
+                                                            this.push_log(format!(
+                                                                "Se bloqueó la apertura de una URL de actualización no confiable: {err}"
+                                                            ));
+                                                            this.update_status =
+                                                                UpdateStatus::Error {
+                                                                    message: "No se pudo abrir el enlace de descarga porque la URL no pertenece al repositorio oficial de Download Any en GitHub.".to_string(),
+                                                                    manual_url: None,
+                                                                };
+                                                            cx.notify();
+                                                        }
+                                                    }
                                                 }))
                                                 .child("Abrir descarga en GitHub ↗"),
                                         )
@@ -5627,6 +5715,12 @@ fn section_label(text: &'static str) -> impl IntoElement {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(0x7c7c7c))
         .child(text)
+}
+
+impl Drop for DownloadAnyApp {
+    fn drop(&mut self) {
+        self.shutdown_background_tasks();
+    }
 }
 
 impl Render for DownloadAnyApp {

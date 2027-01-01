@@ -1,18 +1,127 @@
 use crate::config::CookiesBrowser;
 use crate::utils::{configure_process_group, hidden_command, kill_process_tree};
 use anyhow::{Context, Result, bail};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use url::Url;
+
+/// Maximum permitted WebSocket frame/message payload size (16 MiB) when talking to local CDP.
+/// Large enough for sizable `Storage.getCookies` responses while preventing OOM/panic from
+/// malformed or hostile 64-bit frame lengths.
+const MAX_WS_FRAME_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+static COOKIES_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the managed cookies file path (`<config_dir>/download-any/cookies.txt`).
 pub fn managed_cookies_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("download-any").join("cookies.txt"))
+}
+
+/// Returns the dedicated login browser profile directory
+/// (`<data_local_dir>/download-any/login-profile`).
+pub fn login_profile_dir() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("download-any").join("login-profile"))
+}
+
+/// Removes a login browser profile directory recursively if it exists.
+/// Retries briefly to allow recently closed browser subprocesses to release locks.
+pub fn clear_login_profile_at(profile_dir: &Path) -> Result<()> {
+    if !profile_dir.exists() {
+        return Ok(());
+    }
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::remove_dir_all(profile_dir) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap()).with_context(|| {
+        format!(
+            "No se pudo eliminar el perfil de sesión en {}",
+            profile_dir.display()
+        )
+    })
+}
+
+/// Clears the managed `cookies.txt` file and the dedicated `login-profile` directory.
+pub fn clear_managed_session() {
+    if let Some(managed) = managed_cookies_path() {
+        let _ = fs::remove_file(managed);
+    }
+    if let Some(profile_dir) = login_profile_dir() {
+        let _ = clear_login_profile_at(&profile_dir);
+    }
+}
+
+/// Writes a cookies file atomically via a unique sibling temp file and rename.
+/// On Unix, creates the file with mode `0600` (owner read/write only) before writing content.
+fn write_cookies_file_secure(path: &Path, content: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("No se pudo crear la carpeta {}", parent.display()))?;
+
+    let pid = std::process::id();
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..16 {
+        let seq = COOKIES_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".cookies.{pid}.{seq}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&tmp_path) {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("No se pudo crear el archivo temporal {}", tmp_path.display())
+                });
+            }
+        }
+    }
+
+    let (tmp_path, mut file) =
+        created.ok_or_else(|| anyhow::anyhow!("No se pudo crear un archivo temporal para cookies."))?;
+
+    let write_res: Result<()> = (|| {
+        file.write_all(content.as_bytes())?;
+        file.flush()?;
+        drop(file);
+
+        #[cfg(unix)]
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("No se pudo guardar {}", path.display()));
+    }
+
+    Ok(())
 }
 
 /// Resolves the `--cookies-from-browser` argument for yt-dlp.
@@ -526,10 +635,8 @@ pub fn start_login_browser(initial_url: &str) -> Result<LoginSession> {
         .port();
     drop(listener);
 
-    let profile_dir = dirs::data_local_dir()
-        .ok_or_else(|| anyhow::anyhow!("No se pudo determinar la carpeta de datos locales."))?
-        .join("download-any")
-        .join("login-profile");
+    let profile_dir = login_profile_dir()
+        .ok_or_else(|| anyhow::anyhow!("No se pudo determinar la carpeta de datos locales."))?;
     fs::create_dir_all(&profile_dir)
         .with_context(|| format!("No se pudo crear el perfil de sesión en {}", profile_dir.display()))?;
 
@@ -641,6 +748,11 @@ pub fn capture_cookies_from_session(session: &LoginSession) -> Result<PathBuf> {
                 message_buf.extend_from_slice(&payload);
             }
             0x0 => {
+                if message_buf.len().saturating_add(payload.len()) > MAX_WS_FRAME_PAYLOAD_BYTES {
+                    bail!(
+                        "Mensaje WebSocket demasiado grande (máximo permitido: {MAX_WS_FRAME_PAYLOAD_BYTES} bytes)."
+                    );
+                }
                 message_buf.extend_from_slice(&payload);
             }
             _ => continue,
@@ -667,11 +779,7 @@ pub fn capture_cookies_from_session(session: &LoginSession) -> Result<PathBuf> {
     let netscape = format_netscape_cookies(&cookies_array);
     let cookies_path = managed_cookies_path()
         .ok_or_else(|| anyhow::anyhow!("No se pudo determinar la carpeta de configuración."))?;
-    if let Some(parent) = cookies_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&cookies_path, netscape)
-        .with_context(|| format!("No se pudo guardar {}", cookies_path.display()))?;
+    write_cookies_file_secure(&cookies_path, &netscape)?;
 
     session.close();
     Ok(cookies_path)
@@ -706,21 +814,27 @@ fn read_ws_frame<R: Read>(reader: &mut R) -> Result<(bool, u8, Vec<u8>)> {
     let masked = (hdr[1] & 0x80) != 0;
     let len7 = (hdr[1] & 0x7f) as u64;
 
-    let payload_len: usize = match len7 {
-        0..=125 => len7 as usize,
+    let payload_len_u64: u64 = match len7 {
+        0..=125 => len7,
         126 => {
             let mut ext = [0u8; 2];
             reader.read_exact(&mut ext)?;
-            u16::from_be_bytes(ext) as usize
+            u16::from_be_bytes(ext) as u64
         }
         127 => {
             let mut ext = [0u8; 8];
             reader.read_exact(&mut ext)?;
-            let n = u64::from_be_bytes(ext);
-            usize::try_from(n).context("Frame WebSocket demasiado grande.")?
+            u64::from_be_bytes(ext)
         }
         _ => unreachable!(),
     };
+
+    if payload_len_u64 > MAX_WS_FRAME_PAYLOAD_BYTES as u64 {
+        bail!(
+            "Frame WebSocket demasiado grande ({payload_len_u64} bytes; máximo permitido: {MAX_WS_FRAME_PAYLOAD_BYTES} bytes)."
+        );
+    }
+    let payload_len = payload_len_u64 as usize;
 
     let mask_key = if masked {
         let mut m = [0u8; 4];
@@ -744,7 +858,17 @@ fn read_ws_frame<R: Read>(reader: &mut R) -> Result<(bool, u8, Vec<u8>)> {
     Ok((fin, opcode, payload))
 }
 
+fn contains_forbidden_netscape_char(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '\t' | '\r' | '\n' | '\0') || c.is_control())
+}
+
 /// Converts a CDP `Storage.getCookies` JSON array into a standard Netscape HTTP Cookie File.
+///
+/// To prevent Netscape record/column injection without silently corrupting cookie values,
+/// any cookie whose `domain`, `path`, `name`, or `value` contains `\t`, `\r`, `\n`, `\0`
+/// (or any other control character), or whose `domain`/`name` contains whitespace or starts
+/// a comment (`#`), is rejected and omitted.
 pub fn format_netscape_cookies(cookies: &[serde_json::Value]) -> String {
     let mut out = String::from(
         "# Netscape HTTP Cookie File\n\
@@ -753,16 +877,25 @@ pub fn format_netscape_cookies(cookies: &[serde_json::Value]) -> String {
     );
 
     for cookie in cookies {
-        let domain = cookie
+        let domain_raw = cookie
             .get("domain")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
+            .unwrap_or("");
+        if contains_forbidden_netscape_char(domain_raw) {
+            continue;
+        }
+        let domain = domain_raw.trim();
         let name = cookie
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if domain.is_empty() || name.is_empty() {
+        if domain.is_empty()
+            || domain.starts_with('#')
+            || domain.chars().any(char::is_whitespace)
+            || name.is_empty()
+            || contains_forbidden_netscape_char(name)
+            || name.chars().any(char::is_whitespace)
+        {
             continue;
         }
 
@@ -771,11 +904,14 @@ pub fn format_netscape_cookies(cookies: &[serde_json::Value]) -> String {
         } else {
             "FALSE"
         };
-        let path = cookie
+        let path_raw = cookie
             .get("path")
             .and_then(|v| v.as_str())
-            .filter(|p| !p.is_empty())
-            .unwrap_or("/");
+            .unwrap_or("");
+        if contains_forbidden_netscape_char(path_raw) {
+            continue;
+        }
+        let path = if path_raw.is_empty() { "/" } else { path_raw };
         let secure = if cookie
             .get("secure")
             .and_then(|v| v.as_bool())
@@ -794,6 +930,9 @@ pub fn format_netscape_cookies(cookies: &[serde_json::Value]) -> String {
             .get("value")
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        if contains_forbidden_netscape_char(value) {
+            continue;
+        }
 
         out.push_str(&format!(
             "{domain}\t{include_subdomains}\t{path}\t{secure}\t{expires}\t{name}\t{value}\n"
@@ -904,5 +1043,201 @@ mod tests {
         let text = format_netscape_cookies(&cookies);
         assert!(text.contains("example.com\tFALSE\t/\tFALSE\t0\tsession\tval=123\n"));
         assert!(!text.contains("skipped"));
+    }
+
+    #[test]
+    fn rejects_netscape_injection_and_control_chars_in_all_fields() {
+        let cookies = vec![
+            json!({
+                "domain": ".youtube.com",
+                "path": "/",
+                "secure": true,
+                "expires": 1893456000,
+                "name": "VALID",
+                "value": "ok value"
+            }),
+            json!({
+                "domain": ".evil.com\n.injected.com\tTRUE\t/\tFALSE\t0\tadmin\t1",
+                "path": "/",
+                "name": "bad_dom_nl",
+                "value": "x"
+            }),
+            json!({
+                "domain": ".evil.com\tTRUE",
+                "path": "/",
+                "name": "bad_dom_tab",
+                "value": "x"
+            }),
+            json!({
+                "domain": ".evil.com\r",
+                "path": "/",
+                "name": "bad_dom_cr",
+                "value": "x"
+            }),
+            json!({
+                "domain": ".evil.com\0",
+                "path": "/",
+                "name": "bad_dom_nul",
+                "value": "x"
+            }),
+            json!({
+                "domain": "#comment.com",
+                "path": "/",
+                "name": "bad_dom_comment",
+                "value": "x"
+            }),
+            json!({
+                "domain": "example.com",
+                "path": "/ok\n.injected.com",
+                "name": "bad_path_nl",
+                "value": "x"
+            }),
+            json!({
+                "domain": "example.com",
+                "path": "/ok\tbad",
+                "name": "bad_path_tab",
+                "value": "x"
+            }),
+            json!({
+                "domain": "example.com",
+                "path": "/ok\r\0",
+                "name": "bad_path_nul",
+                "value": "x"
+            }),
+            json!({
+                "domain": "example.com",
+                "path": "/",
+                "name": "bad\tname",
+                "value": "x"
+            }),
+            json!({
+                "domain": "example.com",
+                "path": "/",
+                "name": "bad\nname",
+                "value": "x"
+            }),
+            json!({
+                "domain": "example.com",
+                "path": "/",
+                "name": "bad\0name",
+                "value": "x"
+            }),
+            json!({
+                "domain": "example.com",
+                "path": "/",
+                "name": "bad_val_nl",
+                "value": "abc\n.evil.com\tTRUE\t/\tFALSE\t0\tSID\tpwn"
+            }),
+            json!({
+                "domain": "example.com",
+                "path": "/",
+                "name": "bad_val_tab",
+                "value": "abc\tdef"
+            }),
+            json!({
+                "domain": "example.com",
+                "path": "/",
+                "name": "bad_val_cr",
+                "value": "abc\rdef"
+            }),
+            json!({
+                "domain": "example.com",
+                "path": "/",
+                "name": "bad_val_nul",
+                "value": "abc\0def"
+            }),
+        ];
+
+        let text = format_netscape_cookies(&cookies);
+        let data_lines: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        assert_eq!(
+            data_lines,
+            vec![".youtube.com\tTRUE\t/\tTRUE\t1893456000\tVALID\tok value"]
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_ws_frame_without_allocating() {
+        // 64-bit length equal to MAX_WS_FRAME_PAYLOAD_BYTES + 1
+        let over_limit = (MAX_WS_FRAME_PAYLOAD_BYTES as u64) + 1;
+        let mut frame_over = vec![0x81, 127];
+        frame_over.extend_from_slice(&over_limit.to_be_bytes());
+        let err_over = read_ws_frame(&mut std::io::Cursor::new(frame_over)).unwrap_err();
+        assert!(
+            err_over.to_string().contains("demasiado grande"),
+            "unexpected error: {err_over}"
+        );
+
+        // Hostile 64-bit length equal to u64::MAX must fail cleanly without OOM/panic
+        let mut frame_max = vec![0x81, 127];
+        frame_max.extend_from_slice(&u64::MAX.to_be_bytes());
+        let err_max = read_ws_frame(&mut std::io::Cursor::new(frame_max)).unwrap_err();
+        assert!(
+            err_max.to_string().contains("demasiado grande"),
+            "unexpected error: {err_max}"
+        );
+    }
+
+    #[test]
+    fn writes_cookies_file_securely_and_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "download-any-cookies-secure-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("cookies.txt");
+
+        write_cookies_file_secure(&target, "# Netscape HTTP Cookie File\nfirst\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "# Netscape HTTP Cookie File\nfirst\n"
+        );
+
+        // Overwrite atomically and verify no stray temp files remain
+        write_cookies_file_secure(&target, "# Netscape HTTP Cookie File\nsecond\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "# Netscape HTTP Cookie File\nsecond\n"
+        );
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["cookies.txt"]);
+
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "cookies.txt must have mode 0600 on Unix");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clears_login_profile_directory_recursively() {
+        let base = std::env::temp_dir().join(format!(
+            "download-any-login-profile-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let profile = base.join("login-profile");
+        let nested = profile.join("Default").join("Network");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("Cookies"), b"sqlite-session-data").unwrap();
+
+        assert!(profile.is_dir());
+        clear_login_profile_at(&profile).unwrap();
+        assert!(!profile.exists());
+
+        // Calling again when already deleted must succeed idempotently
+        clear_login_profile_at(&profile).unwrap();
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

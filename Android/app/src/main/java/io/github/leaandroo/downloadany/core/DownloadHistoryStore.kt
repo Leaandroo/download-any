@@ -10,7 +10,9 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URI
@@ -26,6 +28,13 @@ data class DownloadHistoryItem(
     val downloadedAtMillis: Long,
 )
 
+sealed class OpenTargetResult<out T> {
+    data class Ready<T>(val uri: T) : OpenTargetResult<T>()
+    data class FileNotFound(val message: String) : OpenTargetResult<Nothing>()
+    data class InvalidUri(val message: String) : OpenTargetResult<Nothing>()
+    data class ProviderError(val message: String, val cause: Throwable? = null) : OpenTargetResult<Nothing>()
+}
+
 /**
  * Lists and manages media files from the user's selected downloads folder
  * (either the SAF folder chosen in Settings, or `Download/DownloadAny` by default),
@@ -36,6 +45,7 @@ object DownloadHistoryStore {
 
     private const val MAX_ITEMS = 500
     internal const val DOWNLOADS_SUBFOLDER = "DownloadAny"
+    internal const val FILE_PROVIDER_SUFFIX = ".fileprovider"
     private const val MANAGED_MANIFEST_FILE_NAME = "managed_downloads.json"
     private const val MANIFEST_VERSION = 1
 
@@ -512,6 +522,173 @@ object DownloadHistoryStore {
 
     fun registerManagedDownloads(context: Context, uriStrings: Collection<String>) {
         registerManagedDownloadsInFile(manifestFile(context), uriStrings)
+    }
+
+    internal fun fileProviderAuthority(packageName: String): String =
+        "$packageName$FILE_PROVIDER_SUFFIX"
+
+    private fun extractUriScheme(uriString: String): String? {
+        val colonIdx = uriString.indexOf(':')
+        if (colonIdx <= 0) return null
+        val scheme = uriString.substring(0, colonIdx)
+        val first = scheme[0]
+        if (first !in 'a'..'z' && first !in 'A'..'Z') return null
+        for (i in 1 until scheme.length) {
+            val ch = scheme[i]
+            val valid = (ch in 'a'..'z') ||
+                (ch in 'A'..'Z') ||
+                (ch in '0'..'9') ||
+                ch == '+' || ch == '-' || ch == '.'
+            if (!valid) return null
+        }
+        return scheme
+    }
+
+    private fun decodePercentUtf8(raw: String): String {
+        if (!raw.contains('%')) return raw
+        val out = ByteArrayOutputStream(raw.length)
+        var i = 0
+        var literalStart = 0
+        while (i < raw.length) {
+            if (raw[i] == '%' && i + 2 < raw.length) {
+                val hi = Character.digit(raw[i + 1], 16)
+                val lo = Character.digit(raw[i + 2], 16)
+                if (hi >= 0 && lo >= 0) {
+                    if (i > literalStart) {
+                        out.write(raw.substring(literalStart, i).toByteArray(Charsets.UTF_8))
+                    }
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    literalStart = i
+                    continue
+                }
+            }
+            i++
+        }
+        if (literalStart < raw.length) {
+            out.write(raw.substring(literalStart).toByteArray(Charsets.UTF_8))
+        }
+        return String(out.toByteArray(), Charsets.UTF_8)
+    }
+
+    private fun normalizeWindowsDrivePath(path: String): String {
+        return if (
+            File.separatorChar == '\\' &&
+            path.length >= 3 &&
+            path[0] == '/' &&
+            path[1].isLetter() &&
+            path[2] == ':'
+        ) {
+            path.substring(1)
+        } else {
+            path
+        }
+    }
+
+    internal fun resolveFileFromFileUri(uriString: String): File? {
+        val trimmed = uriString.trim()
+        if (!trimmed.startsWith("file:", ignoreCase = true)) return null
+
+        val parsedUri = runCatching { URI(trimmed) }.getOrNull()
+        if (parsedUri != null && parsedUri.scheme.equals("file", ignoreCase = true)) {
+            if (!parsedUri.rawAuthority.isNullOrEmpty()) return null
+            val fromStdUri = runCatching { File(parsedUri) }.getOrNull()
+            if (fromStdUri != null) {
+                return fromStdUri.takeUnless { it.path.contains('\u0000') }
+            }
+            val path = parsedUri.path
+            if (!path.isNullOrBlank() && !path.contains('\u0000')) {
+                return File(normalizeWindowsDrivePath(path))
+            }
+            return null
+        }
+
+        val rawRest = trimmed.substring(5)
+        val rawPath = when {
+            rawRest.startsWith("///") -> rawRest.substring(2)
+            rawRest.startsWith("//") -> return null
+            rawRest.startsWith("/") -> rawRest
+            else -> return null
+        }
+        val decoded = decodePercentUtf8(rawPath)
+        if (decoded.isBlank() || decoded.contains('\u0000')) return null
+        return File(normalizeWindowsDrivePath(decoded))
+    }
+
+    internal fun <T> resolveOpenTarget(
+        uriString: String,
+        parseDirectUri: (String) -> T?,
+        provideFileUri: (File) -> T,
+    ): OpenTargetResult<T> {
+        val trimmed = uriString.trim()
+        if (trimmed.isEmpty()) {
+            return OpenTargetResult.InvalidUri(
+                "No se pudo abrir el archivo: la ubicación es inválida.",
+            )
+        }
+
+        val scheme = extractUriScheme(trimmed)
+            ?: return OpenTargetResult.InvalidUri(
+                "No se pudo abrir el archivo: la ubicación es inválida.",
+            )
+
+        if (scheme.equals("file", ignoreCase = true)) {
+            val file = resolveFileFromFileUri(trimmed)
+                ?: return OpenTargetResult.InvalidUri(
+                    "No se pudo abrir el archivo: la ruta del archivo es inválida.",
+                )
+
+            if (!file.exists() || !file.isFile) {
+                return OpenTargetResult.FileNotFound(
+                    "El archivo ya no existe en el dispositivo.",
+                )
+            }
+
+            return try {
+                OpenTargetResult.Ready(provideFileUri(file))
+            } catch (e: Exception) {
+                OpenTargetResult.ProviderError(
+                    message = "No se pudo abrir el archivo desde esta ubicación.",
+                    cause = e,
+                )
+            }
+        }
+
+        if (!scheme.equals("content", ignoreCase = true)) {
+            return OpenTargetResult.InvalidUri(
+                "No se pudo abrir este tipo de ubicación de archivo.",
+            )
+        }
+
+        if (
+            !trimmed.startsWith("content://", ignoreCase = true) ||
+            trimmed.length <= "content://".length
+        ) {
+            return OpenTargetResult.InvalidUri(
+                "No se pudo abrir el archivo: la ubicación es inválida.",
+            )
+        }
+
+        val parsed = runCatching { parseDirectUri(trimmed) }.getOrNull()
+            ?: return OpenTargetResult.InvalidUri(
+                "No se pudo abrir el archivo: la ubicación es inválida.",
+            )
+
+        return OpenTargetResult.Ready(parsed)
+    }
+
+    fun resolveOpenUri(context: Context, uriString: String): OpenTargetResult<Uri> {
+        val appContext = context.applicationContext ?: context
+        val authority = fileProviderAuthority(appContext.packageName)
+        return resolveOpenTarget(
+            uriString = uriString,
+            parseDirectUri = { raw ->
+                runCatching { Uri.parse(raw) }.getOrNull()
+            },
+            provideFileUri = { file ->
+                FileProvider.getUriForFile(appContext, authority, file)
+            },
+        )
     }
 
     fun formatFileSize(bytes: Long): String {

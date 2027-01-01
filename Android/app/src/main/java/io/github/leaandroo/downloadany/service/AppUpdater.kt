@@ -13,12 +13,15 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URISyntaxException
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
 
 private const val DEFAULT_FALLBACK_RELEASE_URL =
     "https://github.com/Leaandroo/download-any/releases/latest"
+private const val REPO_RELEASES_PATH_PREFIX = "/leaandroo/download-any/releases"
 
 private fun isValidSha256Hex(value: String): Boolean =
     value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
@@ -133,18 +136,19 @@ internal fun requireHttpsUrl(urlString: String): URL {
     return parsed
 }
 
+internal fun validateGitHubReleaseUrl(rawUrl: String?): Result<String> =
+    AppUpdater.validateGitHubReleaseUrl(rawUrl)
+
+internal fun isTrustedGitHubReleaseUrl(rawUrl: String?): Boolean =
+    AppUpdater.isTrustedGitHubReleaseUrl(rawUrl)
+
+internal fun validateInstallableApkFile(apkPath: String?): Result<File> =
+    AppUpdater.validateInstallableApkFile(apkPath)
+
 internal fun sanitizeGitHubReleaseUrl(
     rawUrl: String?,
     fallback: String = DEFAULT_FALLBACK_RELEASE_URL,
-): String {
-    val candidate = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return fallback
-    val parsed = runCatching { requireHttpsUrl(candidate) }.getOrNull() ?: return fallback
-    return if (parsed.host.equals("github.com", ignoreCase = true) && parsed.port == -1) {
-        candidate
-    } else {
-        fallback
-    }
-}
+): String = AppUpdater.validateGitHubReleaseUrl(rawUrl).getOrDefault(fallback)
 
 internal fun verifySha256FailClosed(
     sumsText: String?,
@@ -520,8 +524,124 @@ object AppUpdater {
         return digest.joinToString("") { "%02x".format(Locale.ROOT, it) }
     }
 
+    fun validateGitHubReleaseUrl(rawUrl: String?): Result<String> {
+        if (rawUrl.isNullOrEmpty() ||
+            rawUrl.trim() != rawUrl ||
+            rawUrl.any { it.code < 0x20 || it.code == 0x7F || it.isWhitespace() || Character.isISOControl(it) }
+        ) {
+            return Result.failure(
+                IllegalArgumentException("La URL de actualización está vacía o contiene caracteres inválidos."),
+            )
+        }
+
+        if (rawUrl.contains('\\')) {
+            return Result.failure(
+                IllegalArgumentException("La URL de actualización contiene barras invertidas no permitidas."),
+            )
+        }
+
+        if (!rawUrl.startsWith("https://", ignoreCase = true)) {
+            return Result.failure(
+                IllegalArgumentException("Solo se permiten URLs HTTPS oficiales de GitHub."),
+            )
+        }
+
+        val afterScheme = rawUrl.substring(8)
+        val authorityEnd = afterScheme.indexOfAny(charArrayOf('/', '?', '#'))
+        val rawAuthority = if (authorityEnd == -1) afterScheme else afterScheme.substring(0, authorityEnd)
+        if (rawAuthority.isEmpty() || rawAuthority.contains('@')) {
+            return Result.failure(
+                IllegalArgumentException("La URL de actualización contiene una autoridad inválida o credenciales incrustadas."),
+            )
+        }
+        if (!rawAuthority.equals("github.com", ignoreCase = true) &&
+            !rawAuthority.equals("github.com:443", ignoreCase = true)
+        ) {
+            return Result.failure(
+                IllegalArgumentException("La URL de actualización debe apuntar exactamente a github.com (puerto estándar HTTPS)."),
+            )
+        }
+
+        val uri = try {
+            URI(rawUrl)
+        } catch (e: URISyntaxException) {
+            return Result.failure(
+                IllegalArgumentException("La URL de actualización tiene un formato inválido.", e),
+            )
+        }
+
+        if (!uri.scheme.equals("https", ignoreCase = true)) {
+            return Result.failure(
+                IllegalArgumentException("Solo se permiten URLs HTTPS oficiales de GitHub."),
+            )
+        }
+        if (uri.rawUserInfo != null || uri.userInfo != null) {
+            return Result.failure(
+                IllegalArgumentException("Se rechazó una URL de actualización con credenciales incrustadas."),
+            )
+        }
+        if (!uri.host.equals("github.com", ignoreCase = true)) {
+            return Result.failure(
+                IllegalArgumentException("La URL de actualización no corresponde a github.com."),
+            )
+        }
+        if (uri.port != -1 && uri.port != 443) {
+            return Result.failure(
+                IllegalArgumentException("La URL de actualización utiliza un puerto no estándar."),
+            )
+        }
+
+        val rawPath = uri.rawPath.orEmpty()
+        val lowerRawPath = rawPath.lowercase(Locale.ROOT)
+        if (lowerRawPath.contains("%2f") ||
+            lowerRawPath.contains("%5c") ||
+            lowerRawPath.contains("%2e")
+        ) {
+            return Result.failure(
+                IllegalArgumentException("La ruta de la URL de actualización contiene secuencias codificadas no permitidas."),
+            )
+        }
+        if (rawPath.split('/').any { it == "." || it == ".." }) {
+            return Result.failure(
+                IllegalArgumentException("La ruta de la URL de actualización no puede contener segmentos relativos."),
+            )
+        }
+
+        val normalizedPath = uri.normalize().rawPath.orEmpty().lowercase(Locale.ROOT)
+        val isRepoReleasesPath = normalizedPath == REPO_RELEASES_PATH_PREFIX ||
+            normalizedPath.startsWith("$REPO_RELEASES_PATH_PREFIX/")
+        if (!isRepoReleasesPath) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "La URL de actualización no pertenece a las releases oficiales de Download Any en GitHub.",
+                ),
+            )
+        }
+
+        return Result.success(rawUrl)
+    }
+
+    fun isTrustedGitHubReleaseUrl(rawUrl: String?): Boolean =
+        validateGitHubReleaseUrl(rawUrl).isSuccess
+
+    fun validateInstallableApkFile(apkPath: String?): Result<File> {
+        val trimmed = apkPath?.trim().orEmpty()
+        if (trimmed.isEmpty()) {
+            return Result.failure(
+                IOException("No se encontró el archivo APK de actualización. Volvé a descargar la actualización."),
+            )
+        }
+        val apkFile = File(trimmed)
+        if (!apkFile.isFile) {
+            return Result.failure(
+                IOException("El archivo de actualización ya no existe en la caché. Volvé a buscar actualizaciones para descargarlo de nuevo."),
+            )
+        }
+        return Result.success(apkFile)
+    }
+
     fun createInstallIntent(context: Context, apkPath: String): Intent {
-        val apkFile = File(apkPath)
+        val apkFile = validateInstallableApkFile(apkPath).getOrThrow()
         val uri = FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",

@@ -15,23 +15,31 @@ import io.github.leaandroo.downloadany.core.DownloadHistoryStore
 import io.github.leaandroo.downloadany.service.AppUpdater
 import io.github.leaandroo.downloadany.service.DownloadEngine
 import io.github.leaandroo.downloadany.service.DownloadEngineState
+import io.github.leaandroo.downloadany.service.DownloadStatus
 import io.github.leaandroo.downloadany.service.RuntimeState
 import io.github.leaandroo.downloadany.service.UpdateStatus
+import io.github.leaandroo.downloadany.stickers.ExclusiveOperationGate
 import io.github.leaandroo.downloadany.stickers.StickerConverter
 import io.github.leaandroo.downloadany.stickers.StickerPackState
 import io.github.leaandroo.downloadany.stickers.StickerPackStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 data class PendingDownloadTrim(
     val item: DownloadHistoryItem,
@@ -107,21 +115,65 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val _updateAvailableModal = MutableStateFlow<AvailableUpdatesInfo?>(null)
     val updateAvailableModal: StateFlow<AvailableUpdatesInfo?> = _updateAvailableModal.asStateFlow()
 
+    private enum class MediaOpKind {
+        STICKER,
+        VIDEO_TRIM,
+        PROBE,
+    }
+
+    private class ActiveMediaOperation(
+        val token: ExclusiveOperationGate.Token,
+        val kind: MediaOpKind,
+        val notifyDownloadsFeedback: Boolean,
+    ) {
+        private val cancelledFlag = AtomicBoolean(false)
+        private val feedbackEmitted = AtomicBoolean(false)
+        private val jobRef = AtomicReference<Job?>(null)
+
+        val isCancelled: Boolean
+            get() = cancelledFlag.get()
+
+        fun attachJob(job: Job) {
+            jobRef.set(job)
+            if (cancelledFlag.get()) {
+                job.cancel()
+            }
+        }
+
+        fun cancel() {
+            cancelledFlag.set(true)
+            jobRef.get()?.cancel()
+        }
+
+        fun claimCancelFeedback(): Boolean = feedbackEmitted.compareAndSet(false, true)
+    }
+
     private val startupUpdateSuppressed = AtomicBoolean(false)
+    private val mediaOperationGate = ExclusiveOperationGate()
+    private val activeMediaOp = AtomicReference<ActiveMediaOperation?>(null)
 
     val engineState: StateFlow<DownloadEngineState> = DownloadEngine.state
 
+    override fun onCleared() {
+        activeMediaOp.get()?.cancel()
+        super.onCleared()
+    }
+
     init {
-        val initialConfig = _config.value
-        val latestRelease = ChangelogParser.loadLatestFromAssets(application)
-        if (latestRelease != null &&
-            initialConfig.lastSeenChangelogVersion.trim() != latestRelease.version
-        ) {
-            _whatsNewRelease.value = latestRelease
-        }
+        loadWhatsNewIfUnseen()
         refreshDownloads()
         refreshStickerPack()
         checkForStartupUpdates()
+    }
+
+    private fun loadWhatsNewIfUnseen() {
+        val app = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            val latestRelease = ChangelogParser.loadLatestFromAssets(app) ?: return@launch
+            if (_config.value.lastSeenChangelogVersion.trim() != latestRelease.version) {
+                _whatsNewRelease.value = latestRelease
+            }
+        }
     }
 
     fun setUrl(value: String) {
@@ -167,8 +219,11 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun showWhatsNewPreview() {
-        val latestRelease = ChangelogParser.loadLatestFromAssets(getApplication()) ?: return
-        _whatsNewRelease.value = latestRelease
+        val app = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            val latestRelease = ChangelogParser.loadLatestFromAssets(app) ?: return@launch
+            _whatsNewRelease.value = latestRelease
+        }
     }
 
     fun setOutputFolder(uri: Uri, label: String) {
@@ -194,6 +249,56 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun cancelDownload() {
         DownloadEngine.cancelDownload()
+    }
+
+    fun cancelMediaOperation() {
+        val op = activeMediaOp.get() ?: return
+        op.cancel()
+        when (op.kind) {
+            MediaOpKind.STICKER -> {
+                _stickerBusy.value = false
+                _stickerProgressText.value = ""
+            }
+
+            MediaOpKind.VIDEO_TRIM -> {
+                _videoTrimBusy.value = false
+                _videoTrimProgressText.value = ""
+            }
+
+            MediaOpKind.PROBE -> Unit
+        }
+        emitCancelledFeedback(op)
+    }
+
+    fun cancelActiveOperation() {
+        if (activeMediaOp.get() != null) {
+            cancelMediaOperation()
+        }
+        if (
+            engineState.value.downloadStatus is DownloadStatus.Running ||
+            DownloadEngine.hasActiveOperation()
+        ) {
+            DownloadEngine.cancelActiveOperation()
+        }
+    }
+
+    private fun emitCancelledFeedback(op: ActiveMediaOperation) {
+        if (!op.claimCancelFeedback()) return
+        val msg = "Operación cancelada."
+        when (op.kind) {
+            MediaOpKind.STICKER -> {
+                if (op.notifyDownloadsFeedback) {
+                    _downloadsFeedback.value = false to msg
+                }
+                _stickerFeedback.value = false to msg
+            }
+
+            MediaOpKind.VIDEO_TRIM -> {
+                _downloadsFeedback.value = false to msg
+            }
+
+            MediaOpKind.PROBE -> Unit
+        }
     }
 
     fun startUpdate() {
@@ -351,48 +456,100 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         sourceUri: Uri,
         notifyDownloadsFeedback: Boolean,
     ) {
-        if (_stickerBusy.value || _videoTrimBusy.value) return
-        viewModelScope.launch(Dispatchers.IO) {
-            val app = getApplication<Application>()
-            val currentPack = StickerPackStore.loadPack(app)
-            if (currentPack.stickers.size >= StickerPackStore.MAX_STICKERS_PER_PACK) {
-                val msg = "El paquete llegó al máximo de ${StickerPackStore.MAX_STICKERS_PER_PACK} stickers de WhatsApp. Borrá alguno para agregar más."
-                if (notifyDownloadsFeedback) {
-                    _downloadsFeedback.value = false to msg
+        val token = mediaOperationGate.tryAcquire("sticker_create") ?: return
+        val op = ActiveMediaOperation(
+            token = token,
+            kind = MediaOpKind.STICKER,
+            notifyDownloadsFeedback = notifyDownloadsFeedback,
+        )
+        activeMediaOp.set(op)
+
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                currentCoroutineContext().ensureActive()
+                val app = getApplication<Application>()
+                val currentPack = StickerPackStore.loadPack(app)
+                if (currentPack.stickers.size >= StickerPackStore.MAX_STICKERS_PER_PACK) {
+                    val msg = "El paquete llegó al máximo de ${StickerPackStore.MAX_STICKERS_PER_PACK} stickers de WhatsApp. Borrá alguno para agregar más."
+                    if (notifyDownloadsFeedback) {
+                        _downloadsFeedback.value = false to msg
+                    }
+                    _stickerFeedback.value = false to msg
+                    return@launch
                 }
-                _stickerFeedback.value = false to msg
-                return@launch
-            }
-            val durationMs = StickerConverter.probeDurationMs(app, sourceUri)
-            if (durationMs > StickerConverter.TRIM_THRESHOLD_MS) {
-                _pendingStickerTrim.value = PendingStickerTrim(
-                    sourceUri = sourceUri,
-                    durationMs = durationMs,
-                    notifyDownloadsFeedback = notifyDownloadsFeedback,
-                )
-            } else {
-                convertUriToSticker(
-                    sourceUri = sourceUri,
-                    startSeconds = 0f,
-                    durationSeconds = StickerConverter.MAX_DURATION_SECONDS.toFloat(),
-                    notifyDownloadsFeedback = notifyDownloadsFeedback,
-                )
+                currentCoroutineContext().ensureActive()
+                val durationMs = StickerConverter.probeDurationMs(app, sourceUri)
+                currentCoroutineContext().ensureActive()
+                if (durationMs > StickerConverter.TRIM_THRESHOLD_MS) {
+                    _pendingStickerTrim.value = PendingStickerTrim(
+                        sourceUri = sourceUri,
+                        durationMs = durationMs,
+                        notifyDownloadsFeedback = notifyDownloadsFeedback,
+                    )
+                } else {
+                    convertUriToSticker(
+                        sourceUri = sourceUri,
+                        startSeconds = 0f,
+                        durationSeconds = StickerConverter.MAX_DURATION_SECONDS.toFloat(),
+                        notifyDownloadsFeedback = notifyDownloadsFeedback,
+                        isCancelled = { op.isCancelled },
+                    )
+                }
+            } catch (ce: CancellationException) {
+                _stickerBusy.value = false
+                _stickerProgressText.value = ""
+                emitCancelledFeedback(op)
+                throw ce
+            } finally {
+                activeMediaOp.compareAndSet(op, null)
+                mediaOperationGate.release(token)
             }
         }
+        job.invokeOnCompletion {
+            activeMediaOp.compareAndSet(op, null)
+            mediaOperationGate.release(token)
+        }
+        op.attachJob(job)
     }
 
     fun confirmStickerTrim(startSeconds: Float, durationSeconds: Float) {
-        val pending = _pendingStickerTrim.value ?: return
-        _pendingStickerTrim.value = null
-        if (_stickerBusy.value) return
-        viewModelScope.launch(Dispatchers.IO) {
-            convertUriToSticker(
-                sourceUri = pending.sourceUri,
-                startSeconds = startSeconds,
-                durationSeconds = durationSeconds,
-                notifyDownloadsFeedback = pending.notifyDownloadsFeedback,
-            )
+        val token = mediaOperationGate.tryAcquire("sticker_trim") ?: return
+        val pending = _pendingStickerTrim.getAndUpdate { null } ?: run {
+            mediaOperationGate.release(token)
+            return
         }
+        val op = ActiveMediaOperation(
+            token = token,
+            kind = MediaOpKind.STICKER,
+            notifyDownloadsFeedback = pending.notifyDownloadsFeedback,
+        )
+        activeMediaOp.set(op)
+
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                currentCoroutineContext().ensureActive()
+                convertUriToSticker(
+                    sourceUri = pending.sourceUri,
+                    startSeconds = startSeconds,
+                    durationSeconds = durationSeconds,
+                    notifyDownloadsFeedback = pending.notifyDownloadsFeedback,
+                    isCancelled = { op.isCancelled },
+                )
+            } catch (ce: CancellationException) {
+                _stickerBusy.value = false
+                _stickerProgressText.value = ""
+                emitCancelledFeedback(op)
+                throw ce
+            } finally {
+                activeMediaOp.compareAndSet(op, null)
+                mediaOperationGate.release(token)
+            }
+        }
+        job.invokeOnCompletion {
+            activeMediaOp.compareAndSet(op, null)
+            mediaOperationGate.release(token)
+        }
+        op.attachJob(job)
     }
 
     fun cancelStickerTrim() {
@@ -404,16 +561,35 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun requestTrimVideo(item: DownloadHistoryItem) {
-        if (_videoTrimBusy.value || _stickerBusy.value) return
-        viewModelScope.launch(Dispatchers.IO) {
-            val app = getApplication<Application>()
-            val durationMs = StickerConverter.probeDurationMs(app, Uri.parse(item.uriString))
-            if (durationMs < 1_500L) {
-                _pendingRenameFallback.value = item
-            } else {
-                _pendingVideoTrim.value = PendingDownloadTrim(item = item, durationMs = durationMs)
+        val token = mediaOperationGate.tryAcquire("video_trim_probe") ?: return
+        val op = ActiveMediaOperation(
+            token = token,
+            kind = MediaOpKind.PROBE,
+            notifyDownloadsFeedback = true,
+        )
+        activeMediaOp.set(op)
+
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                currentCoroutineContext().ensureActive()
+                val app = getApplication<Application>()
+                val durationMs = StickerConverter.probeDurationMs(app, Uri.parse(item.uriString))
+                currentCoroutineContext().ensureActive()
+                if (durationMs < 1_500L) {
+                    _pendingRenameFallback.value = item
+                } else {
+                    _pendingVideoTrim.value = PendingDownloadTrim(item = item, durationMs = durationMs)
+                }
+            } finally {
+                activeMediaOp.compareAndSet(op, null)
+                mediaOperationGate.release(token)
             }
         }
+        job.invokeOnCompletion {
+            activeMediaOp.compareAndSet(op, null)
+            mediaOperationGate.release(token)
+        }
+        op.attachJob(job)
     }
 
     fun confirmVideoTrim(
@@ -421,9 +597,11 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         durationSeconds: Float,
         newFileName: String? = null,
     ) {
-        val pending = _pendingVideoTrim.value ?: return
-        _pendingVideoTrim.value = null
-        if (_videoTrimBusy.value) return
+        val token = mediaOperationGate.tryAcquire("video_trim") ?: return
+        val pending = _pendingVideoTrim.getAndUpdate { null } ?: run {
+            mediaOperationGate.release(token)
+            return
+        }
 
         val totalDurationSec = (pending.durationMs / 1000f).coerceAtLeast(1f)
         val isTrimmed = startSeconds > 0.05f ||
@@ -435,6 +613,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         val isRenamed = sanitizedName != null && sanitizedName != pending.item.fileName
 
         if (!isTrimmed) {
+            mediaOperationGate.release(token)
             val targetName = sanitizedName?.takeIf { it != pending.item.fileName } ?: return
             renameDownload(pending.item, targetName) { renamed ->
                 "Archivo renombrado a ${renamed.fileName}."
@@ -442,12 +621,20 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             return
         }
 
-        viewModelScope.launch(Dispatchers.IO) {
-            _videoTrimBusy.value = true
-            _videoTrimProgressText.value = "Recortando video..."
+        val op = ActiveMediaOperation(
+            token = token,
+            kind = MediaOpKind.VIDEO_TRIM,
+            notifyDownloadsFeedback = true,
+        )
+        activeMediaOp.set(op)
+        _videoTrimBusy.value = true
+        _videoTrimProgressText.value = "Recortando video..."
+
+        val job = viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
             val workDir = File(app.cacheDir, "video-trim-work/${UUID.randomUUID()}")
             try {
+                currentCoroutineContext().ensureActive()
                 val trimmedFile = StickerConverter.trimVideoFromUri(
                     context = app,
                     sourceUri = Uri.parse(pending.item.uriString),
@@ -456,22 +643,27 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                     startSeconds = startSeconds,
                     durationSeconds = durationSeconds,
                     customOutputName = if (isRenamed) requestedName else null,
+                    isCancelled = { op.isCancelled },
                 ) { logLine ->
                     _videoTrimProgressText.value = logLine
                 }.getOrElse { err ->
+                    if (err is CancellationException) throw err
                     val msg = err.message?.takeIf { it.isNotBlank() }
                         ?: "No se pudo recortar el video."
                     _downloadsFeedback.value = false to msg
                     return@launch
                 }
 
-                val saved = runCatching {
+                currentCoroutineContext().ensureActive()
+                val saved = try {
                     DownloadEngine.exportFileToDownloads(
                         context = app,
                         file = trimmedFile,
                         config = _config.value,
                     )
-                }.getOrElse { err ->
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Exception) {
                     val msg = err.message?.takeIf { it.isNotBlank() }
                         ?: "No se pudo guardar el video recortado."
                     _downloadsFeedback.value = false to msg
@@ -483,12 +675,24 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                     outputTreeUri = _config.value.outputTreeUri,
                 )
                 _downloadsFeedback.value = true to "Video recortado guardado: ${saved.fileName}"
+            } catch (ce: CancellationException) {
+                emitCancelledFeedback(op)
+                throw ce
             } finally {
                 workDir.deleteRecursively()
                 _videoTrimBusy.value = false
                 _videoTrimProgressText.value = ""
+                activeMediaOp.compareAndSet(op, null)
+                mediaOperationGate.release(token)
             }
         }
+        job.invokeOnCompletion {
+            _videoTrimBusy.value = false
+            _videoTrimProgressText.value = ""
+            activeMediaOp.compareAndSet(op, null)
+            mediaOperationGate.release(token)
+        }
+        op.attachJob(job)
     }
 
     fun cancelVideoTrim() {
@@ -512,12 +716,14 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         DownloadEngine.cancelPendingStickerTrim(sourceFilePath)
     }
 
-    private fun convertUriToSticker(
+    private suspend fun convertUriToSticker(
         sourceUri: Uri,
         startSeconds: Float,
         durationSeconds: Float,
         notifyDownloadsFeedback: Boolean,
+        isCancelled: () -> Boolean = { false },
     ) {
+        currentCoroutineContext().ensureActive()
         _stickerBusy.value = true
         _stickerProgressText.value = "Optimizando animación y audio para WhatsApp..."
         val app = getApplication<Application>()
@@ -529,9 +735,11 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 workDir = workDir,
                 startSeconds = startSeconds,
                 requestedDurationSeconds = durationSeconds,
+                isCancelled = isCancelled,
             ) { logLine ->
                 _stickerProgressText.value = logLine
             }.getOrElse { err ->
+                if (err is CancellationException) throw err
                 val msg = err.message?.takeIf { it.isNotBlank() }
                     ?: "No se pudo convertir el archivo a sticker."
                 if (notifyDownloadsFeedback) {
@@ -540,6 +748,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 _stickerFeedback.value = false to msg
                 return
             }
+            currentCoroutineContext().ensureActive()
             val entry = StickerPackStore.addSticker(
                 context = app,
                 webpTempFile = converted.webpFile,
@@ -549,6 +758,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 durationSeconds = converted.durationSeconds,
                 webpQuality = converted.webpQuality,
             ).getOrElse { err ->
+                if (err is CancellationException) throw err
                 val msg = err.message?.takeIf { it.isNotBlank() }
                     ?: "No se pudo agregar el sticker al paquete."
                 if (notifyDownloadsFeedback) {

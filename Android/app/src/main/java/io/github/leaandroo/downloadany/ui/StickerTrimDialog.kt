@@ -163,71 +163,98 @@ fun StickerTrimDialog(
 
     var previewFrame by remember(sourceUri) { mutableStateOf<ImageBitmap?>(null) }
     var isPreviewPlaying by remember { mutableStateOf(false) }
-    val playerHolder = remember { arrayOfNulls<MediaPlayer>(1) }
+    val playerGuard = remember(sourceUri) { createAndroidMediaPlayerGuard() }
     val surfaceHolder = remember { arrayOfNulls<Surface>(1) }
     val stopJobHolder = remember { arrayOfNulls<Job>(1) }
+
+    fun releaseSurface() {
+        runCatching { surfaceHolder[0]?.release() }
+        surfaceHolder[0] = null
+    }
 
     fun stopPreview() {
         stopJobHolder[0]?.cancel()
         stopJobHolder[0] = null
-        runCatching {
-            playerHolder[0]?.stop()
-            playerHolder[0]?.release()
-        }
-        playerHolder[0] = null
-        runCatching { surfaceHolder[0]?.release() }
-        surfaceHolder[0] = null
+        playerGuard.releaseCurrent()
+        releaseSurface()
         isPreviewPlaying = false
     }
 
     fun startPlaybackOnSurface(textureView: TextureView, surfaceTexture: SurfaceTexture) {
         stopJobHolder[0]?.cancel()
-        runCatching {
-            playerHolder[0]?.stop()
-            playerHolder[0]?.release()
-        }
-        runCatching { surfaceHolder[0]?.release() }
+        stopJobHolder[0] = null
+        playerGuard.releaseCurrent()
+        releaseSurface()
 
         val surface = Surface(surfaceTexture)
         surfaceHolder[0] = surface
         val clipStartMs = (startSeconds * 1000f).roundToInt()
         val clipLengthMs = ((endSeconds - startSeconds).coerceAtLeast(0.5f) * 1000f).toLong()
 
-        runCatching {
-            val mp = MediaPlayer().apply {
+        val token = playerGuard.prepare(
+            create = { MediaPlayer() },
+            configure = { sessionToken, mp ->
                 if (sourceUri.scheme == "file" && !sourceUri.path.isNullOrBlank()) {
-                    setDataSource(sourceUri.path!!)
+                    mp.setDataSource(sourceUri.path!!)
                 } else {
-                    setDataSource(context, sourceUri)
+                    mp.setDataSource(context, sourceUri)
                 }
-                setSurface(surface)
-                setOnVideoSizeChangedListener { _, videoW, videoH ->
-                    applyFitCenterTransform(textureView, videoW, videoH)
+                mp.setSurface(surface)
+                mp.setOnVideoSizeChangedListener { _, videoW, videoH ->
+                    playerGuard.runIfActive(sessionToken) {
+                        applyFitCenterTransform(textureView, videoW, videoH)
+                    }
                 }
-                setOnPreparedListener { prepared ->
-                    applyFitCenterTransform(textureView, prepared.videoWidth, prepared.videoHeight)
-                    prepared.seekTo(clipStartMs)
-                    prepared.start()
-                    stopJobHolder[0] = scope.launch {
-                        delay(clipLengthMs)
+                mp.setOnPreparedListener { prepared ->
+                    playerGuard.onPrepared(
+                        token = sessionToken,
+                        player = prepared,
+                        onFailure = { stopPreview() },
+                    ) { readyPlayer ->
+                        applyFitCenterTransform(
+                            textureView,
+                            readyPlayer.videoWidth,
+                            readyPlayer.videoHeight,
+                        )
+                        readyPlayer.seekTo(clipStartMs)
+                        readyPlayer.start()
+                        stopJobHolder[0]?.cancel()
+                        stopJobHolder[0] = scope.launch {
+                            delay(clipLengthMs)
+                            if (playerGuard.isTokenActive(sessionToken)) {
+                                stopPreview()
+                            }
+                        }
+                    }
+                }
+                mp.setOnCompletionListener {
+                    playerGuard.runIfActive(sessionToken) {
                         stopPreview()
                     }
                 }
-                setOnCompletionListener { stopPreview() }
-                setOnErrorListener { _, _, _ ->
-                    stopPreview()
+                mp.setOnErrorListener { failedPlayer, _, _ ->
+                    playerGuard.onError(sessionToken, failedPlayer) {
+                        stopPreview()
+                    }
                     true
                 }
-                prepareAsync()
-            }
-            playerHolder[0] = mp
-        }.onFailure {
-            stopPreview()
+                mp.prepareAsync()
+            },
+            onFailure = { stopPreview() },
+        )
+        if (token == MediaPlayerLifecycleGuard.INVALID_TOKEN) {
+            releaseSurface()
+            isPreviewPlaying = false
         }
     }
 
     DisposableEffect(sourceUri) {
-        onDispose { stopPreview() }
+        onDispose {
+            stopJobHolder[0]?.cancel()
+            stopJobHolder[0] = null
+            playerGuard.dispose()
+            releaseSurface()
+        }
     }
 
     // Load video frame at the active scrub position (start or end handle)
@@ -243,8 +270,13 @@ fun StickerTrimDialog(
                     retriever.setDataSource(context, sourceUri)
                 }
                 val timeUs = (previewSeconds * 1_000_000f).toLong().coerceAtLeast(0L)
-                retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    ?.asImageBitmap()
+                extractScaledVideoFrame(
+                    retriever = retriever,
+                    timeUs = timeUs,
+                    option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    maxWidth = ThumbnailCachePolicy.TRIM_PREVIEW_MAX_WIDTH,
+                    maxHeight = ThumbnailCachePolicy.TRIM_PREVIEW_MAX_HEIGHT,
+                )?.asImageBitmap()
             } catch (_: Throwable) {
                 null
             } finally {
@@ -325,9 +357,14 @@ fun StickerTrimDialog(
                                             width: Int,
                                             height: Int,
                                         ) {
-                                            val mp = playerHolder[0]
-                                            if (mp != null) {
-                                                applyFitCenterTransform(this@apply, mp.videoWidth, mp.videoHeight)
+                                            playerGuard.withActivePlayer { mp ->
+                                                runCatching {
+                                                    applyFitCenterTransform(
+                                                        this@apply,
+                                                        mp.videoWidth,
+                                                        mp.videoHeight,
+                                                    )
+                                                }
                                             }
                                         }
 

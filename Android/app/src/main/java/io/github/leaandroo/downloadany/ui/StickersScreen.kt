@@ -551,65 +551,97 @@ private fun StickerPreviewDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val appContext = context.applicationContext
     val hasAudio = entry.soundFileName != null
 
     val drawable by produceState<Drawable?>(initialValue = null, key1 = entry.imageFileName) {
         value = withContext(Dispatchers.IO) {
-            val file = File(StickerPackStore.packDir(context), entry.imageFileName)
+            val file = File(StickerPackStore.packDir(appContext), entry.imageFileName)
             if (!file.isFile) return@withContext null
-            loadAnimatedOrStaticDrawable(context, file)
+            loadAnimatedOrStaticDrawable(appContext, file)
         }
     }
 
     var isPlaying by remember(entry.id) { mutableStateOf(true) }
     var isMuted by remember(entry.id) { mutableStateOf(false) }
-    val mediaPlayerHolder = remember(entry.id) { arrayOfNulls<MediaPlayer>(1) }
+    var isAudioPrepared by remember(entry.id) { mutableStateOf(false) }
+    val playerGuard = remember(entry.id) { createAndroidMediaPlayerGuard() }
 
     fun releaseAudio() {
-        runCatching {
-            mediaPlayerHolder[0]?.stop()
-            mediaPlayerHolder[0]?.release()
-        }
-        mediaPlayerHolder[0] = null
+        isAudioPrepared = false
+        playerGuard.releaseCurrent()
     }
 
-    fun startAudioSynced(currentDrawable: Drawable?) {
-        val soundFile = entry.soundFileName ?: return
+    fun startAudioSynced(currentDrawable: Drawable?, soundFilePath: String) {
         releaseAudio()
-        val file = File(StickerPackStore.packDir(context), soundFile)
-        if (!file.isFile) return
-        runCatching {
-            val mp = MediaPlayer().apply {
-                setDataSource(file.absolutePath)
+        playerGuard.prepare(
+            create = { MediaPlayer() },
+            configure = { sessionToken, mp ->
+                mp.setDataSource(soundFilePath)
                 val vol = if (isMuted) 0f else 1f
-                setVolume(vol, vol)
-                setOnCompletionListener { player ->
-                    if (!isPlaying) return@setOnCompletionListener
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        (currentDrawable as? AnimatedImageDrawable)?.let { anim ->
-                            anim.stop()
-                            anim.start()
+                mp.setVolume(vol, vol)
+                mp.setOnCompletionListener {
+                    playerGuard.runIfActive(sessionToken) { activePlayer ->
+                        if (!isPlaying) return@runIfActive
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            (currentDrawable as? AnimatedImageDrawable)?.let { anim ->
+                                anim.stop()
+                                anim.start()
+                            }
+                        }
+                        runCatching {
+                            activePlayer.seekTo(0)
+                            activePlayer.start()
+                        }.onFailure {
+                            isAudioPrepared = false
+                            playerGuard.releaseIfActive(sessionToken)
                         }
                     }
-                    runCatching {
-                        player.seekTo(0)
-                        player.start()
+                }
+                mp.setOnErrorListener { failedPlayer, _, _ ->
+                    playerGuard.onError(sessionToken, failedPlayer) {
+                        isAudioPrepared = false
+                    }
+                    true
+                }
+                mp.setOnPreparedListener { readyMp ->
+                    playerGuard.onPrepared(
+                        token = sessionToken,
+                        player = readyMp,
+                        onFailure = { isAudioPrepared = false },
+                    ) { readyPlayer ->
+                        if (!isPlaying) {
+                            isAudioPrepared = false
+                            playerGuard.releaseIfActive(sessionToken)
+                        } else {
+                            isAudioPrepared = true
+                            val latestVol = if (isMuted) 0f else 1f
+                            readyPlayer.setVolume(latestVol, latestVol)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                (currentDrawable as? AnimatedImageDrawable)?.let { anim ->
+                                    anim.stop()
+                                    anim.start()
+                                }
+                            }
+                            readyPlayer.start()
+                        }
                     }
                 }
-                prepare()
-                start()
-            }
-            mediaPlayerHolder[0] = mp
-        }.onFailure {
-            releaseAudio()
-        }
+                mp.prepareAsync()
+            },
+        )
     }
 
     LaunchedEffect(entry.id, drawable, isPlaying) {
         val currentDrawable = drawable ?: return@LaunchedEffect
         if (isPlaying) {
             if (hasAudio) {
-                startAudioSynced(currentDrawable)
+                val soundFile = entry.soundFileName ?: return@LaunchedEffect
+                val soundFilePath = withContext(Dispatchers.IO) {
+                    val file = File(StickerPackStore.packDir(appContext), soundFile)
+                    file.takeIf { it.isFile }?.absolutePath
+                } ?: return@LaunchedEffect
+                startAudioSynced(currentDrawable, soundFilePath)
             }
         } else {
             releaseAudio()
@@ -617,12 +649,18 @@ private fun StickerPreviewDialog(
     }
 
     LaunchedEffect(isMuted) {
+        if (!isAudioPrepared) return@LaunchedEffect
         val vol = if (isMuted) 0f else 1f
-        runCatching { mediaPlayerHolder[0]?.setVolume(vol, vol) }
+        playerGuard.withActivePlayer { mp ->
+            runCatching { mp.setVolume(vol, vol) }
+        }
     }
 
     DisposableEffect(entry.id) {
-        onDispose { releaseAudio() }
+        onDispose {
+            isAudioPrepared = false
+            playerGuard.dispose()
+        }
     }
 
     DisposableEffect(drawable) {
@@ -635,7 +673,10 @@ private fun StickerPreviewDialog(
     }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            playerGuard.dispose()
+            onDismiss()
+        },
         containerColor = CardDark,
         shape = RoundedCornerShape(16.dp),
         title = {
@@ -813,7 +854,12 @@ private fun StickerPreviewDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onShowDetails) {
+            TextButton(
+                onClick = {
+                    playerGuard.dispose()
+                    onShowDetails()
+                },
+            ) {
                 Icon(
                     imageVector = Icons.Rounded.Info,
                     contentDescription = null,
@@ -831,7 +877,10 @@ private fun StickerPreviewDialog(
         },
         confirmButton = {
             Surface(
-                onClick = onDismiss,
+                onClick = {
+                    playerGuard.dispose()
+                    onDismiss()
+                },
                 shape = RoundedCornerShape(10.dp),
                 color = PillWhite,
             ) {

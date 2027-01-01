@@ -1,5 +1,7 @@
 package io.github.leaandroo.downloadany.ui
 
+import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -65,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.leaandroo.downloadany.core.DownloadHistoryItem
 import io.github.leaandroo.downloadany.core.DownloadHistoryStore
+import io.github.leaandroo.downloadany.core.OpenTargetResult
 import io.github.leaandroo.downloadany.ui.theme.BorderDark
 import io.github.leaandroo.downloadany.ui.theme.CardDark
 import io.github.leaandroo.downloadany.ui.theme.OnPillWhite
@@ -85,14 +88,169 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
-private object ThumbnailCache {
-    private val cache = LruCache<String, ImageBitmap>(40)
+internal object ThumbnailCache {
+    private val maxSizeKb: Int = ThumbnailCachePolicy.calculateCacheMaxSizeKb(
+        Runtime.getRuntime().maxMemory(),
+    )
+
+    private val cache = object : LruCache<String, ImageBitmap>(maxSizeKb) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int {
+            return ThumbnailCachePolicy.estimateImageBitmapSizeKb(value.width, value.height)
+        }
+    }
 
     fun get(key: String): ImageBitmap? = cache.get(key)
 
     fun put(key: String, bitmap: ImageBitmap) {
         cache.put(key, bitmap)
     }
+
+    fun clear() {
+        cache.evictAll()
+    }
+
+    fun onTrimMemory(level: Int) {
+        when (ThumbnailCachePolicy.trimActionForMemoryLevel(level)) {
+            ThumbnailCachePolicy.TrimAction.EVICT_ALL -> cache.evictAll()
+            ThumbnailCachePolicy.TrimAction.TRIM_HALF -> cache.trimToSize(maxSizeKb / 2)
+            ThumbnailCachePolicy.TrimAction.NONE -> Unit
+        }
+    }
+}
+
+internal fun scaleBitmapDownIfNeeded(
+    bitmap: Bitmap,
+    maxWidth: Int,
+    maxHeight: Int,
+): Bitmap {
+    val (targetWidth, targetHeight) = ThumbnailCachePolicy.calculateScaledDimensions(
+        srcWidth = bitmap.width,
+        srcHeight = bitmap.height,
+        maxWidth = maxWidth,
+        maxHeight = maxHeight,
+    )
+    if (targetWidth <= 0 || targetHeight <= 0) return bitmap
+    if (targetWidth >= bitmap.width && targetHeight >= bitmap.height) return bitmap
+    val scaled = try {
+        Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true)
+    } catch (t: Throwable) {
+        bitmap.recycle()
+        throw t
+    }
+    if (scaled !== bitmap) {
+        bitmap.recycle()
+    }
+    return scaled
+}
+
+private fun resolveScaledVideoTarget(
+    retriever: MediaMetadataRetriever,
+    maxWidth: Int,
+    maxHeight: Int,
+): Pair<Int, Int> {
+    val rawWidth = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+        ?.toIntOrNull()
+        ?: 0
+    val rawHeight = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+        ?.toIntOrNull()
+        ?: 0
+    if (rawWidth <= 0 || rawHeight <= 0) {
+        return maxWidth to maxHeight
+    }
+    val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+        ?.toIntOrNull()
+        ?: 0
+    val (orientedWidth, orientedHeight) = if (rotation == 90 || rotation == 270) {
+        rawHeight to rawWidth
+    } else {
+        rawWidth to rawHeight
+    }
+    val scaled = ThumbnailCachePolicy.calculateScaledDimensions(
+        srcWidth = orientedWidth,
+        srcHeight = orientedHeight,
+        maxWidth = maxWidth,
+        maxHeight = maxHeight,
+    )
+    return if (scaled.first > 0 && scaled.second > 0) scaled else (maxWidth to maxHeight)
+}
+
+internal fun extractScaledVideoFrame(
+    retriever: MediaMetadataRetriever,
+    timeUs: Long,
+    option: Int,
+    maxWidth: Int,
+    maxHeight: Int,
+): Bitmap? {
+    val (targetWidth, targetHeight) = resolveScaledVideoTarget(retriever, maxWidth, maxHeight)
+    val rawFrame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+        retriever.getScaledFrameAtTime(timeUs, option, targetWidth, targetHeight)
+    } else {
+        retriever.getFrameAtTime(timeUs, option)
+    } ?: return null
+    return scaleBitmapDownIfNeeded(rawFrame, maxWidth, maxHeight)
+}
+
+private fun decodeSampledBitmapFromBytes(
+    bytes: ByteArray,
+    maxWidth: Int,
+    maxHeight: Int,
+): Bitmap? {
+    if (bytes.isEmpty()) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = ThumbnailCachePolicy.calculateInSampleSize(
+            srcWidth = bounds.outWidth,
+            srcHeight = bounds.outHeight,
+            reqWidth = maxWidth,
+            reqHeight = maxHeight,
+        )
+    }
+    val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
+    return scaleBitmapDownIfNeeded(decoded, maxWidth, maxHeight)
+}
+
+private fun decodeSampledImageFromUri(
+    context: Context,
+    uri: Uri,
+    maxWidth: Int,
+    maxHeight: Int,
+): Bitmap? {
+    if (uri.scheme == "file") {
+        val path = uri.path?.takeIf { it.isNotBlank() } ?: return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = ThumbnailCachePolicy.calculateInSampleSize(
+                srcWidth = bounds.outWidth,
+                srcHeight = bounds.outHeight,
+                reqWidth = maxWidth,
+                reqHeight = maxHeight,
+            )
+        }
+        val decoded = BitmapFactory.decodeFile(path, decodeOpts) ?: return null
+        return scaleBitmapDownIfNeeded(decoded, maxWidth, maxHeight)
+    }
+
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    val openedForBounds = context.contentResolver.openInputStream(uri)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, bounds)
+        true
+    } ?: false
+    if (!openedForBounds) return null
+
+    val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = ThumbnailCachePolicy.calculateInSampleSize(
+            srcWidth = bounds.outWidth,
+            srcHeight = bounds.outHeight,
+            reqWidth = maxWidth,
+            reqHeight = maxHeight,
+        )
+    }
+    val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, decodeOpts)
+    } ?: return null
+    return scaleBitmapDownIfNeeded(decoded, maxWidth, maxHeight)
 }
 
 private suspend fun loadThumbnail(
@@ -105,23 +263,24 @@ private suspend fun loadThumbnail(
     val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return@withContext null
     val isAudio = mimeType.startsWith("audio/", ignoreCase = true)
     val isImage = mimeType.startsWith("image/", ignoreCase = true)
+    val maxWidth = ThumbnailCachePolicy.DOWNLOAD_THUMBNAIL_MAX_WIDTH
+    val maxHeight = ThumbnailCachePolicy.DOWNLOAD_THUMBNAIL_MAX_HEIGHT
     var bitmap: Bitmap? = null
 
     if (uri.scheme == "content" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         bitmap = runCatching {
-            context.contentResolver.loadThumbnail(uri, Size(240, 150), null)
+            val loaded = context.contentResolver.loadThumbnail(
+                uri,
+                Size(maxWidth, maxHeight),
+                null,
+            )
+            scaleBitmapDownIfNeeded(loaded, maxWidth, maxHeight)
         }.getOrNull()
     }
 
     if (bitmap == null && isImage) {
         bitmap = runCatching {
-            val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
-            when (uri.scheme) {
-                "file" -> uri.path?.let { BitmapFactory.decodeFile(it, opts) }
-                else -> context.contentResolver.openInputStream(uri)?.use {
-                    BitmapFactory.decodeStream(it, null, opts)
-                }
-            }
+            decodeSampledImageFromUri(context, uri, maxWidth, maxHeight)
         }.getOrNull()
     }
 
@@ -142,11 +301,22 @@ private suspend fun loadThumbnail(
 
             bitmap = if (isAudio) {
                 retriever.embeddedPicture?.let { bytes ->
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    decodeSampledBitmapFromBytes(bytes, maxWidth, maxHeight)
                 }
             } else {
-                retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    ?: retriever.getFrameAtTime(0L)
+                extractScaledVideoFrame(
+                    retriever = retriever,
+                    timeUs = 1_000_000L,
+                    option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    maxWidth = maxWidth,
+                    maxHeight = maxHeight,
+                ) ?: extractScaledVideoFrame(
+                    retriever = retriever,
+                    timeUs = 0L,
+                    option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    maxWidth = maxWidth,
+                    maxHeight = maxHeight,
+                )
             }
         } catch (_: Throwable) {
             bitmap = null
@@ -160,6 +330,42 @@ private suspend fun loadThumbnail(
         ThumbnailCache.put(uriString, imageBitmap)
     }
     imageBitmap
+}
+
+private fun openDownloadedItem(
+    context: Context,
+    item: DownloadHistoryItem,
+): String? {
+    val resolvedUri = when (
+        val result = DownloadHistoryStore.resolveOpenUri(context, item.uriString)
+    ) {
+        is OpenTargetResult.Ready -> result.uri
+        is OpenTargetResult.FileNotFound -> return result.message
+        is OpenTargetResult.InvalidUri -> return result.message
+        is OpenTargetResult.ProviderError -> return result.message
+    }
+
+    val mimeType = item.mimeType.trim().ifEmpty {
+        DownloadHistoryStore.guessMimeFromName(item.fileName)
+    }
+
+    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(resolvedUri, mimeType)
+        clipData = ClipData.newRawUri(item.fileName, resolvedUri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    return try {
+        context.startActivity(viewIntent)
+        null
+    } catch (_: ActivityNotFoundException) {
+        "No hay ninguna app instalada para abrir este tipo de archivo."
+    } catch (_: SecurityException) {
+        "No tenés permiso para abrir este archivo."
+    } catch (_: Exception) {
+        "No se pudo abrir el archivo."
+    }
 }
 
 @Composable
@@ -180,6 +386,8 @@ fun DownloadsScreen(
     var renameTarget by remember { mutableStateOf<DownloadHistoryItem?>(null) }
     var renameInput by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<DownloadHistoryItem?>(null) }
+    var localFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var localFeedbackSeq by remember { mutableStateOf(0) }
 
     LaunchedEffect(pendingRenameFallback) {
         if (pendingRenameFallback != null) {
@@ -191,8 +399,16 @@ fun DownloadsScreen(
 
     LaunchedEffect(feedback) {
         if (feedback != null) {
+            localFeedback = null
             delay(4000L)
             onDismissFeedback()
+        }
+    }
+
+    LaunchedEffect(localFeedback, localFeedbackSeq) {
+        if (localFeedback != null) {
+            delay(4000L)
+            localFeedback = null
         }
     }
 
@@ -255,11 +471,18 @@ fun DownloadsScreen(
             }
         }
 
-        if (feedback != null) {
+        val activeFeedback = localFeedback ?: feedback
+        if (activeFeedback != null) {
             FeedbackBanner(
-                isSuccess = feedback.first,
-                message = feedback.second,
-                onDismiss = onDismissFeedback,
+                isSuccess = activeFeedback.first,
+                message = activeFeedback.second,
+                onDismiss = {
+                    if (localFeedback != null) {
+                        localFeedback = null
+                    } else {
+                        onDismissFeedback()
+                    }
+                },
             )
         }
 
@@ -301,13 +524,13 @@ fun DownloadsScreen(
                     DownloadItemCard(
                         item = item,
                         onOpen = {
-                            runCatching {
-                                val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(Uri.parse(item.uriString), item.mimeType)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            val errorMessage = openDownloadedItem(context, item)
+                            if (errorMessage != null) {
+                                if (feedback != null) {
+                                    onDismissFeedback()
                                 }
-                                context.startActivity(viewIntent)
+                                localFeedback = false to errorMessage
+                                localFeedbackSeq += 1
                             }
                         },
                         onRenameClick = {

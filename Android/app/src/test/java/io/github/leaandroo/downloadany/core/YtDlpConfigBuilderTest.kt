@@ -2,6 +2,7 @@ package io.github.leaandroo.downloadany.core
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -198,7 +199,7 @@ class YtDlpConfigBuilderTest {
     }
 
     @Test
-    fun addsCookiesOptionWhenProvidedUnlessOverridden() {
+    fun addsCookiesOptionWhenProvidedAndRejectsCookiesInExtraArgs() {
         val withCookies = YtDlpConfigBuilder.buildOptions(
             url = "https://www.youtube.com/watch?v=abc",
             config = DownloadConfig(),
@@ -219,42 +220,75 @@ class YtDlpConfigBuilderTest {
         )
         assertFalse(withoutCookies.any { it.first == "--cookies" })
 
-        val overridden = YtDlpConfigBuilder.buildOptions(
-            url = "https://www.youtube.com/watch?v=abc",
-            config = DownloadConfig(extraArgs = "--cookies /custom/cookies.txt"),
-            workDirPath = "/tmp/work",
-            cookiesFilePath = "/data/user/0/app/files/cookies.txt",
-        )
-        assertEquals(1, overridden.count { it.first == "--cookies" })
-        assertTrue(overridden.any { it.first == "--cookies" && it.second == "/custom/cookies.txt" })
+        val rejectedCookies = runCatching {
+            YtDlpConfigBuilder.buildOptions(
+                url = "https://www.youtube.com/watch?v=abc",
+                config = DownloadConfig(extraArgs = "--cookies /custom/cookies.txt"),
+                workDirPath = "/tmp/work",
+                cookiesFilePath = "/data/user/0/app/files/cookies.txt",
+            )
+        }
+        assertTrue(rejectedCookies.isFailure)
 
-        val overriddenEquals = YtDlpConfigBuilder.buildOptions(
-            url = "https://www.youtube.com/watch?v=abc",
-            config = DownloadConfig(extraArgs = "--cookies=/custom/cookies.txt"),
-            workDirPath = "/tmp/work",
-            cookiesFilePath = "/data/user/0/app/files/cookies.txt",
-        )
-        assertFalse(overriddenEquals.any { it.first == "--cookies" })
-        assertTrue(overriddenEquals.any { it.first == "--cookies=/custom/cookies.txt" })
+        val rejectedCookiesEquals = runCatching {
+            YtDlpConfigBuilder.buildOptions(
+                url = "https://www.youtube.com/watch?v=abc",
+                config = DownloadConfig(extraArgs = "--cookies=/custom/cookies.txt"),
+                workDirPath = "/tmp/work",
+                cookiesFilePath = "/data/user/0/app/files/cookies.txt",
+            )
+        }
+        assertTrue(rejectedCookiesEquals.isFailure)
+
+        val rejectedBrowserCookies = runCatching {
+            YtDlpConfigBuilder.buildOptions(
+                url = "https://www.youtube.com/watch?v=abc",
+                config = DownloadConfig(extraArgs = "--cookies-from-browser chrome"),
+                workDirPath = "/tmp/work",
+            )
+        }
+        assertTrue(rejectedBrowserCookies.isFailure)
     }
 
     @Test
     fun prioritizesAv1AndSmallerFallbackForVideoModes() {
+        val expectedSortOrder = "hasvid,ie_pref,lang,res,fps,vcodec:av01,+size,+br"
+        assertEquals(expectedSortOrder, YtDlpConfigBuilder.VIDEO_CODEC_SORT_ORDER)
+
         val mp4Opts = YtDlpConfigBuilder.buildOptions(
             url = "https://www.youtube.com/watch?v=abc",
             config = DownloadConfig(videoContainer = VideoContainer.Mp4),
             workDirPath = "/tmp/work",
         )
-        assertTrue(mp4Opts.any { it.first == "-S" && it.second == YtDlpConfigBuilder.VIDEO_CODEC_SORT_ORDER })
+        val mp4SortVal = mp4Opts.first { it.first == "-S" }.second.orEmpty()
+        assertEquals(expectedSortOrder, mp4SortVal)
+        assertTrue(
+            "original audio language preference must precede +size so auto-dubbed tracks don't win",
+            mp4SortVal.indexOf("lang") in 0 until mp4SortVal.indexOf("+size"),
+        )
         val formatExpr = mp4Opts.first { it.first == "-f" }.second.orEmpty()
         assertFalse(formatExpr.contains("[ext=mp4]"))
+
+        val autoOpts = YtDlpConfigBuilder.buildOptions(
+            url = "https://www.youtube.com/watch?v=abc",
+            config = DownloadConfig(videoContainer = VideoContainer.Auto),
+            workDirPath = "/tmp/work",
+        )
+        assertTrue(autoOpts.any { it.first == "-S" && it.second == expectedSortOrder })
+
+        val mkvOpts = YtDlpConfigBuilder.buildOptions(
+            url = "https://www.youtube.com/watch?v=abc",
+            config = DownloadConfig(videoContainer = VideoContainer.Mkv),
+            workDirPath = "/tmp/work",
+        )
+        assertTrue(mkvOpts.any { it.first == "-S" && it.second == expectedSortOrder })
 
         val videoOnlyOpts = YtDlpConfigBuilder.buildOptions(
             url = "https://www.youtube.com/watch?v=abc",
             config = DownloadConfig(mode = DownloadMode.VideoOnly),
             workDirPath = "/tmp/work",
         )
-        assertTrue(videoOnlyOpts.any { it.first == "-S" && it.second == YtDlpConfigBuilder.VIDEO_CODEC_SORT_ORDER })
+        assertTrue(videoOnlyOpts.any { it.first == "-S" && it.second == expectedSortOrder })
 
         val audioOnlyOpts = YtDlpConfigBuilder.buildOptions(
             url = "https://www.youtube.com/watch?v=abc",
@@ -270,6 +304,16 @@ class YtDlpConfigBuilderTest {
         )
         assertFalse(gifOpts.any { it.first == "-S" })
 
+        val videoOnlyGifOpts = YtDlpConfigBuilder.buildOptions(
+            url = "https://www.youtube.com/watch?v=abc",
+            config = DownloadConfig(
+                mode = DownloadMode.VideoOnly,
+                videoContainer = VideoContainer.Gif,
+            ),
+            workDirPath = "/tmp/work",
+        )
+        assertFalse(videoOnlyGifOpts.any { it.first == "-S" })
+
         val customSortOpts = YtDlpConfigBuilder.buildOptions(
             url = "https://www.youtube.com/watch?v=abc",
             config = DownloadConfig(extraArgs = "-S vcodec:h264"),
@@ -277,6 +321,34 @@ class YtDlpConfigBuilderTest {
         )
         assertFalse(customSortOpts.any { it.second == YtDlpConfigBuilder.VIDEO_CODEC_SORT_ORDER })
         assertTrue(customSortOpts.any { it.first == "-S" && it.second == "vcodec:h264" })
+    }
+
+    @Test
+    fun preservesYoutubeOriginalAudioPriorityBeforeSizeTiebreakers() {
+        val opts = YtDlpConfigBuilder.buildOptions(
+            url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            config = DownloadConfig(
+                mode = DownloadMode.VideoAndAudio,
+                quality = VideoQuality.P1080,
+                videoContainer = VideoContainer.Mp4,
+            ),
+            workDirPath = "/tmp/work",
+        )
+        val sortArg = opts.firstOrNull { it.first == "-S" }?.second
+        assertEquals("hasvid,ie_pref,lang,res,fps,vcodec:av01,+size,+br", sortArg)
+
+        val fields = sortArg!!.split(',')
+        val hasvidIdx = fields.indexOf("hasvid")
+        val iePrefIdx = fields.indexOf("ie_pref")
+        val langIdx = fields.indexOf("lang")
+        val sizeIdx = fields.indexOf("+size")
+        val brIdx = fields.indexOf("+br")
+
+        assertTrue(hasvidIdx >= 0)
+        assertTrue(iePrefIdx > hasvidIdx)
+        assertTrue(langIdx > iePrefIdx)
+        assertTrue(langIdx < sizeIdx)
+        assertTrue(sizeIdx < brIdx)
     }
 
     @Test
@@ -521,7 +593,218 @@ class YtDlpConfigBuilderTest {
 
         assertTrue(YtDlpConfigBuilder.isDirectGifUrl("https://media.giphy.com/media/1/giphy.gif?cid=a"))
         assertFalse(YtDlpConfigBuilder.isDirectGifUrl("https://youtu.be/abc"))
+        assertFalse(YtDlpConfigBuilder.isDirectGifUrl("file:///etc/evil.gif"))
         assertTrue(YtDlpConfigBuilder.isGifPageHost("https://tenor.com/view/cat-123"))
         assertTrue(YtDlpConfigBuilder.isGifPageHost("https://giphy.com/gifs/abc-123"))
+        assertFalse(YtDlpConfigBuilder.isGifPageHost("file://tenor.com/view/cat-123"))
+    }
+
+    @Test
+    fun prefixesWorkDirWithHomeAndValidatesTemplatesRateLimitSubtitlesAndUrls() {
+        val colonWorkDirOpts = YtDlpConfigBuilder.buildOptions(
+            url = "https://youtu.be/abc",
+            config = DownloadConfig(),
+            workDirPath = "/tmp/work:2026",
+        )
+        assertTrue(colonWorkDirOpts.any { it.first == "-P" && it.second == "home:/tmp/work:2026" })
+
+        val validTemplates = listOf(
+            "%(title)s [%(id)s].%(ext)s",
+            "%(uploader)s - %(title)s.%(ext)s",
+            "%(duration>%H:%M:%S)s %(title)s.%(ext)s",
+            "",
+        )
+        for (tmpl in validTemplates) {
+            assertTrue(
+                "Valid template rejected: $tmpl",
+                runCatching {
+                    YtDlpConfigBuilder.buildOptions(
+                        url = "https://youtu.be/abc",
+                        config = DownloadConfig(outputTemplate = tmpl),
+                        workDirPath = "/tmp/work",
+                    )
+                }.isSuccess,
+            )
+        }
+
+        val invalidTemplates = listOf(
+            "-",
+            "--exec=id",
+            "/etc/passwd",
+            "../evil.%(ext)s",
+            "sub/dir/%(title)s.%(ext)s",
+            """sub\dir\%(title)s.%(ext)s""",
+            """C:\Windows\evil.mp4""",
+            "C:evil.mp4",
+            "subtitle:%(title)s.%(ext)s",
+            ".",
+            "%(title)s\n--exec",
+        )
+        for (tmpl in invalidTemplates) {
+            assertTrue(
+                "Dangerous template accepted: $tmpl",
+                runCatching {
+                    YtDlpConfigBuilder.buildOptions(
+                        url = "https://youtu.be/abc",
+                        config = DownloadConfig(outputTemplate = tmpl),
+                        workDirPath = "/tmp/work",
+                    )
+                }.isFailure,
+            )
+        }
+
+        for (validRate in listOf("", "50K", "4.2M", "500", "1.5G", "250KB", "10MiB")) {
+            assertTrue(
+                "Valid rateLimit rejected: $validRate",
+                runCatching {
+                    YtDlpConfigBuilder.buildOptions(
+                        url = "https://youtu.be/abc",
+                        config = DownloadConfig(rateLimit = validRate),
+                        workDirPath = "/tmp/work",
+                    )
+                }.isSuccess,
+            )
+        }
+
+        for (invalidRate in listOf("-r", "--exec=id", "0", "0.0M", "50K --exec id", "abc", "50K\n")) {
+            assertTrue(
+                "Invalid rateLimit accepted: $invalidRate",
+                runCatching {
+                    YtDlpConfigBuilder.buildOptions(
+                        url = "https://youtu.be/abc",
+                        config = DownloadConfig(rateLimit = invalidRate),
+                        workDirPath = "/tmp/work",
+                    )
+                }.isFailure,
+            )
+        }
+
+        for (validSubs in listOf("", "es,en", "es-419,en-US", "all,-live_chat", "en.*", "pt_BR")) {
+            assertTrue(
+                "Valid subtitleLangs rejected: $validSubs",
+                runCatching {
+                    YtDlpConfigBuilder.buildOptions(
+                        url = "https://youtu.be/abc",
+                        config = DownloadConfig(downloadSubtitles = true, subtitleLangs = validSubs),
+                        workDirPath = "/tmp/work",
+                    )
+                }.isSuccess,
+            )
+        }
+
+        for (invalidSubs in listOf("-es", "--exec=id", "es --exec id", "es,,en", ",es", "es/", "es\nen")) {
+            assertTrue(
+                "Invalid subtitleLangs accepted: $invalidSubs",
+                runCatching {
+                    YtDlpConfigBuilder.buildOptions(
+                        url = "https://youtu.be/abc",
+                        config = DownloadConfig(downloadSubtitles = true, subtitleLangs = invalidSubs),
+                        workDirPath = "/tmp/work",
+                    )
+                }.isFailure,
+            )
+        }
+
+        assertTrue(YtDlpConfigBuilder.normalizeUrl("file:///etc/passwd").isFailure)
+        assertTrue(YtDlpConfigBuilder.normalizeUrl("ftp://example.com/a.mp4").isFailure)
+        assertTrue(YtDlpConfigBuilder.normalizeUrl("--exec=id").isFailure)
+        assertTrue(
+            runCatching {
+                YtDlpConfigBuilder.buildOptions(
+                    url = "--exec=id",
+                    config = DownloadConfig(),
+                    workDirPath = "/tmp/work",
+                )
+            }.isFailure,
+        )
+    }
+
+    @Test
+    fun blocksDangerousExtraArgsPreservesBenignFlagsAndFiltersGifHtmlCdn() {
+        val benignOpts = YtDlpConfigBuilder.buildOptions(
+            url = "https://youtu.be/abc",
+            config = DownloadConfig(
+                extraArgs = """--no-mtime --embed-chapters --geo-bypass --force-ipv4 --retries 5 -Svcodec:av01 -fbestaudio""",
+            ),
+            workDirPath = "/tmp/work",
+        )
+        assertTrue(benignOpts.any { it.first == "--no-mtime" })
+        assertTrue(benignOpts.any { it.first == "--embed-chapters" })
+        assertTrue(benignOpts.any { it.first == "--geo-bypass" })
+        assertTrue(benignOpts.any { it.first == "--force-ipv4" })
+        assertTrue(benignOpts.any { it.first == "--retries" && it.second == "5" })
+
+        val dangerousExtraArgs = listOf(
+            "--exec 'id'",
+            "--exec=id",
+            "--EXEC=id",
+            "--exec-before-download id",
+            "--exec-before-download=id",
+            "--exec-before=id",
+            "--config-locations /tmp/evil.conf",
+            "--config-location=/tmp/evil.conf",
+            "--config-loc=/tmp/evil.conf",
+            "--batch-file /etc/hosts",
+            "--batch-file=/etc/hosts",
+            "-a /etc/hosts",
+            "-a/etc/hosts",
+            "-ia /etc/hosts",
+            "--ffmpeg-location /tmp/bin",
+            "--ffmpeg-loc=/tmp/bin",
+            "--js-runtimes quickjs:/tmp/evil",
+            "--js-runtime=node:/tmp/evil",
+            "--paths /tmp/evil",
+            "--paths=/tmp/evil",
+            "-P /tmp/evil",
+            "-P/tmp/evil",
+            "-4P/tmp/evil",
+            "--output /tmp/evil.mp4",
+            "--output=/tmp/evil.mp4",
+            "-o /tmp/evil.mp4",
+            "-o/tmp/evil.mp4",
+            "-vo/tmp/evil.mp4",
+            "--cookies /data/secret",
+            "--cookies=/data/secret",
+            "--cookies-from-browser chrome",
+            "--cookies-from-browser=firefox",
+            "--load-info-json /tmp/a.json",
+            "--write-info-json",
+            "--print-to-file title /tmp/out",
+            "--print-to-file=title /tmp/out",
+            "--alias --foo '--exec id'",
+            "--plugin-dirs /tmp/plugins",
+            "--use-postprocessor CustomPP",
+            "-- https://evil.example/video",
+            "-",
+            "https://evil.example/video",
+            "--no-mtime\n--exec id",
+        )
+        for (payload in dangerousExtraArgs) {
+            val result = runCatching {
+                YtDlpConfigBuilder.buildOptions(
+                    url = "https://youtu.be/abc",
+                    config = DownloadConfig(extraArgs = payload),
+                    workDirPath = "/tmp/work",
+                )
+            }
+            assertTrue("Dangerous extraArgs accepted: $payload", result.isFailure)
+            val errMsg = result.exceptionOrNull()?.message.orEmpty()
+            assertEquals(errMsg, YtDlpConfigBuilder.classifyDownloadError(listOf(errMsg)))
+        }
+
+        val mixedHtml = """
+            <img src="http://media.giphy.com/insecure.gif">
+            <img src="https://evil.example/payload.gif">
+            <img src="https://user:pass@media.giphy.com/media/1/giphy.gif">
+            <img src="https://media.giphy.com:8443/media/1/giphy.gif">
+            <meta property="og:image" content="https://media1.tenor.com/m/abc/cat.gif">
+        """.trimIndent()
+        assertEquals(
+            "https://media1.tenor.com/m/abc/cat.gif",
+            YtDlpConfigBuilder.extractGifUrlFromHtml(mixedHtml),
+        )
+        assertNull(
+            YtDlpConfigBuilder.extractGifUrlFromHtml("""<img src="https://evil.example/x.gif">"""),
+        )
     }
 }

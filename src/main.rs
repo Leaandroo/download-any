@@ -78,7 +78,10 @@ fn ensure_linux_desktop_icon() {
     let desktop_path = data_dir
         .join("applications")
         .join(format!("{LINUX_APP_ID}.desktop"));
-    if let Ok(exe) = std::env::current_exe() {
+    let exe_path = updater::startup_exe_path()
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| std::env::current_exe().ok());
+    if let Some(exe) = exe_path {
         let exe_escaped = exe.to_string_lossy().replace('"', "\\\"");
         let icon_abs = icon_path.to_string_lossy();
         let content = format!(
@@ -106,6 +109,7 @@ fn ensure_linux_desktop_icon() {
 }
 
 fn main() {
+    updater::capture_startup_exe_path();
     updater::cleanup_stale_old_exe();
 
     // Support `--check-runtime` CLI flag for automated verification without opening a GUI window.

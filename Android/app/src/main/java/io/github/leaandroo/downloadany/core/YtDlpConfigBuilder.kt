@@ -12,22 +12,43 @@ enum class DetectedPlatform(val label: String) {
     Invalid("Enlace inválido");
 
     companion object {
+        private fun hasExplicitScheme(raw: String): String? {
+            val schemeEnd = raw.indexOf("://")
+            if (schemeEnd <= 0) return null
+            val scheme = raw.substring(0, schemeEnd)
+            val first = scheme[0]
+            if (first !in 'a'..'z' && first !in 'A'..'Z') return null
+            val valid = scheme.all { ch ->
+                ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '+' || ch == '-' || ch == '.'
+            }
+            return if (valid) scheme else null
+        }
+
         internal fun parseUriWithDefaultScheme(rawUrl: String): URI? {
+            if (rawUrl.any { it.isISOControl() }) return null
             val trimmed = rawUrl.trim()
-            if (trimmed.isEmpty()) return null
-            val normalized = if (
-                trimmed.startsWith("http://", ignoreCase = true) ||
-                trimmed.startsWith("https://", ignoreCase = true)
-            ) {
+            if (trimmed.isEmpty() || trimmed.startsWith("-")) return null
+            val explicitScheme = hasExplicitScheme(trimmed)
+            val normalized = if (explicitScheme != null) {
+                if (
+                    !explicitScheme.equals("http", ignoreCase = true) &&
+                    !explicitScheme.equals("https", ignoreCase = true)
+                ) {
+                    return null
+                }
                 trimmed
             } else {
                 "https://$trimmed"
             }
-            return try {
+            val uri = try {
                 URI(normalized)
             } catch (_: Exception) {
                 null
-            }
+            } ?: return null
+            val scheme = uri.scheme?.lowercase(Locale.ROOT)
+            if (scheme != "http" && scheme != "https") return null
+            if (uri.host.isNullOrBlank()) return null
+            return uri
         }
 
         internal fun isTwitterProxyHost(hostLower: String): Boolean {
@@ -73,23 +94,86 @@ enum class DetectedPlatform(val label: String) {
 
 object YtDlpConfigBuilder {
 
-    const val VIDEO_CODEC_SORT_ORDER = "res,fps,vcodec:av01,+size,+br"
+    /**
+     * Preferred yt-dlp format sort order for video downloads:
+     * preserve yt-dlp's video-first and original-language audio priority (`hasvid,ie_pref,lang`)
+     * so YouTube auto-dubbed tracks never win over the original audio just for being smaller,
+     * then keep the requested resolution/framerate, prioritize AV1 (`av01`), and fall back to
+     * other codecs preferring the smallest file size / lowest bitrate.
+     */
+    const val VIDEO_CODEC_SORT_ORDER = "hasvid,ie_pref,lang,res,fps,vcodec:av01,+size,+br"
+    private const val CONFIG_REJECTED_PREFIX = "Configuración rechazada: "
+
+    private val BLOCKED_EXTRA_LONG_FLAGS: List<Pair<String, String>> = listOf(
+        "--exec" to "--exe",
+        "--exec-before-download" to "--exec-b",
+        "--config-locations" to "--conf",
+        "--config-location" to "--conf",
+        "--batch-file" to "--ba",
+        "--ffmpeg-location" to "--ff",
+        "--js-runtimes" to "--js",
+        "--paths" to "--pat",
+        "--output" to "--out",
+        "--cookies" to "--cook",
+        "--cookies-from-browser" to "--cookies-f",
+        "--load-info-json" to "--load-i",
+        "--write-info-json" to "--write-i",
+        "--print-to-file" to "--print-t",
+        "--alias" to "--ali",
+        "--plugin-dirs" to "--plu",
+        "--use-postprocessor" to "--use-p",
+    )
+
+    private val BLOCKED_EXTRA_SHORT_FLAGS = setOf('a', 'P', 'o')
+
+    // Short options in yt-dlp that consume the remainder of the token as their argument value.
+    private val VALUE_TAKING_SHORT_FLAGS = setOf('f', 'S', 'r', 'R', 'N', 'I', 'u', 'p', '2', 't')
+
+    private val RATE_LIMIT_REGEX = Regex(
+        """^(\d+(?:\.\d+)?)([bkmgt]|kb|mb|gb|tb|kib|mib|gib|tib)?$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private fun parseSafeHttpUri(url: String, httpsOnly: Boolean): URI? {
+        if (url.isEmpty() || url.trim() != url || url.any { it.isISOControl() }) return null
+        val uri = try {
+            URI(url)
+        } catch (_: Exception) {
+            return null
+        }
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+        val schemeOk = if (httpsOnly) scheme == "https" else (scheme == "http" || scheme == "https")
+        if (!schemeOk || uri.host.isNullOrBlank() || uri.userInfo != null) return null
+        return uri
+    }
+
+    private fun isTrustedGifCdnHost(hostLower: String): Boolean {
+        return hostLower == "tenor.com" ||
+            hostLower.endsWith(".tenor.com") ||
+            hostLower == "giphy.com" ||
+            hostLower.endsWith(".giphy.com") ||
+            hostLower == "twimg.com" ||
+            hostLower.endsWith(".twimg.com")
+    }
+
+    fun isTrustedGifCdnUrl(candidate: String): Boolean {
+        val uri = parseSafeHttpUri(candidate, httpsOnly = true) ?: return false
+        if (uri.port != -1) return false
+        val path = uri.path?.lowercase(Locale.ROOT) ?: return false
+        if (!path.endsWith(".gif")) return false
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return false
+        return isTrustedGifCdnHost(host)
+    }
 
     fun isDirectGifUrl(url: String): Boolean {
-        val path = try {
-            URI(url).path?.lowercase(Locale.ROOT)
-        } catch (_: Exception) {
-            null
-        } ?: return false
+        val path = parseSafeHttpUri(url, httpsOnly = false)?.path?.lowercase(Locale.ROOT)
+            ?: return false
         return path.endsWith(".gif")
     }
 
     fun isGifPageHost(url: String): Boolean {
-        val host = try {
-            URI(url).host?.lowercase(Locale.ROOT)
-        } catch (_: Exception) {
-            null
-        } ?: return false
+        val host = parseSafeHttpUri(url, httpsOnly = false)?.host?.lowercase(Locale.ROOT)
+            ?: return false
         return host == "tenor.com" ||
             host.endsWith(".tenor.com") ||
             host == "giphy.com" ||
@@ -98,7 +182,9 @@ object YtDlpConfigBuilder {
 
     fun extractGifUrlFromHtml(html: String): String? {
         val regex = Regex("""https://[^"'<>\s\\]+?\.gif(?:\?[^"'<>\s\\]*)?""", RegexOption.IGNORE_CASE)
-        return regex.find(html)?.value
+        return regex.findAll(html)
+            .map { it.value }
+            .firstOrNull { isTrustedGifCdnUrl(it) }
     }
 
     fun isTwitterGifUrl(url: String): Boolean {
@@ -226,6 +312,204 @@ object YtDlpConfigBuilder {
         return out
     }
 
+    private fun hasUnparenthesizedColon(text: String): Boolean {
+        var depth = 0
+        var i = 0
+        while (i < text.length) {
+            if (text[i] == '%' && i + 1 < text.length && text[i + 1] == '(') {
+                depth += 1
+                i += 2
+                continue
+            }
+            when (text[i]) {
+                '(' -> if (depth > 0) depth += 1
+                ')' -> if (depth > 0) depth -= 1
+                ':' -> if (depth == 0) return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    fun validateOutputTemplate(raw: String): String? {
+        if (raw.any { it.isISOControl() }) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}la plantilla de nombre de archivo contiene caracteres de control no permitidos.",
+            )
+        }
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed == "." || trimmed == ".." || trimmed.startsWith("-")) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}la plantilla de nombre de archivo no puede empezar con '-' ni ser una ruta especial.",
+            )
+        }
+        if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..")) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}la plantilla de nombre de archivo no puede incluir subcarpetas ni '..'.",
+            )
+        }
+        if (
+            trimmed.length >= 2 &&
+            (trimmed[0] in 'a'..'z' || trimmed[0] in 'A'..'Z') &&
+            trimmed[1] == ':'
+        ) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}la plantilla de nombre de archivo no puede ser una ruta absoluta.",
+            )
+        }
+        if (hasUnparenthesizedColon(trimmed)) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}la plantilla de nombre de archivo no puede incluir ':' fuera de campos %(...)s.",
+            )
+        }
+        return trimmed
+    }
+
+    fun validateRateLimit(raw: String): String? {
+        if (raw.any { it.isISOControl() }) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}el límite de velocidad no tiene un formato válido (ej.: 500K o 4.2M).",
+            )
+        }
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("-") || trimmed.any { it.isWhitespace() }) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}el límite de velocidad no tiene un formato válido (ej.: 500K o 4.2M).",
+            )
+        }
+        val match = RATE_LIMIT_REGEX.matchEntire(trimmed)
+            ?: throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}el límite de velocidad no tiene un formato válido (ej.: 500K o 4.2M).",
+            )
+        val numeric = match.groupValues[1].toDoubleOrNull()
+        if (numeric == null || !numeric.isFinite() || numeric <= 0.0) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}el límite de velocidad no tiene un formato válido (ej.: 500K o 4.2M).",
+            )
+        }
+        return trimmed
+    }
+
+    fun validateSubtitleLangs(raw: String): String? {
+        if (raw.any { it.isISOControl() }) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}los idiomas de subtítulos no tienen un formato válido (ej.: es,en).",
+            )
+        }
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("-") || trimmed.any { it.isWhitespace() }) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}los idiomas de subtítulos no tienen un formato válido (ej.: es,en).",
+            )
+        }
+        val parts = trimmed.split(',')
+        for (part in parts) {
+            val valid = part.isNotEmpty() && part.all { ch ->
+                ch in 'a'..'z' ||
+                    ch in 'A'..'Z' ||
+                    ch in '0'..'9' ||
+                    ch == '_' ||
+                    ch == '-' ||
+                    ch == '.' ||
+                    ch == '*'
+            }
+            if (!valid) {
+                throw IllegalArgumentException(
+                    "${CONFIG_REJECTED_PREFIX}los idiomas de subtítulos contienen caracteres no permitidos (ej.: es,en).",
+                )
+            }
+        }
+        return trimmed
+    }
+
+    fun validateCookiesFilePath(raw: String?): String? {
+        if (raw == null) return null
+        if (raw.any { it.isISOControl() }) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}la ruta del archivo de cookies no es válida.",
+            )
+        }
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("-")) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}la ruta del archivo de cookies no es válida.",
+            )
+        }
+        return trimmed
+    }
+
+    private fun findBlockedExtraArg(token: String): String? {
+        if (token == "--") return "--"
+        if (token == "-") return "-"
+        if (token.startsWith("--")) {
+            val flagName = token.substringBefore('=').lowercase(Locale.ROOT)
+            for ((full, minPrefix) in BLOCKED_EXTRA_LONG_FLAGS) {
+                if (flagName == full || (flagName.startsWith(minPrefix) && full.startsWith(flagName))) {
+                    return full
+                }
+            }
+            return null
+        }
+        if (token.startsWith("-")) {
+            val shortBody = token.substring(1)
+            for (ch in shortBody) {
+                if (ch == '=') break
+                if (ch in BLOCKED_EXTRA_SHORT_FLAGS) return "-$ch"
+                if (ch in VALUE_TAKING_SHORT_FLAGS) break
+            }
+        }
+        return null
+    }
+
+    fun validateExtraArgs(raw: String): List<String> {
+        if (raw.any { it.isISOControl() && it != '\t' && it != ' ' }) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}los argumentos extra contienen caracteres de control no permitidos.",
+            )
+        }
+        val tokens = splitShellArgs(raw)
+        val first = tokens.firstOrNull()
+        if (first != null && !first.startsWith("-")) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}los argumentos extra deben comenzar con una opción válida (ej.: --no-mtime).",
+            )
+        }
+        for (token in tokens) {
+            val blocked = findBlockedExtraArg(token)
+            if (blocked != null) {
+                throw IllegalArgumentException(
+                    "${CONFIG_REJECTED_PREFIX}la opción '$blocked' no está permitida en los argumentos extra por seguridad.",
+                )
+            }
+        }
+        return tokens
+    }
+
+    private fun validateDownloadUrl(url: String) {
+        val parsed = parseSafeHttpUri(url, httpsOnly = false)
+            ?: throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}la URL de descarga no es válida.",
+            )
+        if (parsed.toString().startsWith("-")) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}la URL de descarga no es válida.",
+            )
+        }
+    }
+
+    private fun validateWorkDirPath(workDirPath: String): String {
+        if (workDirPath.isBlank() || workDirPath.any { it.isISOControl() }) {
+            throw IllegalArgumentException(
+                "${CONFIG_REJECTED_PREFIX}la carpeta temporal de trabajo no es válida.",
+            )
+        }
+        return workDirPath
+    }
+
     fun buildOptions(
         url: String,
         config: DownloadConfig,
@@ -233,15 +517,27 @@ object YtDlpConfigBuilder {
         cookiesFilePath: String? = null,
         overridePlaylistItem: Int? = null,
     ): List<Pair<String, String?>> {
+        validateDownloadUrl(url)
+        val safeWorkDir = validateWorkDirPath(workDirPath)
+        val safeTemplate = validateOutputTemplate(config.outputTemplate)
+        val extraArgs = validateExtraArgs(config.extraArgs)
+        val safeSubtitleLangs = if (config.downloadSubtitles) {
+            validateSubtitleLangs(config.subtitleLangs)
+        } else {
+            null
+        }
+        val safeRateLimit = validateRateLimit(config.rateLimit)
+        val safeCookiesPath = validateCookiesFilePath(cookiesFilePath)
+
         val options = mutableListOf<Pair<String, String?>>()
 
-        options.add("-P" to workDirPath)
-        val template = config.outputTemplate.trim()
-        if (template.isNotEmpty()) {
-            options.add("-o" to template)
+        // Always use explicit `home:` prefix on `-P` so paths containing `:` or leading `-`
+        // can never be misinterpreted by yt-dlp as a `-P TYPE:PATH` prefix or CLI flag.
+        options.add("-P" to "home:$safeWorkDir")
+        if (safeTemplate != null) {
+            options.add("-o" to safeTemplate)
         }
 
-        val extraArgs = splitShellArgs(config.extraArgs)
         val hasCustomFormatSort = extraArgs.any {
             it == "-S" ||
                 it.startsWith("-S=") ||
@@ -330,9 +626,8 @@ object YtDlpConfigBuilder {
         if (config.downloadSubtitles) {
             options.add("--write-subs" to null)
             options.add("--write-auto-subs" to null)
-            val langs = config.subtitleLangs.trim()
-            if (langs.isNotEmpty()) {
-                options.add("--sub-langs" to langs)
+            if (safeSubtitleLangs != null) {
+                options.add("--sub-langs" to safeSubtitleLangs)
             }
         }
 
@@ -355,9 +650,8 @@ object YtDlpConfigBuilder {
             options.add("--sponsorblock-remove" to "sponsor")
         }
 
-        val rate = config.rateLimit.trim()
-        if (rate.isNotEmpty()) {
-            options.add("--limit-rate" to rate)
+        if (safeRateLimit != null) {
+            options.add("--limit-rate" to safeRateLimit)
         }
 
         val hasCustomTrim = extraArgs.any {
@@ -367,11 +661,8 @@ object YtDlpConfigBuilder {
             options.add("--trim-filenames" to "180")
         }
 
-        val hasCustomCookies = extraArgs.any {
-            it == "--cookies" || it.startsWith("--cookies=")
-        }
-        if (!cookiesFilePath.isNullOrBlank() && !hasCustomCookies) {
-            options.add("--cookies" to cookiesFilePath)
+        if (safeCookiesPath != null) {
+            options.add("--cookies" to safeCookiesPath)
         }
 
         var index = 0
@@ -401,8 +692,9 @@ object YtDlpConfigBuilder {
         cookiesFilePath: String? = null,
         overridePlaylistItem: Int? = null,
     ): YoutubeDLRequest {
+        val builtOptions = buildOptions(url, config, workDirPath, cookiesFilePath, overridePlaylistItem)
         val request = YoutubeDLRequest(url)
-        for ((flag, value) in buildOptions(url, config, workDirPath, cookiesFilePath, overridePlaylistItem)) {
+        for ((flag, value) in builtOptions) {
             if (value != null) {
                 request.addOption(flag, value)
             } else {
@@ -413,6 +705,11 @@ object YtDlpConfigBuilder {
     }
 
     fun classifyDownloadError(logs: List<String>): String {
+        val configError = logs.firstOrNull { it.trim().startsWith(CONFIG_REJECTED_PREFIX) }?.trim()
+        if (configError != null) {
+            return configError
+        }
+
         val joined = logs.joinToString("\n").lowercase(Locale.ROOT)
         if (joined.isBlank()) {
             return "No se pudo completar la descarga. Abrí el registro para ver el detalle."

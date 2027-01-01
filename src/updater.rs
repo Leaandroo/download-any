@@ -2,16 +2,23 @@ use crate::utils::{hidden_command, remove_stale_old_for};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use url::Url;
 
 const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/Leaandroo/download-any/releases/latest";
 const GITHUB_RELEASES_FALLBACK_URL: &str =
     "https://github.com/Leaandroo/download-any/releases/latest";
+const GITHUB_REPO_RELEASES_PATH_PREFIX: &str = "/leaandroo/download-any/releases";
+const LINUX_DELETED_EXE_SUFFIX: &str = " (deleted)";
+
+static STARTUP_EXE_PATH: OnceLock<PathBuf> = OnceLock::new();
+static UPDATED_EXE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppUpdateOutcome {
@@ -31,8 +38,37 @@ struct ReleaseAssetUrls {
     sha256sums_url: String,
 }
 
-fn curl_command() -> Command {
-    let mut cmd = hidden_command("curl");
+const CURL_TEXT_MAX_FILESIZE: &str = "10485760"; // 10 MiB for release JSON / SHA256SUMS.txt
+const CURL_BINARY_MAX_FILESIZE: &str = "314572800"; // 300 MiB upper bound for self-update binary
+
+/// Resolves the `curl` executable safely, avoiding Windows CWD binary planting
+/// by preferring `%SystemRoot%\System32\curl.exe`.
+pub(crate) fn resolve_curl_program() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let sys_root = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("WINDIR").filter(|v| !v.is_empty()));
+        if let Some(root) = sys_root {
+            let candidate = PathBuf::from(root).join("System32").join("curl.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        let fallback = PathBuf::from(r"C:\Windows\System32\curl.exe");
+        if fallback.is_file() {
+            return fallback;
+        }
+        PathBuf::from("curl.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("curl")
+    }
+}
+
+pub(crate) fn curl_command() -> Command {
+    let mut cmd = hidden_command(resolve_curl_program());
     cmd.stdin(Stdio::null());
     cmd
 }
@@ -58,24 +94,106 @@ fn validate_https_url(raw: &str) -> Result<()> {
     Ok(())
 }
 
-fn sanitize_github_release_url(raw: Option<&str>) -> String {
-    let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return GITHUB_RELEASES_FALLBACK_URL.to_string();
+/// Strictly validates that `url` points to a trusted GitHub Releases page for this repository.
+///
+/// Only accepts `https://` (case-insensitive) URLs with host `github.com` (optional `:443` port),
+/// no userinfo (`@`), no backslashes, no whitespace or control characters, and a normalized path
+/// under `/Leaandroo/download-any/releases` (case-insensitive on owner/repo).
+pub(crate) fn validate_github_release_url(url: &str) -> std::result::Result<&str, String> {
+    if url.is_empty()
+        || url.trim() != url
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("La URL de actualización está vacía o contiene caracteres inválidos.".to_string());
+    }
+
+    if url.contains('\\') {
+        return Err("La URL de actualización contiene barras invertidas no permitidas.".to_string());
+    }
+
+    let Some(scheme_prefix) = url.get(..8) else {
+        return Err("La URL de actualización debe comenzar con https://.".to_string());
     };
-    if validate_https_url(candidate).is_err() {
-        return GITHUB_RELEASES_FALLBACK_URL.to_string();
+    if !scheme_prefix.eq_ignore_ascii_case("https://") {
+        return Err("Solo se permiten URLs HTTPS oficiales de GitHub.".to_string());
     }
-    match Url::parse(candidate) {
-        Ok(parsed)
-            if parsed.port().is_none()
-                && parsed
-                    .host_str()
-                    .is_some_and(|host| host.eq_ignore_ascii_case("github.com")) =>
-        {
-            candidate.to_string()
-        }
-        _ => GITHUB_RELEASES_FALLBACK_URL.to_string(),
+
+    let after_scheme = &url[8..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let raw_authority = &after_scheme[..authority_end];
+    if raw_authority.is_empty() || raw_authority.contains('@') {
+        return Err(
+            "La URL de actualización contiene una autoridad inválida o credenciales incrustadas."
+                .to_string(),
+        );
     }
+    if !raw_authority.eq_ignore_ascii_case("github.com")
+        && !raw_authority.eq_ignore_ascii_case("github.com:443")
+    {
+        return Err(
+            "La URL de actualización debe apuntar exactamente a github.com (puerto estándar HTTPS)."
+                .to_string(),
+        );
+    }
+
+    let raw_rest = &after_scheme[authority_end..];
+    let raw_path_end = raw_rest.find(['?', '#']).unwrap_or(raw_rest.len());
+    let raw_path = &raw_rest[..raw_path_end];
+    let lower_raw_path = raw_path.to_ascii_lowercase();
+    if lower_raw_path.contains("%2f")
+        || lower_raw_path.contains("%5c")
+        || lower_raw_path.contains("%2e")
+    {
+        return Err(
+            "La ruta de la URL de actualización contiene secuencias codificadas no permitidas."
+                .to_string(),
+        );
+    }
+    if raw_path.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err(
+            "La ruta de la URL de actualización no puede contener segmentos relativos.".to_string(),
+        );
+    }
+
+    let parsed = Url::parse(url)
+        .map_err(|_| "La URL de actualización tiene un formato inválido.".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("Solo se permiten URLs HTTPS oficiales de GitHub.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Se rechazó una URL de actualización con credenciales incrustadas.".to_string());
+    }
+    if parsed.port().is_some() {
+        return Err("La URL de actualización utiliza un puerto no estándar.".to_string());
+    }
+    if !parsed
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("github.com"))
+    {
+        return Err("La URL de actualización no corresponde a github.com.".to_string());
+    }
+
+    let normalized_path = parsed.path().to_ascii_lowercase();
+    let is_repo_releases_path = normalized_path == GITHUB_REPO_RELEASES_PATH_PREFIX
+        || normalized_path
+            .strip_prefix(GITHUB_REPO_RELEASES_PATH_PREFIX)
+            .is_some_and(|rest| rest.starts_with('/'));
+    if !is_repo_releases_path {
+        return Err(
+            "La URL de actualización no pertenece a las releases oficiales de Download Any en GitHub."
+                .to_string(),
+        );
+    }
+
+    Ok(url)
+}
+
+fn sanitize_github_release_url(raw: Option<&str>) -> String {
+    raw.and_then(|candidate| validate_github_release_url(candidate).ok())
+        .unwrap_or(GITHUB_RELEASES_FALLBACK_URL)
+        .to_string()
 }
 
 fn resolve_release_download_urls(
@@ -146,9 +264,125 @@ fn resolve_release_download_urls(
     }))
 }
 
+fn current_exe_canonical() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    #[cfg(unix)]
+    {
+        Some(fs::canonicalize(&exe).unwrap_or(exe))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(exe)
+    }
+}
+
+fn strip_deleted_suffix_from_os_str(file_name: &OsStr) -> Option<OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let stripped = file_name
+            .as_bytes()
+            .strip_suffix(LINUX_DELETED_EXE_SUFFIX.as_bytes())?;
+        if stripped.is_empty() {
+            return None;
+        }
+        Some(OsStr::from_bytes(stripped).to_os_string())
+    }
+    #[cfg(not(unix))]
+    {
+        let stripped = file_name.to_str()?.strip_suffix(LINUX_DELETED_EXE_SUFFIX)?;
+        if stripped.is_empty() {
+            return None;
+        }
+        Some(OsString::from(stripped))
+    }
+}
+
+/// Defense-in-depth cleanup for Linux `/proc/self/exe` paths that end with `" (deleted)"`
+/// after the running binary has been unlinked or atomically replaced via `rename()`.
+///
+/// If `path` itself exists as a file on disk (e.g., a binary literally named `app (deleted)`),
+/// it is preserved unchanged. Otherwise, when the file name ends with `" (deleted)"` and the
+/// stripped path exists as a file on disk, returns the stripped path.
+fn strip_linux_deleted_suffix(path: &Path) -> PathBuf {
+    if path.is_file() {
+        return path.to_path_buf();
+    }
+
+    let Some(file_name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let Some(stripped_name) = strip_deleted_suffix_from_os_str(file_name) else {
+        return path.to_path_buf();
+    };
+
+    let candidate = path.with_file_name(stripped_name);
+    if candidate.is_file() {
+        candidate
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Resolves the executable path to launch on restart or target during self-update.
+///
+/// Priority:
+/// 1. Path captured immediately before replacing the binary during an in-place update.
+/// 2. Canonical path captured at application startup.
+/// 3. Fallback `current_exe` path (cleaning a Linux `" (deleted)"` suffix when the stripped
+///    binary exists on disk and the original path does not).
+fn resolve_restart_exe_path(
+    updated_exe: Option<&Path>,
+    startup_exe: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    updated_exe
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| startup_exe.filter(|p| !p.as_os_str().is_empty()))
+        .or_else(|| current_exe.filter(|p| !p.as_os_str().is_empty()))
+        .map(strip_linux_deleted_suffix)
+}
+
+/// Captures the executable's canonical path at startup before any self-update replacement
+/// can cause Linux `/proc/self/exe` to report a `" (deleted)"` suffix.
+pub fn capture_startup_exe_path() {
+    if let Some(exe) = current_exe_canonical() {
+        let _ = STARTUP_EXE_PATH.set(strip_linux_deleted_suffix(&exe));
+    }
+}
+
+pub(crate) fn startup_exe_path() -> Option<&'static Path> {
+    STARTUP_EXE_PATH
+        .get()
+        .map(PathBuf::as_path)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+fn record_updated_exe_path(path: PathBuf) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    let mut guard = UPDATED_EXE_PATH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(path);
+}
+
+fn updated_exe_path() -> Option<PathBuf> {
+    let guard = UPDATED_EXE_PATH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.clone().filter(|p| !p.as_os_str().is_empty())
+}
+
 /// Removes a stale `<current_exe>.old` left behind after a Windows self-replacement.
 pub fn cleanup_stale_old_exe() {
-    if let Ok(exe) = std::env::current_exe() {
+    let exe = resolve_restart_exe_path(
+        updated_exe_path().as_deref(),
+        startup_exe_path(),
+        std::env::current_exe().ok().as_deref(),
+    );
+    if let Some(exe) = exe {
         remove_stale_old_for(&exe);
     }
 }
@@ -237,33 +471,54 @@ pub fn expected_asset_name() -> Option<&'static str> {
     }
 }
 
+fn build_fetch_text_curl_args(
+    url_str: &str,
+    accept_github_json: bool,
+    connect_timeout_secs: &str,
+    max_time_secs: &str,
+) -> Result<Vec<String>> {
+    validate_https_url(url_str)?;
+
+    let mut args = vec![
+        "-fsSL".to_string(),
+        "--proto".to_string(),
+        "=https".to_string(),
+        "--proto-redir".to_string(),
+        "=https".to_string(),
+        "--globoff".to_string(),
+        "--max-filesize".to_string(),
+        CURL_TEXT_MAX_FILESIZE.to_string(),
+        "--connect-timeout".to_string(),
+        connect_timeout_secs.to_string(),
+        "--max-time".to_string(),
+        max_time_secs.to_string(),
+        "-H".to_string(),
+        "User-Agent: download-any".to_string(),
+    ];
+    if accept_github_json {
+        args.push("-H".to_string());
+        args.push("Accept: application/vnd.github+json".to_string());
+    }
+    args.push("--".to_string());
+    args.push(url_str.to_string());
+    Ok(args)
+}
+
 fn fetch_text_with_curl_timeout(
     url_str: &str,
     accept_github_json: bool,
     connect_timeout_secs: &str,
     max_time_secs: &str,
 ) -> Result<String> {
-    validate_https_url(url_str)?;
+    let args = build_fetch_text_curl_args(
+        url_str,
+        accept_github_json,
+        connect_timeout_secs,
+        max_time_secs,
+    )?;
 
     let mut cmd = curl_command();
-    cmd.args([
-        "-fsSL",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--globoff",
-        "--connect-timeout",
-        connect_timeout_secs,
-        "--max-time",
-        max_time_secs,
-        "-H",
-        "User-Agent: download-any",
-    ]);
-    if accept_github_json {
-        cmd.args(["-H", "Accept: application/vnd.github+json"]);
-    }
-    cmd.arg("--").arg(url_str);
+    cmd.args(&args);
 
     let output = cmd
         .output()
@@ -312,28 +567,36 @@ pub fn check_app_update_available() -> Option<String> {
     }
 }
 
-fn download_file_with_curl(url_str: &str, dest: &Path) -> Result<()> {
+fn build_download_file_curl_args(url_str: &str, dest: &Path) -> Result<Vec<OsString>> {
     validate_https_url(url_str)?;
 
+    Ok(vec![
+        OsString::from("-fsSL"),
+        OsString::from("--proto"),
+        OsString::from("=https"),
+        OsString::from("--proto-redir"),
+        OsString::from("=https"),
+        OsString::from("--globoff"),
+        OsString::from("--max-filesize"),
+        OsString::from(CURL_BINARY_MAX_FILESIZE),
+        OsString::from("--connect-timeout"),
+        OsString::from("15"),
+        OsString::from("--max-time"),
+        OsString::from("180"),
+        OsString::from("-H"),
+        OsString::from("User-Agent: download-any"),
+        OsString::from("-o"),
+        dest.as_os_str().to_os_string(),
+        OsString::from("--"),
+        OsString::from(url_str),
+    ])
+}
+
+fn download_file_with_curl(url_str: &str, dest: &Path) -> Result<()> {
+    let args = build_download_file_curl_args(url_str, dest)?;
+
     let output = curl_command()
-        .args([
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--globoff",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "180",
-            "-H",
-            "User-Agent: download-any",
-            "-o",
-        ])
-        .arg(dest)
-        .arg("--")
-        .arg(url_str)
+        .args(&args)
         .output()
         .context("No se pudo ejecutar curl para descargar la actualización")?;
 
@@ -440,8 +703,12 @@ pub fn check_and_apply_app_update(on_log: &mut impl FnMut(String)) -> Result<App
         });
     };
 
-    let current_exe =
-        std::env::current_exe().context("No se pudo localizar el ejecutable actual")?;
+    let current_exe = resolve_restart_exe_path(
+        updated_exe_path().as_deref(),
+        startup_exe_path(),
+        current_exe_canonical().as_deref(),
+    )
+    .context("No se pudo localizar el ejecutable actual")?;
     let exe_dir = current_exe
         .parent()
         .context("No se pudo determinar la carpeta del ejecutable actual")?;
@@ -530,6 +797,10 @@ pub fn check_and_apply_app_update(on_log: &mut impl FnMut(String)) -> Result<App
         }
     }
 
+    // Record the pre-replacement path so `restart_current_app()` launches the newly
+    // installed binary instead of Linux's stale `/proc/self/exe` (`... (deleted)`).
+    record_updated_exe_path(current_exe);
+
     on_log(format!("Download Any actualizado a {tag_name}."));
     Ok(AppUpdateOutcome::Updated {
         version: tag_name.to_string(),
@@ -538,13 +809,24 @@ pub fn check_and_apply_app_update(on_log: &mut impl FnMut(String)) -> Result<App
 
 /// Spawns a fresh instance of the current executable detached so the caller can exit cleanly.
 pub fn restart_current_app() -> Result<()> {
-    let exe = std::env::current_exe().context("No se pudo localizar el ejecutable actual")?;
+    let exe = resolve_restart_exe_path(
+        updated_exe_path().as_deref(),
+        startup_exe_path(),
+        std::env::current_exe().ok().as_deref(),
+    )
+    .context("No se pudo localizar el ejecutable actual")?;
+
     Command::new(&exe)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context("No se pudo iniciar la nueva versión de la aplicación")?;
+        .with_context(|| {
+            format!(
+                "No se pudo iniciar la nueva versión de la aplicación ({})",
+                exe.display()
+            )
+        })?;
     Ok(())
 }
 
@@ -658,9 +940,91 @@ short_hash  download-any-broken
             GITHUB_RELEASES_FALLBACK_URL
         );
         assert_eq!(
+            sanitize_github_release_url(Some("https://github.com/attacker/repo/releases")),
+            GITHUB_RELEASES_FALLBACK_URL
+        );
+        assert_eq!(
             sanitize_github_release_url(None),
             GITHUB_RELEASES_FALLBACK_URL
         );
+    }
+
+    #[test]
+    fn validate_github_release_url_accepts_trusted_release_urls() {
+        let valid_urls = [
+            "https://github.com/Leaandroo/download-any/releases",
+            "https://github.com/Leaandroo/download-any/releases/",
+            "https://github.com/Leaandroo/download-any/releases/latest",
+            "https://github.com/Leaandroo/download-any/releases/tag/v0.6.0",
+            "HTTPS://GITHUB.COM/leaandroo/Download-Any/releases/tag/v1.2.3",
+            "https://github.com:443/Leaandroo/download-any/releases/latest",
+        ];
+
+        for url in valid_urls {
+            assert_eq!(
+                validate_github_release_url(url),
+                Ok(url),
+                "expected trusted release URL to pass: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_github_release_url_rejects_untrusted_schemes_hosts_paths_and_injections() {
+        let rejected_urls = [
+            // Forbidden schemes
+            "http://github.com/Leaandroo/download-any/releases/latest",
+            "file:///etc/passwd",
+            "file://C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+            "cmd:/c calc",
+            "ftp://github.com/Leaandroo/download-any/releases/latest",
+            // Deceptive hosts
+            "https://github.com.evil.com/Leaandroo/download-any/releases/latest",
+            "https://evil-github.com/Leaandroo/download-any/releases/latest",
+            "https://sub.github.com/Leaandroo/download-any/releases/latest",
+            "https://github.com./Leaandroo/download-any/releases/latest",
+            // Embedded userinfo / @
+            "https://github.com@evil.com/Leaandroo/download-any/releases/latest",
+            "https://user:pass@github.com/Leaandroo/download-any/releases/latest",
+            "https://@github.com/Leaandroo/download-any/releases/latest",
+            // Non-standard ports
+            "https://github.com:8443/Leaandroo/download-any/releases/latest",
+            "https://github.com:80/Leaandroo/download-any/releases/latest",
+            "https://github.com:/Leaandroo/download-any/releases/latest",
+            // Wrong GitHub repository or non-releases path / traversal
+            "https://github.com/attacker/repo/releases",
+            "https://github.com/attacker/download-any/releases/latest",
+            "https://github.com/Leaandroo/other-repo/releases/latest",
+            "https://github.com/Leaandroo/download-any",
+            "https://github.com/Leaandroo/download-any/issues",
+            "https://github.com/Leaandroo/download-any/releases-fake",
+            "https://github.com/Leaandroo/download-any/releases/../../attacker/repo/releases",
+            "https://github.com/Leaandroo/download-any/releases/%2e%2e/%2e%2e/attacker/repo/releases",
+            "https://github.com/Leaandroo/download-any/releases/%2f..%2fattacker",
+            // Backslashes, whitespace, and control chars
+            r"https://github.com\Leaandroo\download-any\releases",
+            r"https://github.com\@evil.com/Leaandroo/download-any/releases",
+            "https://github.com/Leaandroo/download-any/releases/latest\n",
+            "https://github.com/Leaandroo/download-any/releases/latest\r\n",
+            "https://github.com/Leaandroo/download-any/releases/tag/v1\0",
+            "https://github.com/Leaandroo/download-any/releases/tag/v1 2",
+            " https://github.com/Leaandroo/download-any/releases/latest",
+            "",
+            "   ",
+        ];
+
+        for bad in rejected_urls {
+            assert!(
+                validate_github_release_url(bad).is_err(),
+                "expected untrusted release URL to be rejected: {bad:?}"
+            );
+            assert_eq!(
+                sanitize_github_release_url(Some(bad)),
+                GITHUB_RELEASES_FALLBACK_URL,
+                "expected sanitize_github_release_url to fall back for: {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -784,5 +1148,195 @@ short_hash  download-any-broken
         )
         .expect("matching file should pass SHA-256 verification");
         assert_eq!(verified, expected_upper.to_ascii_lowercase());
+    }
+
+    #[test]
+    fn updater_curl_args_enforce_https_globoff_max_filesize_and_separator() {
+        let url = "https://api.github.com/repos/Leaandroo/download-any/releases/latest";
+        let text_args =
+            build_fetch_text_curl_args(url, true, "5", "8").expect("valid https url");
+        assert!(text_args.contains(&"--globoff".to_string()));
+        assert!(text_args.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(text_args.windows(2).any(|w| w == ["--proto-redir", "=https"]));
+        assert!(
+            text_args
+                .windows(2)
+                .any(|w| w == ["--max-filesize", CURL_TEXT_MAX_FILESIZE])
+        );
+        assert_eq!(text_args.get(text_args.len() - 2).map(String::as_str), Some("--"));
+        assert_eq!(text_args.last().map(String::as_str), Some(url));
+
+        let dl_url = "https://github.com/Leaandroo/download-any/releases/download/v0.6.0/download-any-windows-x86_64.exe";
+        let dl_args = build_download_file_curl_args(dl_url, Path::new("/tmp/update.tmp"))
+            .expect("valid https download url");
+        let dl_strings: Vec<String> = dl_args
+            .iter()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(dl_strings.contains(&"--globoff".to_string()));
+        assert!(dl_strings.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(dl_strings.windows(2).any(|w| w == ["--proto-redir", "=https"]));
+        assert!(
+            dl_strings
+                .windows(2)
+                .any(|w| w == ["--max-filesize", CURL_BINARY_MAX_FILESIZE])
+        );
+        assert_eq!(
+            dl_strings.get(dl_strings.len() - 2).map(String::as_str),
+            Some("--")
+        );
+        assert_eq!(dl_strings.last().map(String::as_str), Some(dl_url));
+
+        assert!(build_fetch_text_curl_args("http://example.com/a", false, "5", "8").is_err());
+        assert!(
+            build_download_file_curl_args("file:///etc/passwd", Path::new("/tmp/x")).is_err()
+        );
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn create(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "download-any-updater-dir-{label}-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("failed to create test temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolve_restart_exe_path_prioritizes_pre_replacement_over_deleted_current_exe() {
+        let pre_replacement = Path::new("/opt/download-any/download-any");
+        let startup = Path::new("/usr/local/bin/download-any");
+        let deleted_current = Path::new("/opt/download-any/download-any (deleted)");
+
+        assert_eq!(
+            resolve_restart_exe_path(
+                Some(pre_replacement),
+                Some(startup),
+                Some(deleted_current),
+            ),
+            Some(pre_replacement.to_path_buf())
+        );
+
+        // Even when startup_exe is absent, the pre-replacement path wins over `(deleted)`.
+        assert_eq!(
+            resolve_restart_exe_path(Some(pre_replacement), None, Some(deleted_current)),
+            Some(pre_replacement.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn resolve_restart_exe_path_falls_back_to_startup_path_without_updated_path() {
+        let startup = Path::new("/opt/download-any/download-any");
+        let deleted_current = Path::new("/opt/download-any/download-any (deleted)");
+
+        assert_eq!(
+            resolve_restart_exe_path(None, Some(startup), Some(deleted_current)),
+            Some(startup.to_path_buf())
+        );
+
+        // Empty updated path is ignored in favor of startup path.
+        assert_eq!(
+            resolve_restart_exe_path(Some(Path::new("")), Some(startup), Some(deleted_current)),
+            Some(startup.to_path_buf())
+        );
+
+        assert_eq!(resolve_restart_exe_path(None, None, None), None);
+    }
+
+    #[test]
+    fn strip_linux_deleted_suffix_recovers_replaced_binary_and_preserves_literal_name() {
+        let dir = TempDirGuard::create("deleted-suffix");
+        let real_bin = dir.0.join("download-any");
+        let deleted_reported = dir.0.join("download-any (deleted)");
+        fs::write(&real_bin, b"new-binary").expect("failed to create replacement binary");
+
+        // Defense-in-depth: `/.../download-any (deleted)` does not exist, while `/.../download-any`
+        // exists -> resolves cleanly to the replacement binary.
+        assert_eq!(strip_linux_deleted_suffix(&deleted_reported), real_bin);
+        assert_eq!(
+            resolve_restart_exe_path(None, None, Some(&deleted_reported)),
+            Some(real_bin.clone())
+        );
+
+        // If a binary literally named `download-any (deleted)` actually exists on disk, do NOT
+        // strip the suffix.
+        fs::write(&deleted_reported, b"literal-binary").expect("failed to create literal binary");
+        assert_eq!(
+            strip_linux_deleted_suffix(&deleted_reported),
+            deleted_reported
+        );
+        assert_eq!(
+            resolve_restart_exe_path(None, None, Some(&deleted_reported)),
+            Some(deleted_reported)
+        );
+
+        // If neither the `(deleted)` path nor the stripped path exists as a file, do not
+        // fabricate a stripped path.
+        let missing_deleted = dir.0.join("nonexistent (deleted)");
+        assert_eq!(strip_linux_deleted_suffix(&missing_deleted), missing_deleted);
+
+        // If the stripped path is a directory rather than a file, do not resolve to the directory.
+        let subdir = dir.0.join("folder-name");
+        fs::create_dir(&subdir).expect("failed to create subdir");
+        let subdir_deleted = dir.0.join("folder-name (deleted)");
+        assert_eq!(strip_linux_deleted_suffix(&subdir_deleted), subdir_deleted);
+    }
+
+    #[test]
+    fn resolve_restart_exe_path_preserves_spaces_and_unicode_paths() {
+        let dir = TempDirGuard::create("unicode-spaces");
+        let nested = dir.0.join("Mi Carpeta (deleted)").join("Descargas 日本語 🚀");
+        fs::create_dir_all(&nested).expect("failed to create unicode nested dir");
+
+        let unicode_bin = nested.join("Download Any versión 2");
+        fs::write(&unicode_bin, b"unicode-binary").expect("failed to write unicode binary");
+
+        // Valid path with spaces, Unicode, and `(deleted)` in a parent directory is preserved.
+        assert_eq!(
+            resolve_restart_exe_path(Some(&unicode_bin), None, None),
+            Some(unicode_bin.clone())
+        );
+        assert_eq!(
+            resolve_restart_exe_path(None, None, Some(&unicode_bin)),
+            Some(unicode_bin.clone())
+        );
+
+        // Defense-in-depth also handles Linux `(deleted)` appended to a spaced/Unicode filename.
+        let unicode_deleted = nested.join("Download Any versión 2 (deleted)");
+        assert_eq!(
+            resolve_restart_exe_path(None, None, Some(&unicode_deleted)),
+            Some(unicode_bin)
+        );
+    }
+
+    #[test]
+    fn resolve_curl_program_avoids_cwd_planting_on_windows() {
+        let program = resolve_curl_program();
+        #[cfg(windows)]
+        {
+            let lower = program.to_string_lossy().to_ascii_lowercase();
+            assert!(
+                program.is_absolute() && lower.ends_with(r"\system32\curl.exe"),
+                "expected System32\\curl.exe on Windows, got: {}",
+                program.display()
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(program, PathBuf::from("curl"));
+        }
     }
 }

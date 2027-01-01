@@ -1,6 +1,7 @@
 package io.github.leaandroo.downloadany
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
@@ -70,6 +71,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import io.github.leaandroo.downloadany.service.DownloadStatus
 import io.github.leaandroo.downloadany.service.SavedFileRef
 import io.github.leaandroo.downloadany.service.formatEta
@@ -94,6 +96,9 @@ import io.github.leaandroo.downloadany.ui.theme.SurfaceDark
 import io.github.leaandroo.downloadany.ui.theme.TextMuted
 import io.github.leaandroo.downloadany.ui.theme.TextPrimary
 import io.github.leaandroo.downloadany.ui.theme.TextSecondary
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
@@ -125,11 +130,16 @@ class MainActivity : ComponentActivity() {
         if (treeUri != null) {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
                 Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            val appContext = applicationContext
             runCatching {
-                contentResolver.takePersistableUriPermission(treeUri, flags)
+                appContext.contentResolver.takePersistableUriPermission(treeUri, flags)
             }
-            val label = resolveFolderLabel(treeUri)
-            viewModel.setOutputFolder(treeUri, label)
+            lifecycleScope.launch {
+                val label = withContext(Dispatchers.IO) {
+                    resolveFolderLabel(appContext, treeUri)
+                }
+                viewModel.setOutputFolder(treeUri, label)
+            }
         }
     }
 
@@ -470,17 +480,15 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         confirmButton = {
-                            if (isEngineRunning && !isStickerPhase && !videoTrimBusy) {
-                                TextButton(
-                                    onClick = { viewModel.cancelDownload() },
-                                ) {
-                                    Text(
-                                        text = "Cancelar",
-                                        color = TextMuted,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 13.sp,
-                                    )
-                                }
+                            TextButton(
+                                onClick = { viewModel.cancelActiveOperation() },
+                            ) {
+                                Text(
+                                    text = "Cancelar",
+                                    color = TextMuted,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 13.sp,
+                                )
                             }
                         },
                     )
@@ -985,9 +993,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun resolveFolderLabel(treeUri: Uri): String {
+    private fun resolveFolderLabel(appContext: Context, treeUri: Uri): String {
         val docName = runCatching {
-            DocumentFile.fromTreeUri(this, treeUri)?.name
+            DocumentFile.fromTreeUri(appContext, treeUri)?.name
         }.getOrNull()
         if (!docName.isNullOrBlank()) {
             return docName

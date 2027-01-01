@@ -19,6 +19,7 @@ import io.github.leaandroo.downloadany.core.DownloadMode
 import io.github.leaandroo.downloadany.core.VideoContainer
 import io.github.leaandroo.downloadany.core.VideoQuality
 import io.github.leaandroo.downloadany.core.YtDlpConfigBuilder
+import io.github.leaandroo.downloadany.stickers.ExclusiveOperationGate
 import io.github.leaandroo.downloadany.stickers.StickerConverter
 import io.github.leaandroo.downloadany.stickers.StickerPackStore
 import kotlinx.coroutines.CancellationException
@@ -26,7 +27,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -41,6 +44,7 @@ import java.net.URL
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 sealed class RuntimeState {
     data object Preparing : RuntimeState()
@@ -401,25 +405,99 @@ object DownloadEngine {
     private const val MAX_LOG_LINES = 400
     private const val YTDLP_LATEST_RELEASE_URL =
         "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
+    private const val OP_DOWNLOAD = "download"
+    private const val OP_UPDATE = "update"
+    private const val OP_STICKER_TRIM = "sticker_trim"
+
+    private class ActiveStickerTrim(
+        val token: ExclusiveOperationGate.Token,
+    ) {
+        private val cancelledFlag = AtomicBoolean(false)
+        private val cancelReasonRef = AtomicReference<String?>(null)
+        private val jobRef = AtomicReference<Job?>(null)
+
+        val isCancelled: Boolean
+            get() = cancelledFlag.get()
+
+        val cancelReason: String?
+            get() = cancelReasonRef.get()
+
+        fun attachJob(job: Job) {
+            jobRef.set(job)
+            if (cancelledFlag.get()) {
+                job.cancel()
+            }
+        }
+
+        fun cancel(reason: String? = null) {
+            if (!reason.isNullOrBlank()) {
+                cancelReasonRef.compareAndSet(null, reason)
+            }
+            cancelledFlag.set(true)
+            jobRef.get()?.cancel()
+        }
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow(DownloadEngineState())
     val state: StateFlow<DownloadEngineState> = _state.asStateFlow()
 
     private val runtimeInitInProgress = AtomicBoolean(false)
-    private val cancelled = AtomicBoolean(false)
+    private val sessionTracker = DownloadSessionTracker<Job>()
+    private val exclusiveGate = ExclusiveOperationGate()
+    private val activeStickerTrim = AtomicReference<ActiveStickerTrim?>(null)
 
-    @Volatile
-    private var currentProcessId: String? = null
+    internal fun hasActiveDownload(): Boolean = sessionTracker.hasRunningSession()
 
-    @Volatile
-    private var currentDownloadJob: Job? = null
+    fun hasActiveOperation(): Boolean =
+        exclusiveGate.isBusy || sessionTracker.hasRunningSession() || activeStickerTrim.get() != null
 
-    private fun markCancelled() {
+    private fun updateStateIfSessionCurrent(
+        session: DownloadSession<Job>,
+        markEnded: Boolean = false,
+        transform: (DownloadEngineState) -> DownloadEngineState,
+    ) {
+        if (markEnded) {
+            sessionTracker.markWorkEnded(session)
+        }
+        if (sessionTracker.isCurrent(session)) {
+            _state.update(transform)
+        }
+    }
+
+    private fun updateStateForSession(
+        session: DownloadSession<Job>?,
+        markEnded: Boolean = false,
+        transform: (DownloadEngineState) -> DownloadEngineState,
+    ) {
+        if (session != null) {
+            updateStateIfSessionCurrent(session, markEnded = markEnded, transform = transform)
+        } else {
+            _state.update(transform)
+        }
+    }
+
+    private fun markCancelled(session: DownloadSession<Job>) {
+        val message = session.cancelReason?.takeIf { it.isNotBlank() } ?: "Descarga cancelada."
+        updateStateIfSessionCurrent(session) {
+            it.copy(
+                isStickerConversion = false,
+                downloadStatus = DownloadStatus.Error(
+                    message = message,
+                    isCancelled = true,
+                ),
+            )
+        }
+    }
+
+    private fun markStickerTrimCancelled(trimExec: ActiveStickerTrim) {
+        if (activeStickerTrim.get() !== trimExec) return
+        val message = trimExec.cancelReason?.takeIf { it.isNotBlank() } ?: "Operación cancelada."
         _state.update {
             it.copy(
+                isStickerConversion = false,
                 downloadStatus = DownloadStatus.Error(
-                    message = "Descarga cancelada.",
+                    message = message,
                     isCancelled = true,
                 ),
             )
@@ -469,435 +547,462 @@ object DownloadEngine {
         downloadYoutubePlaylist: Boolean,
         asWhatsAppSticker: Boolean = false,
     ) {
-        if (_state.value.downloadStatus is DownloadStatus.Running) return
+        val gateToken = exclusiveGate.tryAcquire(OP_DOWNLOAD) ?: return
+        var launched = false
+        try {
+            when (val runtime = _state.value.runtimeState) {
+                is RuntimeState.Preparing -> {
+                    _state.update {
+                        it.copy(
+                            logs = emptyList(),
+                            downloadStatus = DownloadStatus.Error(
+                                "El motor de descargas todavía se está preparando. Esperá unos segundos.",
+                            ),
+                        )
+                    }
+                    return
+                }
 
-        when (val runtime = _state.value.runtimeState) {
-            is RuntimeState.Preparing -> {
+                is RuntimeState.Failed -> {
+                    _state.update {
+                        it.copy(
+                            logs = emptyList(),
+                            downloadStatus = DownloadStatus.Error(runtime.message),
+                        )
+                    }
+                    return
+                }
+
+                is RuntimeState.Ready -> Unit
+            }
+
+            val normalizedUrl = YtDlpConfigBuilder.normalizeUrl(rawUrl).getOrElse { err ->
                 _state.update {
                     it.copy(
                         logs = emptyList(),
                         downloadStatus = DownloadStatus.Error(
-                            "El motor de descargas todavía se está preparando. Esperá unos segundos.",
+                            err.message ?: "La URL no es válida.",
                         ),
                     )
                 }
                 return
             }
 
-            is RuntimeState.Failed -> {
-                _state.update {
-                    it.copy(
-                        logs = emptyList(),
-                        downloadStatus = DownloadStatus.Error(runtime.message),
-                    )
-                }
-                return
+            val appContext = context.applicationContext
+            val effectiveConfig = if (asWhatsAppSticker) {
+                config.copy(
+                    mode = DownloadMode.VideoAndAudio,
+                    quality = VideoQuality.P720,
+                    videoContainer = VideoContainer.Mp4,
+                    downloadSubtitles = false,
+                    embedSubtitles = false,
+                    embedThumbnail = false,
+                    embedMetadata = false,
+                    noPlaylist = true,
+                )
+            } else {
+                config.copy(noPlaylist = !downloadYoutubePlaylist)
             }
+            val processId = "dl-${UUID.randomUUID()}"
+            val session = sessionTracker.tryStartSession(processId) ?: return
 
-            is RuntimeState.Ready -> Unit
-        }
-
-        val normalizedUrl = YtDlpConfigBuilder.normalizeUrl(rawUrl).getOrElse { err ->
             _state.update {
                 it.copy(
-                    logs = emptyList(),
-                    downloadStatus = DownloadStatus.Error(
-                        err.message ?: "La URL no es válida.",
+                    downloadStatus = DownloadStatus.Running,
+                    progressPercent = 0f,
+                    progressEtaSeconds = -1L,
+                    progressLine = "Iniciando descarga...",
+                    currentStage = DownloadStage(
+                        title = "Preparando descarga",
+                        detail = "Iniciando...",
+                        isDeterminate = false,
                     ),
+                    playlistProgress = null,
+                    isStickerConversion = false,
+                    logs = emptyList(),
                 )
             }
-            return
-        }
 
-        val appContext = context.applicationContext
-        val effectiveConfig = if (asWhatsAppSticker) {
-            config.copy(
-                mode = DownloadMode.VideoAndAudio,
-                quality = VideoQuality.P720,
-                videoContainer = VideoContainer.Mp4,
-                downloadSubtitles = false,
-                embedSubtitles = false,
-                embedThumbnail = false,
-                embedMetadata = false,
-                noPlaylist = true,
-            )
-        } else {
-            config.copy(noPlaylist = !downloadYoutubePlaylist)
-        }
-        val processId = "dl-${UUID.randomUUID()}"
+            DownloadForegroundService.start(appContext)
 
-        cancelled.set(false)
-        currentProcessId = processId
+            val job = scope.launch {
+                val workDir = File(appContext.cacheDir, "download-work/${UUID.randomUUID()}")
+                try {
+                    if (!workDir.mkdirs() && !workDir.isDirectory) {
+                        throw IOException("No se pudo crear la carpeta temporal de descarga.")
+                    }
 
-        _state.update {
-            it.copy(
-                downloadStatus = DownloadStatus.Running,
-                progressPercent = 0f,
-                progressEtaSeconds = -1L,
-                progressLine = "Iniciando descarga...",
-                currentStage = DownloadStage(
-                    title = "Preparando descarga",
-                    detail = "Iniciando...",
-                    isDeterminate = false,
-                ),
-                playlistProgress = null,
-                isStickerConversion = false,
-                logs = emptyList(),
-            )
-        }
+                    updateStateIfSessionCurrent(session) {
+                        it.copy(
+                            currentStage = DownloadStage(
+                                title = "Analizando enlace",
+                                detail = "Verificando tipo de contenido...",
+                                isDeterminate = false,
+                            ),
+                            progressPercent = 0f,
+                            progressEtaSeconds = -1L,
+                        )
+                    }
 
-        DownloadForegroundService.start(appContext)
-
-        currentDownloadJob = scope.launch {
-            val workDir = File(appContext.cacheDir, "download-work/${UUID.randomUUID()}")
-            try {
-                if (!workDir.mkdirs() && !workDir.isDirectory) {
-                    throw IOException("No se pudo crear la carpeta temporal de descarga.")
-                }
-
-                _state.update {
-                    it.copy(
-                        currentStage = DownloadStage(
-                            title = "Analizando enlace",
-                            detail = "Verificando tipo de contenido...",
-                            isDeterminate = false,
-                        ),
-                        progressPercent = 0f,
-                        progressEtaSeconds = -1L,
-                    )
-                }
-
-                // Direct `.gif` URLs and Tenor/Giphy pages bypass yt-dlp (which rejects `image/gif`).
-                val directGifUrl = resolveDirectGifUrl(normalizedUrl)
-                if (directGifUrl != null) {
-                    if (cancelled.get()) throw CancellationException("Descarga cancelada.")
-                    downloadDirectGifIntoWorkDir(directGifUrl, workDir)
-                } else {
-                    val cookiesPath = CookiesManager.cookiesFilePath(appContext)
-                    val shouldAutoGif = !asWhatsAppSticker &&
-                        effectiveConfig.mode != DownloadMode.AudioOnly &&
-                        effectiveConfig.videoContainer != VideoContainer.Gif &&
-                        (
-                            YtDlpConfigBuilder.isTwitterGifUrl(normalizedUrl) ||
-                                (
-                                    DetectedPlatform.detect(normalizedUrl) == DetectedPlatform.Twitter &&
-                                        isTwitterGifByMetadata(normalizedUrl, cookiesPath, processId)
-                                    )
-                            )
-                    val downloadConfig = if (shouldAutoGif) {
-                        _state.update { current ->
-                            current.copy(
-                                logs = appendLog(
-                                    current.logs,
-                                    "GIF de Twitter detectado: se descargará automáticamente en formato .gif.",
-                                ),
-                            )
-                        }
-                        effectiveConfig.copy(videoContainer = VideoContainer.Gif)
+                    // Direct `.gif` URLs and Tenor/Giphy pages bypass yt-dlp (which rejects `image/gif`).
+                    val directGifUrl = resolveDirectGifUrl(normalizedUrl)
+                    if (directGifUrl != null) {
+                        if (session.isCancelled) throw CancellationException("Descarga cancelada.")
+                        downloadDirectGifIntoWorkDir(directGifUrl, workDir, session)
                     } else {
-                        effectiveConfig
-                    }
-
-                    if (cancelled.get()) throw CancellationException("Descarga cancelada.")
-
-                    val request = YtDlpConfigBuilder.buildYoutubeDLRequest(
-                        url = normalizedUrl,
-                        config = downloadConfig,
-                        workDirPath = workDir.absolutePath,
-                        cookiesFilePath = cookiesPath,
-                    )
-
-                    val isAudioOnlyDownload = downloadConfig.mode == DownloadMode.AudioOnly
-                    val detectedPlatform = DetectedPlatform.detect(normalizedUrl)
-                    val isYouTube = detectedPlatform == DetectedPlatform.YouTube
-                    val response = try {
-                        YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
-                            handleYtDlpProgressLine(progress, etaInSeconds, line, isAudioOnlyDownload)
-                        }
-                    } catch (firstErr: Throwable) {
-                        val combinedLogs = _state.value.logs.joinToString("\n").lowercase()
-                        val errText = (firstErr.message.orEmpty() + "\n" + combinedLogs).lowercase()
-                        val isAuthErr = errText.contains("sign in") ||
-                            errText.contains("age-restricted") ||
-                            errText.contains("private video") ||
-                            errText.contains("members-only") ||
-                            errText.contains("login required")
-                        val twitterMediaRetry = if (
-                            !cancelled.get() &&
-                            detectedPlatform == DetectedPlatform.Twitter &&
-                            errText.contains("is not a video")
-                        ) {
-                            YtDlpConfigBuilder.extractTwitterMediaIndex(normalizedUrl)
-                        } else {
-                            null
-                        }
-                        if (!cancelled.get() && isYouTube && errText.contains("http error 403") && !isAuthErr) {
-                            _state.update { current ->
+                        val cookiesPath = CookiesManager.cookiesFilePath(appContext)
+                        val shouldAutoGif = !asWhatsAppSticker &&
+                            effectiveConfig.mode != DownloadMode.AudioOnly &&
+                            effectiveConfig.videoContainer != VideoContainer.Gif &&
+                            (
+                                YtDlpConfigBuilder.isTwitterGifUrl(normalizedUrl) ||
+                                    (
+                                        DetectedPlatform.detect(normalizedUrl) == DetectedPlatform.Twitter &&
+                                            isTwitterGifByMetadata(normalizedUrl, cookiesPath, session)
+                                        )
+                                )
+                        val downloadConfig = if (shouldAutoGif) {
+                            updateStateIfSessionCurrent(session) { current ->
                                 current.copy(
-                                    progressPercent = 0f,
-                                    progressEtaSeconds = -1L,
-                                    currentStage = DownloadStage(
-                                        title = "Reintentando descarga",
-                                        detail = "YouTube rechazó la conexión, reintentando automáticamente...",
-                                        isDeterminate = false,
-                                    ),
                                     logs = appendLog(
                                         current.logs,
-                                        "YouTube devolvió HTTP 403; reintentando automáticamente con una extracción nueva...",
+                                        "GIF de Twitter detectado: se descargará automáticamente en formato .gif.",
                                     ),
                                 )
                             }
-                            delay(1_500L)
-                            if (cancelled.get()) throw CancellationException("Descarga cancelada.")
-                            val retryRequest = YtDlpConfigBuilder.buildYoutubeDLRequest(
+                            effectiveConfig.copy(videoContainer = VideoContainer.Gif)
+                        } else {
+                            effectiveConfig
+                        }
+
+                        if (session.isCancelled) throw CancellationException("Descarga cancelada.")
+
+                        val request = YtDlpConfigBuilder.buildYoutubeDLRequest(
+                            url = normalizedUrl,
+                            config = downloadConfig,
+                            workDirPath = workDir.absolutePath,
+                            cookiesFilePath = cookiesPath,
+                        )
+
+                        val isAudioOnlyDownload = downloadConfig.mode == DownloadMode.AudioOnly
+                        val detectedPlatform = DetectedPlatform.detect(normalizedUrl)
+                        val isYouTube = detectedPlatform == DetectedPlatform.YouTube
+                        val response = try {
+                            YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
+                                handleYtDlpProgressLine(session, progress, etaInSeconds, line, isAudioOnlyDownload)
+                            }
+                        } catch (firstErr: Throwable) {
+                            val combinedLogs = _state.value.logs.joinToString("\n").lowercase()
+                            val errText = (firstErr.message.orEmpty() + "\n" + combinedLogs).lowercase()
+                            val isAuthErr = errText.contains("sign in") ||
+                                errText.contains("age-restricted") ||
+                                errText.contains("private video") ||
+                                errText.contains("members-only") ||
+                                errText.contains("login required")
+                            val twitterMediaRetry = if (
+                                !session.isCancelled &&
+                                detectedPlatform == DetectedPlatform.Twitter &&
+                                errText.contains("is not a video")
+                            ) {
+                                YtDlpConfigBuilder.extractTwitterMediaIndex(normalizedUrl)
+                            } else {
+                                null
+                            }
+                            if (!session.isCancelled && isYouTube && errText.contains("http error 403") && !isAuthErr) {
+                                updateStateIfSessionCurrent(session) { current ->
+                                    current.copy(
+                                        progressPercent = 0f,
+                                        progressEtaSeconds = -1L,
+                                        currentStage = DownloadStage(
+                                            title = "Reintentando descarga",
+                                            detail = "YouTube rechazó la conexión, reintentando automáticamente...",
+                                            isDeterminate = false,
+                                        ),
+                                        logs = appendLog(
+                                            current.logs,
+                                            "YouTube devolvió HTTP 403; reintentando automáticamente con una extracción nueva...",
+                                        ),
+                                    )
+                                }
+                                delay(1_500L)
+                                if (session.isCancelled) throw CancellationException("Descarga cancelada.")
+                                val retryRequest = YtDlpConfigBuilder.buildYoutubeDLRequest(
+                                    url = normalizedUrl,
+                                    config = downloadConfig,
+                                    workDirPath = workDir.absolutePath,
+                                    cookiesFilePath = cookiesPath,
+                                ).apply {
+                                    addOption("--no-cache-dir")
+                                }
+                                YoutubeDL.getInstance().execute(retryRequest, processId) { progress, etaInSeconds, line ->
+                                    handleYtDlpProgressLine(session, progress, etaInSeconds, line, isAudioOnlyDownload)
+                                }
+                            } else if (twitterMediaRetry != null) {
+                                val (strippedUrl, mediaIdx) = twitterMediaRetry
+                                updateStateIfSessionCurrent(session) { current ->
+                                    current.copy(
+                                        progressPercent = 0f,
+                                        progressEtaSeconds = -1L,
+                                        currentStage = DownloadStage(
+                                            title = "Reintentando descarga",
+                                            detail = "Obteniendo el archivo #$mediaIdx de la publicación...",
+                                            isDeterminate = false,
+                                        ),
+                                        logs = appendLog(
+                                            current.logs,
+                                            "Reintentando publicación múltiple de Twitter seleccionando el elemento #$mediaIdx...",
+                                        ),
+                                    )
+                                }
+                                val retryRequest = YtDlpConfigBuilder.buildYoutubeDLRequest(
+                                    url = strippedUrl,
+                                    config = downloadConfig,
+                                    workDirPath = workDir.absolutePath,
+                                    cookiesFilePath = cookiesPath,
+                                    overridePlaylistItem = mediaIdx,
+                                )
+                                YoutubeDL.getInstance().execute(retryRequest, processId) { progress, etaInSeconds, line ->
+                                    handleYtDlpProgressLine(session, progress, etaInSeconds, line, isAudioOnlyDownload)
+                                }
+                            } else {
+                                throw firstErr
+                            }
+                        }
+
+                        if (session.isCancelled) {
+                            markCancelled(session)
+                            return@launch
+                        }
+
+                        if (response.exitCode != 0) {
+                            val stderrLines = response.err.orEmpty()
+                                .lineSequence()
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() }
+                                .toList()
+                            var finalLogs = _state.value.logs
+                            for (line in stderrLines) {
+                                if (finalLogs.lastOrNull() != line) {
+                                    finalLogs = appendLog(finalLogs, line)
+                                }
+                            }
+                            val savedLog = writeErrorLogFile(
+                                context = appContext,
+                                config = effectiveConfig,
                                 url = normalizedUrl,
-                                config = downloadConfig,
-                                workDirPath = workDir.absolutePath,
-                                cookiesFilePath = cookiesPath,
-                            ).apply {
-                                addOption("--no-cache-dir")
-                            }
-                            YoutubeDL.getInstance().execute(retryRequest, processId) { progress, etaInSeconds, line ->
-                                handleYtDlpProgressLine(progress, etaInSeconds, line, isAudioOnlyDownload)
-                            }
-                        } else if (twitterMediaRetry != null) {
-                            val (strippedUrl, mediaIdx) = twitterMediaRetry
-                            _state.update { current ->
+                                logs = finalLogs,
+                            )
+                            updateStateIfSessionCurrent(session, markEnded = true) { current ->
                                 current.copy(
-                                    progressPercent = 0f,
-                                    progressEtaSeconds = -1L,
-                                    currentStage = DownloadStage(
-                                        title = "Reintentando descarga",
-                                        detail = "Obteniendo el archivo #$mediaIdx de la publicación...",
-                                        isDeterminate = false,
-                                    ),
-                                    logs = appendLog(
-                                        current.logs,
-                                        "Reintentando publicación múltiple de Twitter seleccionando el elemento #$mediaIdx...",
+                                    logs = finalLogs,
+                                    downloadStatus = DownloadStatus.Error(
+                                        message = YtDlpConfigBuilder.classifyDownloadError(finalLogs),
+                                        errorLogSaved = savedLog,
                                     ),
                                 )
                             }
-                            val retryRequest = YtDlpConfigBuilder.buildYoutubeDLRequest(
-                                url = strippedUrl,
-                                config = downloadConfig,
-                                workDirPath = workDir.absolutePath,
-                                cookiesFilePath = cookiesPath,
-                                overridePlaylistItem = mediaIdx,
-                            )
-                            YoutubeDL.getInstance().execute(retryRequest, processId) { progress, etaInSeconds, line ->
-                                handleYtDlpProgressLine(progress, etaInSeconds, line, isAudioOnlyDownload)
-                            }
-                        } else {
-                            throw firstErr
+                            return@launch
                         }
                     }
 
-                    if (cancelled.get()) {
-                        markCancelled()
+                    if (session.isCancelled) {
+                        markCancelled(session)
                         return@launch
                     }
 
-                    if (response.exitCode != 0) {
-                        val stderrLines = response.err.orEmpty()
-                            .lineSequence()
-                            .map { it.trim() }
-                            .filter { it.isNotEmpty() }
-                            .toList()
-                        var finalLogs = _state.value.logs
-                        for (line in stderrLines) {
-                            if (finalLogs.lastOrNull() != line) {
-                                finalLogs = appendLog(finalLogs, line)
-                            }
-                        }
+                    val producedFiles = workDir.walkTopDown()
+                        .filter { it.isFile && !DownloadHistoryStore.isTempDownloadArtifact(it.name) }
+                        .toList()
+
+                    if (producedFiles.isEmpty()) {
                         val savedLog = writeErrorLogFile(
                             context = appContext,
                             config = effectiveConfig,
                             url = normalizedUrl,
-                            logs = finalLogs,
+                            logs = _state.value.logs,
                         )
-                        _state.update { current ->
-                            current.copy(
-                                logs = finalLogs,
+                        updateStateIfSessionCurrent(session, markEnded = true) {
+                            it.copy(
                                 downloadStatus = DownloadStatus.Error(
-                                    message = YtDlpConfigBuilder.classifyDownloadError(finalLogs),
+                                    message = "No se encontró ningún archivo descargado.",
                                     errorLogSaved = savedLog,
                                 ),
                             )
                         }
                         return@launch
                     }
-                }
 
-                if (cancelled.get()) {
-                    markCancelled()
-                    return@launch
-                }
-
-                val producedFiles = workDir.walkTopDown()
-                    .filter { it.isFile && !DownloadHistoryStore.isTempDownloadArtifact(it.name) }
-                    .toList()
-
-                if (producedFiles.isEmpty()) {
-                    val savedLog = writeErrorLogFile(
-                        context = appContext,
-                        config = effectiveConfig,
-                        url = normalizedUrl,
-                        logs = _state.value.logs,
-                    )
-                    _state.update {
-                        it.copy(
-                            downloadStatus = DownloadStatus.Error(
-                                message = "No se encontró ningún archivo descargado.",
-                                errorLogSaved = savedLog,
-                            ),
-                        )
-                    }
-                    return@launch
-                }
-
-                if (asWhatsAppSticker) {
-                    val sourceFile = producedFiles.first()
-                    _state.update {
-                        it.copy(
-                            progressPercent = 0f,
-                            progressEtaSeconds = -1L,
-                            currentStage = DownloadStage(
-                                title = "Creando sticker",
-                                detail = "Analizando duración del video...",
-                                isDeterminate = false,
-                            ),
-                        )
-                    }
-                    val durationMs = StickerConverter.probeDurationMs(sourceFile)
-                    if (durationMs > StickerConverter.TRIM_THRESHOLD_MS) {
-                        val stagingDir = File(appContext.cacheDir, "sticker-pending/${UUID.randomUUID()}")
-                        stagingDir.mkdirs()
-                        val stagedFile = File(stagingDir, sourceFile.name)
-                        sourceFile.copyTo(stagedFile, overwrite = true)
-                        _state.update {
+                    if (asWhatsAppSticker) {
+                        val sourceFile = producedFiles.first()
+                        updateStateIfSessionCurrent(session) {
                             it.copy(
                                 progressPercent = 0f,
                                 progressEtaSeconds = -1L,
-                                progressLine = "Elegí el tramo de hasta 10 segundos para el sticker.",
                                 currentStage = DownloadStage(
                                     title = "Creando sticker",
-                                    detail = "Elegí el tramo de hasta 10 segundos para el sticker.",
+                                    detail = "Analizando duración del video...",
                                     isDeterminate = false,
-                                ),
-                                downloadStatus = DownloadStatus.PendingStickerTrim(
-                                    sourceFilePath = stagedFile.absolutePath,
-                                    durationMs = durationMs,
                                 ),
                             )
                         }
+                        val durationMs = StickerConverter.probeDurationMs(sourceFile)
+                        if (durationMs > StickerConverter.TRIM_THRESHOLD_MS) {
+                            val stagingDir = File(appContext.cacheDir, "sticker-pending/${UUID.randomUUID()}")
+                            stagingDir.mkdirs()
+                            val stagedFile = File(stagingDir, sourceFile.name)
+                            sourceFile.copyTo(stagedFile, overwrite = true)
+                            updateStateIfSessionCurrent(session, markEnded = true) {
+                                it.copy(
+                                    progressPercent = 0f,
+                                    progressEtaSeconds = -1L,
+                                    progressLine = "Elegí el tramo de hasta 10 segundos para el sticker.",
+                                    currentStage = DownloadStage(
+                                        title = "Creando sticker",
+                                        detail = "Elegí el tramo de hasta 10 segundos para el sticker.",
+                                        isDeterminate = false,
+                                    ),
+                                    downloadStatus = DownloadStatus.PendingStickerTrim(
+                                        sourceFilePath = stagedFile.absolutePath,
+                                        durationMs = durationMs,
+                                    ),
+                                )
+                            }
+                            return@launch
+                        }
+
+                        convertAndStoreSticker(
+                            appContext = appContext,
+                            sourceFile = sourceFile,
+                            workDir = workDir,
+                            defaultErrorMessage = "No se pudo convertir el video en sticker para WhatsApp.",
+                            errorLogConfig = effectiveConfig,
+                            errorLogUrl = normalizedUrl,
+                            session = session,
+                            isCancelled = { session.isCancelled },
+                        )
                         return@launch
                     }
 
-                    convertAndStoreSticker(
-                        appContext = appContext,
-                        sourceFile = sourceFile,
-                        workDir = workDir,
-                        defaultErrorMessage = "No se pudo convertir el video en sticker para WhatsApp.",
-                        errorLogConfig = effectiveConfig,
-                        errorLogUrl = normalizedUrl,
-                    )
-                    return@launch
-                }
-
-                _state.update {
-                    it.copy(
-                        currentStage = DownloadStage(
-                            title = "Guardando archivo",
-                            detail = "Guardando en tu dispositivo...",
-                            isDeterminate = false,
-                        ),
-                        progressPercent = 0f,
-                        progressEtaSeconds = -1L,
-                    )
-                }
-
-                val savedFiles = exportDownloadedFiles(
-                    context = appContext,
-                    files = producedFiles,
-                    config = effectiveConfig,
-                )
-                val successMsg = if (savedFiles.size == 1) {
-                    "¡Descarga completada!"
-                } else {
-                    "¡Descarga completada! (${savedFiles.size} archivos guardados)"
-                }
-
-                _state.update {
-                    it.copy(
-                        progressPercent = 100f,
-                        progressEtaSeconds = 0L,
-                        downloadStatus = DownloadStatus.Success(
-                            message = successMsg,
-                            savedFiles = savedFiles,
-                        ),
-                    )
-                }
-            } catch (_: YoutubeDL.CanceledException) {
-                markCancelled()
-            } catch (_: CancellationException) {
-                markCancelled()
-            } catch (e: Exception) {
-                if (cancelled.get()) {
-                    markCancelled()
-                } else {
-                    val errText = e.stackTraceToString().trim()
-                    val shortErr = e.message?.trim().orEmpty()
-                    var updatedLogs = _state.value.logs
-                    if (shortErr.isNotEmpty()) {
-                        updatedLogs = appendLog(updatedLogs, shortErr)
+                    updateStateIfSessionCurrent(session) {
+                        it.copy(
+                            currentStage = DownloadStage(
+                                title = "Guardando archivo",
+                                detail = "Guardando en tu dispositivo...",
+                                isDeterminate = false,
+                            ),
+                            progressPercent = 0f,
+                            progressEtaSeconds = -1L,
+                        )
                     }
-                    val logPayload = if (errText.isNotEmpty()) {
-                        updatedLogs + errText
-                    } else {
-                        updatedLogs
-                    }
-                    val savedLog = writeErrorLogFile(
+
+                    val savedFiles = exportDownloadedFiles(
                         context = appContext,
+                        files = producedFiles,
                         config = effectiveConfig,
-                        url = normalizedUrl,
-                        logs = logPayload,
                     )
-                    _state.update { current ->
-                        current.copy(
-                            logs = updatedLogs,
-                            downloadStatus = DownloadStatus.Error(
-                                message = YtDlpConfigBuilder.classifyDownloadError(updatedLogs),
-                                errorLogSaved = savedLog,
+                    val successMsg = if (savedFiles.size == 1) {
+                        "¡Descarga completada!"
+                    } else {
+                        "¡Descarga completada! (${savedFiles.size} archivos guardados)"
+                    }
+
+                    updateStateIfSessionCurrent(session, markEnded = true) {
+                        it.copy(
+                            progressPercent = 100f,
+                            progressEtaSeconds = 0L,
+                            downloadStatus = DownloadStatus.Success(
+                                message = successMsg,
+                                savedFiles = savedFiles,
                             ),
                         )
                     }
+                } catch (_: YoutubeDL.CanceledException) {
+                    markCancelled(session)
+                } catch (_: CancellationException) {
+                    markCancelled(session)
+                } catch (e: Exception) {
+                    if (session.isCancelled) {
+                        markCancelled(session)
+                    } else {
+                        val errText = e.stackTraceToString().trim()
+                        val shortErr = e.message?.trim().orEmpty()
+                        var updatedLogs = _state.value.logs
+                        if (shortErr.isNotEmpty()) {
+                            updatedLogs = appendLog(updatedLogs, shortErr)
+                        }
+                        val logPayload = if (errText.isNotEmpty()) {
+                            updatedLogs + errText
+                        } else {
+                            updatedLogs
+                        }
+                        val savedLog = writeErrorLogFile(
+                            context = appContext,
+                            config = effectiveConfig,
+                            url = normalizedUrl,
+                            logs = logPayload,
+                        )
+                        updateStateIfSessionCurrent(session, markEnded = true) { current ->
+                            current.copy(
+                                logs = updatedLogs,
+                                downloadStatus = DownloadStatus.Error(
+                                    message = YtDlpConfigBuilder.classifyDownloadError(updatedLogs),
+                                    errorLogSaved = savedLog,
+                                ),
+                            )
+                        }
+                    }
+                } finally {
+                    sessionTracker.markWorkEnded(session)
+                    workDir.deleteRecursively()
+                    if (sessionTracker.finishSession(session)) {
+                        DownloadForegroundService.stop(appContext)
+                    }
+                    exclusiveGate.release(gateToken)
                 }
-            } finally {
-                currentProcessId = null
-                currentDownloadJob = null
-                workDir.deleteRecursively()
-                DownloadForegroundService.stop(appContext)
+            }
+            job.invokeOnCompletion {
+                if (sessionTracker.finishSession(session)) {
+                    DownloadForegroundService.stop(appContext)
+                }
+                exclusiveGate.release(gateToken)
+            }
+            launched = true
+            sessionTracker.attachJob(session, job) { it.cancel() }
+        } finally {
+            if (!launched) {
+                exclusiveGate.release(gateToken)
             }
         }
     }
 
-    fun cancelDownload() {
-        cancelled.set(true)
-        val pid = currentProcessId
-        if (pid != null) {
+    fun cancelDownload(reason: String? = null) {
+        cancelActiveOperation(reason)
+    }
+
+    fun cancelActiveOperation(reason: String? = null) {
+        val cancelledSession = sessionTracker.cancelActive(reason)
+        if (cancelledSession != null) {
+            markCancelled(cancelledSession.session)
+            val pid = cancelledSession.processId
             runCatching { YoutubeDL.getInstance().destroyProcessById(pid) }
             scope.launch {
                 repeat(6) {
                     delay(100L)
-                    if (currentProcessId != pid) return@launch
+                    if (!sessionTracker.isCurrent(cancelledSession.session)) return@launch
                     runCatching { YoutubeDL.getInstance().destroyProcessById(pid) }
                 }
             }
+            cancelledSession.job?.cancel()
         }
-        currentDownloadJob?.cancel()
+
+        val trimExec = activeStickerTrim.get()
+        if (trimExec != null) {
+            trimExec.cancel(reason)
+            markStickerTrimCancelled(trimExec)
+        }
     }
 
-    private fun convertAndStoreSticker(
+    private suspend fun convertAndStoreSticker(
         appContext: Context,
         sourceFile: File,
         workDir: File,
@@ -906,8 +1011,14 @@ object DownloadEngine {
         defaultErrorMessage: String,
         errorLogConfig: DownloadConfig? = null,
         errorLogUrl: String? = null,
+        session: DownloadSession<Job>? = null,
+        isCancelled: () -> Boolean = { false },
     ) {
-        _state.update {
+        currentCoroutineContext().ensureActive()
+        if (session?.isCancelled == true || isCancelled()) {
+            throw CancellationException("Operación cancelada.")
+        }
+        updateStateForSession(session) {
             it.copy(
                 downloadStatus = DownloadStatus.Running,
                 progressPercent = 0f,
@@ -927,8 +1038,9 @@ object DownloadEngine {
             workDir = workDir,
             startSeconds = startSeconds,
             requestedDurationSeconds = durationSeconds,
+            isCancelled = { session?.isCancelled == true || isCancelled() },
         ) { logLine ->
-            _state.update { current ->
+            updateStateForSession(session) { current ->
                 current.copy(
                     progressLine = logLine,
                     currentStage = DownloadStage(
@@ -940,6 +1052,7 @@ object DownloadEngine {
                 )
             }
         }.getOrElse { err ->
+            if (err is CancellationException) throw err
             val msg = err.message?.takeIf { it.isNotBlank() } ?: defaultErrorMessage
             val finalLogs = if (errorLogConfig != null && errorLogUrl != null) {
                 appendLog(_state.value.logs, msg)
@@ -956,7 +1069,7 @@ object DownloadEngine {
             } else {
                 false
             }
-            _state.update {
+            updateStateForSession(session, markEnded = true) {
                 it.copy(
                     isStickerConversion = false,
                     logs = finalLogs,
@@ -969,6 +1082,11 @@ object DownloadEngine {
             return
         }
 
+        currentCoroutineContext().ensureActive()
+        if (session?.isCancelled == true || isCancelled()) {
+            throw CancellationException("Operación cancelada.")
+        }
+
         val addedEntry = StickerPackStore.addSticker(
             context = appContext,
             webpTempFile = converted.webpFile,
@@ -978,9 +1096,10 @@ object DownloadEngine {
             durationSeconds = converted.durationSeconds,
             webpQuality = converted.webpQuality,
         ).getOrElse { err ->
+            if (err is CancellationException) throw err
             val msg = err.message?.takeIf { it.isNotBlank() }
                 ?: "No se pudo guardar el sticker en el paquete."
-            _state.update {
+            updateStateForSession(session, markEnded = true) {
                 it.copy(
                     isStickerConversion = false,
                     downloadStatus = DownloadStatus.Error(message = msg),
@@ -990,7 +1109,7 @@ object DownloadEngine {
         }
 
         val hasAudio = addedEntry.soundFileName != null
-        _state.update {
+        updateStateForSession(session, markEnded = true) {
             it.copy(
                 progressPercent = 100f,
                 progressEtaSeconds = -1L,
@@ -1013,11 +1132,45 @@ object DownloadEngine {
         startSeconds: Float,
         durationSeconds: Float,
     ) {
+        val gateToken = exclusiveGate.tryAcquire(OP_STICKER_TRIM) ?: return
         val appContext = context.applicationContext
         val sourceFile = File(sourceFilePath)
-        scope.launch {
+        val trimExec = ActiveStickerTrim(gateToken)
+        activeStickerTrim.set(trimExec)
+
+        _state.update {
+            it.copy(
+                downloadStatus = DownloadStatus.Running,
+                progressPercent = 0f,
+                progressEtaSeconds = -1L,
+                progressLine = "Optimizando animación y audio para WhatsApp...",
+                currentStage = DownloadStage(
+                    title = "Creando sticker",
+                    detail = "Optimizando animación y audio para WhatsApp...",
+                    isDeterminate = false,
+                ),
+                isStickerConversion = true,
+            )
+        }
+
+        val cleanupCompleted = AtomicBoolean(false)
+        fun finalizeOwnerResources() {
+            if (!cleanupCompleted.compareAndSet(false, true)) return
+            val parentDir = sourceFile.parentFile
+            if (parentDir != null) {
+                scope.launch(Dispatchers.IO) {
+                    runCatching { parentDir.deleteRecursively() }
+                }
+            }
+            activeStickerTrim.compareAndSet(trimExec, null)
+            exclusiveGate.release(gateToken)
+        }
+
+        val job = scope.launch {
             val workDir = File(appContext.cacheDir, "sticker-trim-work/${UUID.randomUUID()}")
             try {
+                currentCoroutineContext().ensureActive()
+                if (trimExec.isCancelled) throw CancellationException("Operación cancelada.")
                 workDir.mkdirs()
                 convertAndStoreSticker(
                     appContext = appContext,
@@ -1026,23 +1179,51 @@ object DownloadEngine {
                     startSeconds = startSeconds,
                     durationSeconds = durationSeconds,
                     defaultErrorMessage = "No se pudo convertir el tramo elegido a sticker.",
+                    isCancelled = { trimExec.isCancelled },
                 )
+            } catch (_: CancellationException) {
+                markStickerTrimCancelled(trimExec)
+            } catch (e: Exception) {
+                if (trimExec.isCancelled) {
+                    markStickerTrimCancelled(trimExec)
+                } else {
+                    val msg = e.message?.takeIf { it.isNotBlank() }
+                        ?: "No se pudo convertir el tramo elegido a sticker."
+                    if (activeStickerTrim.get() === trimExec) {
+                        _state.update {
+                            it.copy(
+                                isStickerConversion = false,
+                                downloadStatus = DownloadStatus.Error(message = msg),
+                            )
+                        }
+                    }
+                }
             } finally {
                 workDir.deleteRecursively()
-                runCatching { sourceFile.parentFile?.deleteRecursively() }
+                finalizeOwnerResources()
             }
         }
+        job.invokeOnCompletion {
+            if (trimExec.isCancelled) {
+                markStickerTrimCancelled(trimExec)
+            }
+            finalizeOwnerResources()
+        }
+        trimExec.attachJob(job)
     }
 
     fun cancelPendingStickerTrim(sourceFilePath: String) {
-        val sourceFile = File(sourceFilePath)
-        runCatching { sourceFile.parentFile?.deleteRecursively() }
+        if (exclusiveGate.isBusy) return
         _state.update {
             if (it.downloadStatus is DownloadStatus.PendingStickerTrim) {
                 it.resetToIdle()
             } else {
                 it
             }
+        }
+        val parentDir = File(sourceFilePath).parentFile ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching { parentDir.deleteRecursively() }
         }
     }
 
@@ -1060,89 +1241,119 @@ object DownloadEngine {
     }
 
     fun startUpdate(context: Context) {
-        if (_state.value.updateStatus is UpdateStatus.Updating) return
-
-        when (val runtime = _state.value.runtimeState) {
-            is RuntimeState.Preparing -> {
+        val gateToken = exclusiveGate.tryAcquire(OP_UPDATE) ?: run {
+            if (
+                exclusiveGate.currentOperationName != OP_UPDATE &&
+                _state.value.updateStatus !is UpdateStatus.Updating
+            ) {
                 _state.update {
                     it.copy(
                         updateStatus = UpdateStatus.Error(
-                            "El motor todavía se está preparando. Esperá unos segundos.",
+                            "Hay otra operación en curso. Esperá a que termine para actualizar.",
                         ),
                     )
                 }
-                return
             }
-
-            is RuntimeState.Failed -> {
-                _state.update {
-                    it.copy(updateStatus = UpdateStatus.Error(runtime.message))
-                }
-                return
-            }
-
-            is RuntimeState.Ready -> Unit
+            return
         }
 
-        val appContext = context.applicationContext
-        _state.update { it.copy(updateStatus = UpdateStatus.Updating, logs = emptyList()) }
-
-        scope.launch {
-            try {
-                _state.update {
-                    it.copy(logs = appendLog(it.logs, "Buscando actualizaciones del motor interno..."))
-                }
-                val ytDlpStatus = YoutubeDL.getInstance().updateYoutubeDL(appContext)
-                val ytDlpLog = when (ytDlpStatus) {
-                    YoutubeDL.UpdateStatus.DONE -> "Motor interno actualizado."
-                    YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "El motor interno ya está al día."
-                    null -> "No se pudo verificar el estado del motor interno."
-                }
-                _state.update { it.copy(logs = appendLog(it.logs, ytDlpLog)) }
-
-                val appResult = AppUpdater.checkAndDownloadApk(
-                    context = appContext,
-                    currentVersion = BuildConfig.VERSION_NAME,
-                ) { logLine ->
-                    _state.update { current ->
-                        current.copy(logs = appendLog(current.logs, logLine))
+        var launched = false
+        try {
+            when (val runtime = _state.value.runtimeState) {
+                is RuntimeState.Preparing -> {
+                    _state.update {
+                        it.copy(
+                            updateStatus = UpdateStatus.Error(
+                                "El motor todavía se está preparando. Esperá unos segundos.",
+                            ),
+                        )
                     }
+                    return
                 }
 
-                val nextStatus = when (appResult) {
-                    is AppUpdateCheckResult.ApkDownloaded -> UpdateStatus.Success(
-                        message = "Nueva versión ${appResult.version} lista para instalar.",
-                        apkPath = appResult.apkPath,
-                    )
+                is RuntimeState.Failed -> {
+                    _state.update {
+                        it.copy(updateStatus = UpdateStatus.Error(runtime.message))
+                    }
+                    return
+                }
 
-                    is AppUpdateCheckResult.ManualDownload -> UpdateStatus.Success(
-                        message = "Nueva versión ${appResult.version} disponible en GitHub.",
-                        manualReleaseUrl = appResult.releaseUrl,
-                    )
+                is RuntimeState.Ready -> Unit
+            }
 
-                    AppUpdateCheckResult.UpToDate -> {
-                        if (ytDlpStatus == YoutubeDL.UpdateStatus.DONE) {
-                            UpdateStatus.Success(
-                                "Motor actualizado y app al día (v${BuildConfig.VERSION_NAME}).",
-                            )
-                        } else {
-                            UpdateStatus.Success(
-                                "Ya tenés la última versión de la app y del motor.",
-                            )
+            val appContext = context.applicationContext
+            _state.update { it.copy(updateStatus = UpdateStatus.Updating, logs = emptyList()) }
+
+            val job = scope.launch {
+                try {
+                    _state.update {
+                        it.copy(logs = appendLog(it.logs, "Buscando actualizaciones del motor interno..."))
+                    }
+                    val ytDlpStatus = YoutubeDL.getInstance().updateYoutubeDL(appContext)
+                    val ytDlpLog = when (ytDlpStatus) {
+                        YoutubeDL.UpdateStatus.DONE -> "Motor interno actualizado."
+                        YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "El motor interno ya está al día."
+                        null -> "No se pudo verificar el estado del motor interno."
+                    }
+                    _state.update { it.copy(logs = appendLog(it.logs, ytDlpLog)) }
+
+                    val appResult = AppUpdater.checkAndDownloadApk(
+                        context = appContext,
+                        currentVersion = BuildConfig.VERSION_NAME,
+                    ) { logLine ->
+                        _state.update { current ->
+                            current.copy(logs = appendLog(current.logs, logLine))
                         }
                     }
-                }
 
-                _state.update { it.copy(updateStatus = nextStatus) }
-            } catch (e: Exception) {
-                val detail = e.localizedMessage?.takeIf { it.isNotBlank() }
-                    ?: "revisá tu conexión a internet"
-                _state.update { current ->
-                    current.copy(
-                        logs = appendLog(current.logs, "Error al actualizar: $detail"),
-                        updateStatus = UpdateStatus.Error("No se pudo actualizar: $detail"),
-                    )
+                    val nextStatus = when (appResult) {
+                        is AppUpdateCheckResult.ApkDownloaded -> UpdateStatus.Success(
+                            message = "Nueva versión ${appResult.version} lista para instalar.",
+                            apkPath = appResult.apkPath,
+                        )
+
+                        is AppUpdateCheckResult.ManualDownload -> UpdateStatus.Success(
+                            message = "Nueva versión ${appResult.version} disponible en GitHub.",
+                            manualReleaseUrl = appResult.releaseUrl,
+                        )
+
+                        AppUpdateCheckResult.UpToDate -> {
+                            if (ytDlpStatus == YoutubeDL.UpdateStatus.DONE) {
+                                UpdateStatus.Success(
+                                    "Motor actualizado y app al día (v${BuildConfig.VERSION_NAME}).",
+                                )
+                            } else {
+                                UpdateStatus.Success(
+                                    "Ya tenés la última versión de la app y del motor.",
+                                )
+                            }
+                        }
+                    }
+
+                    _state.update { it.copy(updateStatus = nextStatus) }
+                } catch (ce: CancellationException) {
+                    _state.update {
+                        it.copy(updateStatus = UpdateStatus.Error("Actualización cancelada."))
+                    }
+                    throw ce
+                } catch (e: Exception) {
+                    val detail = e.localizedMessage?.takeIf { it.isNotBlank() }
+                        ?: "revisá tu conexión a internet"
+                    _state.update { current ->
+                        current.copy(
+                            logs = appendLog(current.logs, "Error al actualizar: $detail"),
+                            updateStatus = UpdateStatus.Error("No se pudo actualizar: $detail"),
+                        )
+                    }
+                } finally {
+                    exclusiveGate.release(gateToken)
                 }
+            }
+            job.invokeOnCompletion { exclusiveGate.release(gateToken) }
+            launched = true
+        } finally {
+            if (!launched) {
+                exclusiveGate.release(gateToken)
             }
         }
     }
@@ -1166,9 +1377,9 @@ object DownloadEngine {
     private fun isTwitterGifByMetadata(
         url: String,
         cookiesFilePath: String?,
-        processId: String,
+        session: DownloadSession<Job>,
     ): Boolean {
-        if (cancelled.get()) return false
+        if (session.isCancelled) return false
         return runCatching {
             val probeRequest = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
@@ -1179,7 +1390,7 @@ object DownloadEngine {
                     addOption("--cookies", cookiesFilePath)
                 }
             }
-            val response = YoutubeDL.getInstance().execute(probeRequest, processId)
+            val response = YoutubeDL.getInstance().execute(probeRequest, session.processId)
             YtDlpConfigBuilder.isTwitterGifUrl(response.out.orEmpty())
         }.getOrDefault(false)
     }
@@ -1407,7 +1618,11 @@ object DownloadEngine {
         }.getOrNull()
     }
 
-    private fun downloadDirectGifIntoWorkDir(gifUrl: String, workDir: File) {
+    private fun downloadDirectGifIntoWorkDir(
+        gifUrl: String,
+        workDir: File,
+        session: DownloadSession<Job>,
+    ) {
         val rawName = runCatching {
             URI(gifUrl).path
                 ?.split('/')
@@ -1435,7 +1650,7 @@ object DownloadEngine {
                 throw IOException("HTTP Error $code al descargar el GIF directo.")
             }
             val totalBytes = conn.contentLengthLong
-            _state.update {
+            updateStateIfSessionCurrent(session) {
                 it.copy(
                     currentStage = DownloadStage(
                         title = "Descargando GIF",
@@ -1452,14 +1667,14 @@ object DownloadEngine {
                 destFile.outputStream().use { out ->
                     val buffer = ByteArray(16 * 1024)
                     while (true) {
-                        if (cancelled.get()) throw CancellationException("Descarga cancelada.")
+                        if (session.isCancelled) throw CancellationException("Descarga cancelada.")
                         val read = input.read(buffer)
                         if (read <= 0) break
                         out.write(buffer, 0, read)
                         downloaded += read
                         if (totalBytes > 0L) {
                             val pct = ((downloaded * 100f) / totalBytes).coerceIn(0f, 100f)
-                            _state.update {
+                            updateStateIfSessionCurrent(session) {
                                 it.copy(
                                     progressPercent = pct,
                                     progressLine = "Descargando GIF...",
@@ -1475,19 +1690,19 @@ object DownloadEngine {
     }
 
     private fun handleYtDlpProgressLine(
+        session: DownloadSession<Job>,
         progress: Float,
         etaInSeconds: Long,
         line: String,
         isAudioOnlyDownload: Boolean,
     ) {
-        if (cancelled.get()) {
-            currentProcessId?.let { id ->
-                runCatching { YoutubeDL.getInstance().destroyProcessById(id) }
-            }
+        if (session.isCancelled) {
+            runCatching { YoutubeDL.getInstance().destroyProcessById(session.processId) }
             return
         }
+        if (!sessionTracker.isCurrent(session)) return
         val trimmedLine = line.trim()
-        _state.update { current ->
+        updateStateIfSessionCurrent(session) { current ->
             val parsedTitle = if (trimmedLine.isNotEmpty()) {
                 parseItemTitleLine(trimmedLine)
             } else {
@@ -1495,7 +1710,7 @@ object DownloadEngine {
             }
             if (parsedTitle != null) {
                 val updatedPlaylist = current.playlistProgress?.copy(currentTitle = parsedTitle)
-                return@update current.copy(playlistProgress = updatedPlaylist)
+                return@updateStateIfSessionCurrent current.copy(playlistProgress = updatedPlaylist)
             }
 
             val updatedLogs = if (trimmedLine.isNotEmpty()) {

@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.BorderStroke
@@ -40,10 +41,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,8 +72,11 @@ import io.github.leaandroo.downloadany.core.DownloadHistoryStore
 import io.github.leaandroo.downloadany.core.DownloadMode
 import io.github.leaandroo.downloadany.core.VideoContainer
 import io.github.leaandroo.downloadany.core.VideoQuality
+import io.github.leaandroo.downloadany.core.WebViewSecurityPolicy
 import io.github.leaandroo.downloadany.core.YtDlpConfigBuilder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import io.github.leaandroo.downloadany.ui.theme.AccentAmber
 import io.github.leaandroo.downloadany.ui.theme.BorderDark
@@ -117,7 +124,8 @@ fun SettingsScreen(
     var activeTab by remember { mutableStateOf(SettingsTab.Format) }
     var pendingAutoDeleteConfirm by remember { mutableStateOf<AutoDeleteAfter?>(null) }
     var pendingAutoDeletePreviewCount by remember { mutableStateOf<Int?>(null) }
-    val appContext = LocalContext.current
+    val appContext = LocalContext.current.applicationContext
+    val coroutineScope = rememberCoroutineScope()
     val isAudioOnly = config.mode == DownloadMode.AudioOnly
 
     LaunchedEffect(pendingAutoDeleteConfirm, config.outputTreeUri) {
@@ -302,6 +310,12 @@ fun SettingsScreen(
                     )
 
                     if (config.downloadSubtitles) {
+                        val (subtitleLangsInput, onSubtitleLangsChange) = rememberDebouncedTextState(
+                            persistedValue = config.subtitleLangs,
+                            onSave = { value ->
+                                onUpdateConfig { it.copy(subtitleLangs = value) }
+                            },
+                        )
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
                                 text = "Idiomas de subtítulos",
@@ -309,10 +323,8 @@ fun SettingsScreen(
                                 fontSize = 12.sp,
                             )
                             StyledTextInput(
-                                value = config.subtitleLangs,
-                                onValueChange = { value ->
-                                    onUpdateConfig { it.copy(subtitleLangs = value) }
-                                },
+                                value = subtitleLangsInput,
+                                onValueChange = onSubtitleLangsChange,
                                 placeholder = "es,en",
                             )
                         }
@@ -337,7 +349,13 @@ fun SettingsScreen(
             }
 
             SettingsTab.Destination -> {
-                val effectiveTemplate = config.outputTemplate.trim()
+                val (outputTemplateInput, onOutputTemplateChange) = rememberDebouncedTextState(
+                    persistedValue = config.outputTemplate,
+                    onSave = { value ->
+                        onUpdateConfig { it.copy(outputTemplate = value) }
+                    },
+                )
+                val effectiveTemplate = outputTemplateInput.trim()
                     .ifEmpty { "%(title)s [%(id)s].%(ext)s" }
                 val sampleExt = when (config.mode) {
                     DownloadMode.AudioOnly -> config.audioFormat.ytdlpValue
@@ -415,10 +433,8 @@ fun SettingsScreen(
                     SectionLabel("NOMBRE DEL ARCHIVO")
 
                     StyledTextInput(
-                        value = config.outputTemplate,
-                        onValueChange = { value ->
-                            onUpdateConfig { it.copy(outputTemplate = value) }
-                        },
+                        value = outputTemplateInput,
+                        onValueChange = onOutputTemplateChange,
                         placeholder = "%(title)s [%(id)s].%(ext)s",
                     )
 
@@ -512,12 +528,16 @@ fun SettingsScreen(
             }
 
             SettingsTab.Network -> {
-                val context = LocalContext.current
-                var hasSavedCookies by remember {
-                    mutableStateOf(CookiesManager.hasSavedCookies(context))
-                }
+                var hasSavedCookies by remember { mutableStateOf(false) }
+                var isCookieActionBusy by remember { mutableStateOf(false) }
                 var sessionMessage by remember { mutableStateOf<String?>(null) }
                 var activeLoginSite by remember { mutableStateOf<LoginSite?>(null) }
+
+                LaunchedEffect(appContext) {
+                    hasSavedCookies = withContext(Dispatchers.IO) {
+                        CookiesManager.hasSavedCookies(appContext)
+                    }
+                }
 
                 SettingsCard {
                     Row(
@@ -549,9 +569,12 @@ fun SettingsScreen(
                     ) {
                         LoginSite.entries.forEach { site ->
                             Surface(
+                                enabled = !isCookieActionBusy,
                                 onClick = {
-                                    sessionMessage = null
-                                    activeLoginSite = site
+                                    if (!isCookieActionBusy) {
+                                        sessionMessage = null
+                                        activeLoginSite = site
+                                    }
                                 },
                                 shape = RoundedCornerShape(10.dp),
                                 color = SurfaceDark,
@@ -570,10 +593,26 @@ fun SettingsScreen(
 
                         if (hasSavedCookies) {
                             Surface(
+                                enabled = !isCookieActionBusy,
                                 onClick = {
-                                    CookiesManager.clearSavedCookies(context)
-                                    hasSavedCookies = false
-                                    sessionMessage = "Sesión eliminada."
+                                    if (!isCookieActionBusy) {
+                                        isCookieActionBusy = true
+                                        coroutineScope.launch {
+                                            try {
+                                                withContext(Dispatchers.IO) {
+                                                    CookiesManager.clearSavedCookies(appContext)
+                                                }
+                                                hasSavedCookies = false
+                                                sessionMessage = "Sesión eliminada."
+                                            } catch (ce: CancellationException) {
+                                                throw ce
+                                            } catch (_: Exception) {
+                                                sessionMessage = "No se pudo eliminar la sesión."
+                                            } finally {
+                                                isCookieActionBusy = false
+                                            }
+                                        }
+                                    }
                                 },
                                 shape = RoundedCornerShape(10.dp),
                                 color = StatusRedBg,
@@ -603,19 +642,54 @@ fun SettingsScreen(
                 activeLoginSite?.let { site ->
                     WebViewLoginDialog(
                         site = site,
+                        isSaving = isCookieActionBusy,
                         onSaveSession = {
-                            val savedCount = CookiesManager.saveCookiesFromWebView(context)
-                            hasSavedCookies = CookiesManager.hasSavedCookies(context)
-                            sessionMessage = if (savedCount > 0) {
-                                "Sesión guardada correctamente."
-                            } else {
-                                "No se detectaron cookies activas. Iniciá sesión primero."
+                            if (!isCookieActionBusy) {
+                                isCookieActionBusy = true
+                                coroutineScope.launch {
+                                    try {
+                                        val (savedCount, savedNow) = withContext(Dispatchers.IO) {
+                                            val count = CookiesManager.saveCookiesFromWebView(appContext)
+                                            val hasAny = CookiesManager.hasSavedCookies(appContext)
+                                            count to hasAny
+                                        }
+                                        hasSavedCookies = savedNow
+                                        sessionMessage = if (savedCount > 0) {
+                                            "Sesión guardada correctamente."
+                                        } else {
+                                            "No se detectaron cookies activas. Iniciá sesión primero."
+                                        }
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (_: Exception) {
+                                        sessionMessage = "No se pudo guardar la sesión."
+                                    } finally {
+                                        isCookieActionBusy = false
+                                        activeLoginSite = null
+                                    }
+                                }
                             }
-                            activeLoginSite = null
                         },
-                        onDismiss = { activeLoginSite = null },
+                        onDismiss = {
+                            if (!isCookieActionBusy) {
+                                activeLoginSite = null
+                            }
+                        },
                     )
                 }
+
+                val (rateLimitInput, onRateLimitChange) = rememberDebouncedTextState(
+                    persistedValue = config.rateLimit,
+                    onSave = { value ->
+                        onUpdateConfig { it.copy(rateLimit = value) }
+                    },
+                )
+                val (extraArgsInput, onExtraArgsChange) = rememberDebouncedTextState(
+                    persistedValue = config.extraArgs,
+                    onSave = { value ->
+                        onUpdateConfig { it.copy(extraArgs = value) }
+                    },
+                )
 
                 SettingsCard {
                     SectionLabel("RED Y OPCIONES PERSONALIZADAS")
@@ -627,10 +701,8 @@ fun SettingsScreen(
                             fontSize = 12.sp,
                         )
                         StyledTextInput(
-                            value = config.rateLimit,
-                            onValueChange = { value ->
-                                onUpdateConfig { it.copy(rateLimit = value) }
-                            },
+                            value = rateLimitInput,
+                            onValueChange = onRateLimitChange,
                             placeholder = "Ej: 5M (sin límite si está vacío)",
                         )
                     }
@@ -644,10 +716,8 @@ fun SettingsScreen(
                             fontSize = 12.sp,
                         )
                         StyledTextInput(
-                            value = config.extraArgs,
-                            onValueChange = { value ->
-                                onUpdateConfig { it.copy(extraArgs = value) }
-                            },
+                            value = extraArgsInput,
+                            onValueChange = onExtraArgsChange,
                             placeholder = "Opciones adicionales (opcional)",
                         )
                     }
@@ -865,6 +935,39 @@ private fun SettingsToggleRow(
 }
 
 @Composable
+private fun rememberDebouncedTextState(
+    persistedValue: String,
+    onSave: (String) -> Unit,
+): Pair<String, (String) -> Unit> {
+    val saver = remember { DebouncedSettingSaver(persistedValue) }
+    var localValue by remember { mutableStateOf(persistedValue) }
+    val latestOnSave by rememberUpdatedState(onSave)
+
+    LaunchedEffect(persistedValue) {
+        val reconciled = saver.syncExternalValue(persistedValue)
+        if (reconciled != localValue) {
+            localValue = reconciled
+        }
+    }
+
+    LaunchedEffect(localValue) {
+        saver.awaitAndPersist { latestOnSave(it) }
+    }
+
+    DisposableEffect(saver) {
+        onDispose {
+            saver.flushIfDirty { latestOnSave(it) }
+        }
+    }
+
+    val onChange: (String) -> Unit = { next ->
+        saver.onDraftChanged(next)
+        localValue = next
+    }
+    return localValue to onChange
+}
+
+@Composable
 private fun StyledTextInput(
     value: String,
     onValueChange: (String) -> Unit,
@@ -908,11 +1011,12 @@ private fun StyledTextInput(
 @Composable
 private fun WebViewLoginDialog(
     site: LoginSite,
+    isSaving: Boolean = false,
     onSaveSession: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSaving) onDismiss() },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Column(
@@ -946,12 +1050,13 @@ private fun WebViewLoginDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Surface(
+                        enabled = !isSaving,
                         onClick = onSaveSession,
                         shape = RoundedCornerShape(10.dp),
                         color = PillWhite,
                     ) {
                         Text(
-                            text = "Guardar sesión",
+                            text = if (isSaving) "Guardando..." else "Guardar sesión",
                             color = OnPillWhite,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -961,6 +1066,7 @@ private fun WebViewLoginDialog(
                     }
 
                     Surface(
+                        enabled = !isSaving,
                         onClick = onDismiss,
                         shape = RoundedCornerShape(10.dp),
                         color = InputDark,
@@ -995,6 +1101,11 @@ private fun WebViewLoginDialog(
                         settings.databaseEnabled = true
                         settings.useWideViewPort = true
                         settings.loadWithOverviewMode = true
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                        settings.setGeolocationEnabled(false)
+                        applyDeprecatedHardeningSettings(settings)
                         settings.userAgentString = settings.userAgentString.replace("; wv", "")
 
                         val cookieManager = CookieManager.getInstance()
@@ -1005,10 +1116,20 @@ private fun WebViewLoginDialog(
                             override fun shouldOverrideUrlLoading(
                                 view: WebView?,
                                 request: WebResourceRequest?,
-                            ): Boolean = false
+                            ): Boolean = WebViewSecurityPolicy.shouldBlockNavigation(
+                                request?.url?.toString(),
+                            )
+
+                            @Deprecated("Deprecated in Java")
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                url: String?,
+                            ): Boolean = WebViewSecurityPolicy.shouldBlockNavigation(url)
                         }
 
-                        loadUrl(site.loginUrl)
+                        if (WebViewSecurityPolicy.isAllowedNavigationUrl(site.loginUrl)) {
+                            loadUrl(site.loginUrl)
+                        }
                     }
                 },
                 onRelease = { webView ->
@@ -1018,4 +1139,12 @@ private fun WebViewLoginDialog(
             )
         }
     }
+}
+
+@Suppress("DEPRECATION")
+private fun applyDeprecatedHardeningSettings(settings: WebSettings) {
+    settings.allowFileAccessFromFileURLs = false
+    settings.allowUniversalAccessFromFileURLs = false
+    settings.savePassword = false
+    settings.saveFormData = false
 }
