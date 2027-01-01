@@ -1,12 +1,19 @@
 package io.github.leaandroo.downloadany.core
 
+import io.github.leaandroo.downloadany.service.SavedFileRef
+import io.github.leaandroo.downloadany.service.writeWithPendingRollback
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.OutputStream
 import java.nio.file.Files
 
 class DownloadHistoryStoreTest {
@@ -490,6 +497,546 @@ class DownloadHistoryStoreTest {
                 provideFileUri = { error("Provider must not be called for invalid URI: $raw") },
             )
             assertTrue("Expected InvalidUri for '$raw', got $result", result is OpenTargetResult.InvalidUri)
+        }
+    }
+
+    @Test
+    fun cleanupAndCountExpiredHandleMoreThan500FilesInDirectory() {
+        val tempRoot = Files.createTempDirectory("download-any-over500-test").toFile()
+        try {
+            val downloadsDir = File(tempRoot, "downloads").apply { mkdirs() }
+            val manifestFile = File(tempRoot, "managed_downloads.json")
+            val now = 1_700_000_000_000L
+            val maxAgeMillis = 7L * 24L * 60L * 60L * 1000L
+
+            val recentFiles = ArrayList<File>(505)
+            val expiredManagedFiles = ArrayList<File>(15)
+            val expiredUnmanagedFiles = ArrayList<File>(5)
+            val managedUris = ArrayList<String>(520)
+
+            for (i in 0 until 505) {
+                val file = File(downloadsDir, "recent_${i.toString().padStart(3, '0')}.mp4")
+                file.writeBytes(byteArrayOf(1, 2, 3, (i % 127).toByte()))
+                assertTrue(file.setLastModified(now - (i + 1) * 1_000L))
+                recentFiles.add(file)
+                managedUris.add(file.toURI().toString())
+            }
+
+            for (i in 0 until 15) {
+                val file = File(downloadsDir, "expired_${i.toString().padStart(2, '0')}.mp4")
+                file.writeBytes(byteArrayOf(4, 5, 6, (i % 127).toByte()))
+                assertTrue(file.setLastModified(now - maxAgeMillis - (i + 1) * 60_000L))
+                expiredManagedFiles.add(file)
+                managedUris.add(file.toURI().toString())
+            }
+
+            for (i in 0 until 5) {
+                val file = File(downloadsDir, "personal_unmanaged_${i.toString().padStart(2, '0')}.mp4")
+                file.writeBytes(byteArrayOf(7, 8, 9, (i % 127).toByte()))
+                assertTrue(file.setLastModified(now - (maxAgeMillis * 10) - (i + 1) * 60_000L))
+                expiredUnmanagedFiles.add(file)
+            }
+
+            DownloadHistoryStore.registerManagedDownloadsInFile(
+                manifestFile = manifestFile,
+                uriStrings = managedUris,
+                nowMillis = now - 5_000L,
+            )
+
+            // 1. Default UI listing stays capped at MAX_ITEMS (500), newest-first.
+            val uiListing = DownloadHistoryStore.listDownloadsInDirectory(
+                dir = downloadsDir,
+                nowMillis = now,
+            )
+            assertEquals(DownloadHistoryStore.MAX_ITEMS, uiListing.size)
+            assertTrue(
+                uiListing.zipWithNext().all { (newer, older) ->
+                    newer.downloadedAtMillis >= older.downloadedAtMillis
+                },
+            )
+            val uiNames = uiListing.map { it.fileName }.toSet()
+            assertTrue("recent_000.mp4" in uiNames)
+            assertTrue("recent_499.mp4" in uiNames)
+            assertFalse("recent_500.mp4" in uiNames)
+            assertTrue(expiredManagedFiles.none { it.name in uiNames })
+            assertTrue(expiredUnmanagedFiles.none { it.name in uiNames })
+
+            // 2. Unbounded listing (maxItems = null) scans every media file without truncation.
+            val fullListing = DownloadHistoryStore.listDownloadsInDirectory(
+                dir = downloadsDir,
+                maxItems = null,
+                nowMillis = now,
+            )
+            assertEquals(525, fullListing.size)
+
+            // 3. Counting expired managed files finds all 15 expired files beyond item #500.
+            val expiredCount = DownloadHistoryStore.countExpiredManagedInDirectory(
+                dir = downloadsDir,
+                manifestFile = manifestFile,
+                maxAgeMillis = maxAgeMillis,
+                nowMillis = now,
+            )
+            assertEquals(15, expiredCount)
+
+            // 4. Cleanup deletes all 15 expired managed files beyond #500 and preserves all others.
+            val deletedCount = DownloadHistoryStore.cleanupExpiredInDirectory(
+                dir = downloadsDir,
+                manifestFile = manifestFile,
+                maxAgeMillis = maxAgeMillis,
+                nowMillis = now,
+            )
+            assertEquals(15, deletedCount)
+
+            assertTrue(expiredManagedFiles.all { !it.exists() })
+            assertTrue(recentFiles.all { it.exists() })
+            assertTrue(expiredUnmanagedFiles.all { it.exists() })
+
+            // 5. Manifest retains only the 505 surviving managed entries.
+            val remainingKeys = DownloadHistoryStore.loadManagedKeysFromFile(manifestFile)
+            assertEquals(505, remainingKeys.size)
+            for (file in recentFiles) {
+                val key = DownloadHistoryStore.canonicalManagedKey(file.toURI().toString())
+                assertTrue(key in remainingKeys)
+            }
+            for (file in expiredManagedFiles) {
+                val key = DownloadHistoryStore.canonicalManagedKey(file.toURI().toString())
+                assertFalse(key in remainingKeys)
+            }
+
+            // 6. Re-running count and cleanup after deletion is a no-op.
+            assertEquals(
+                0,
+                DownloadHistoryStore.countExpiredManagedInDirectory(
+                    dir = downloadsDir,
+                    manifestFile = manifestFile,
+                    maxAgeMillis = maxAgeMillis,
+                    nowMillis = now,
+                ),
+            )
+            assertEquals(
+                0,
+                DownloadHistoryStore.cleanupExpiredInDirectory(
+                    dir = downloadsDir,
+                    manifestFile = manifestFile,
+                    maxAgeMillis = maxAgeMillis,
+                    nowMillis = now,
+                ),
+            )
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun orderAndLimitAndScannerCleanupHandleOver500ContentUrisAndFailClosed() {
+        val tempRoot = Files.createTempDirectory("download-any-over500-scanner-test").toFile()
+        try {
+            val manifestFile = File(tempRoot, "managed_downloads.json")
+            val now = 1_700_000_000_000L
+            val maxAgeMillis = 86_400_000L
+
+            val allItems = ArrayList<DownloadHistoryItem>(523)
+            val managedDownloadsUris = ArrayList<String>(520)
+
+            for (i in 0 until 505) {
+                val id = 1000 + i
+                allItems.add(
+                    DownloadHistoryItem(
+                        id = "content://media/external/video/media/$id",
+                        uriString = "content://media/external/video/media/$id",
+                        fileName = "recent_${i.toString().padStart(3, '0')}.mp4",
+                        sizeBytes = 1024L,
+                        mimeType = "video/mp4",
+                        downloadedAtMillis = now - (i + 1) * 1_000L,
+                    ),
+                )
+                managedDownloadsUris.add("content://media/external/downloads/$id")
+            }
+
+            val expectedExpiredIds = HashSet<String>(15)
+            for (i in 0 until 15) {
+                val id = 2000 + i
+                val uri = "content://media/external/video/media/$id"
+                expectedExpiredIds.add(uri)
+                allItems.add(
+                    DownloadHistoryItem(
+                        id = uri,
+                        uriString = uri,
+                        fileName = "expired_${i.toString().padStart(2, '0')}.mp4",
+                        sizeBytes = 1024L,
+                        mimeType = "video/mp4",
+                        downloadedAtMillis = now - (maxAgeMillis * 2) - (i + 1) * 1_000L,
+                    ),
+                )
+                managedDownloadsUris.add("content://media/external/downloads/$id")
+            }
+
+            for (i in 0 until 3) {
+                val id = 3000 + i
+                val uri = "content://media/external/video/media/$id"
+                allItems.add(
+                    DownloadHistoryItem(
+                        id = uri,
+                        uriString = uri,
+                        fileName = "unmanaged_${i.toString().padStart(2, '0')}.mp4",
+                        sizeBytes = 2048L,
+                        mimeType = "video/mp4",
+                        downloadedAtMillis = now - (maxAgeMillis * 10) - (i + 1) * 1_000L,
+                    ),
+                )
+            }
+
+            // Reverse input order to confirm sorting before truncation.
+            val reversedInput = allItems.reversed()
+            val capped = DownloadHistoryStore.orderAndLimitDownloads(reversedInput)
+            assertEquals(DownloadHistoryStore.MAX_ITEMS, capped.size)
+            assertEquals("recent_000.mp4", capped.first().fileName)
+            assertEquals("recent_499.mp4", capped.last().fileName)
+            assertTrue(capped.none { it.uriString in expectedExpiredIds })
+
+            val unbounded = DownloadHistoryStore.orderAndLimitDownloads(reversedInput, maxItems = null)
+            assertEquals(523, unbounded.size)
+            assertTrue(DownloadHistoryStore.orderAndLimitDownloads(reversedInput, maxItems = 0).isEmpty())
+            assertTrue(DownloadHistoryStore.orderAndLimitDownloads(reversedInput, maxItems = -5).isEmpty())
+
+            // Missing manifest must fail closed without invoking scanner or deleter.
+            assertEquals(
+                0,
+                DownloadHistoryStore.countExpiredManagedWithScanner(
+                    manifestFile = manifestFile,
+                    maxAgeMillis = maxAgeMillis,
+                    nowMillis = now,
+                    listAllDownloads = { error("Scanner should not run when manifest is missing") },
+                ),
+            )
+            assertEquals(
+                0,
+                DownloadHistoryStore.cleanupExpiredWithScanner(
+                    manifestFile = manifestFile,
+                    maxAgeMillis = maxAgeMillis,
+                    nowMillis = now,
+                    listAllDownloads = { error("Scanner should not run when manifest is missing") },
+                    deleteItem = { error("Deleter should not run when manifest is missing") },
+                ),
+            )
+
+            // Register all 520 managed items under MediaStore.Downloads URIs.
+            DownloadHistoryStore.registerManagedDownloadsInFile(
+                manifestFile = manifestFile,
+                uriStrings = managedDownloadsUris,
+                nowMillis = now - 10_000L,
+            )
+
+            assertEquals(
+                15,
+                DownloadHistoryStore.countExpiredManagedWithScanner(
+                    manifestFile = manifestFile,
+                    maxAgeMillis = maxAgeMillis,
+                    nowMillis = now,
+                    listAllDownloads = {
+                        DownloadHistoryStore.orderAndLimitDownloads(reversedInput, maxItems = null)
+                    },
+                ),
+            )
+
+            val deletedUris = LinkedHashSet<String>()
+            val deletedCount = DownloadHistoryStore.cleanupExpiredWithScanner(
+                manifestFile = manifestFile,
+                maxAgeMillis = maxAgeMillis,
+                nowMillis = now,
+                listAllDownloads = {
+                    DownloadHistoryStore.orderAndLimitDownloads(reversedInput, maxItems = null)
+                },
+                deleteItem = { item ->
+                    deletedUris.add(item.uriString)
+                    Result.success(Unit)
+                },
+            )
+            assertEquals(15, deletedCount)
+            assertEquals(expectedExpiredIds, deletedUris)
+            assertEquals(505, DownloadHistoryStore.loadManagedKeysFromFile(manifestFile).size)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun matchesManagedRelativePathAndSelectionAcceptOnlyManagedFolderAndSubfolders() {
+        val (selection, selectionArgs) = DownloadHistoryStore.buildMediaStoreRelativePathSelection()
+        assertEquals(
+            "(relative_path = ? OR relative_path = ? OR relative_path LIKE ?)",
+            selection,
+        )
+        assertArrayEquals(
+            arrayOf(
+                "Download/DownloadAny/",
+                "Download/DownloadAny",
+                "Download/DownloadAny/%",
+            ),
+            selectionArgs,
+        )
+        assertFalse(selectionArgs.any { it.startsWith("%") })
+
+        val accepted = listOf(
+            "Download/DownloadAny/",
+            "Download/DownloadAny",
+            "Download/DownloadAny/sub/",
+            "Download/DownloadAny/sub",
+            "Download/DownloadAny/sub/nested/",
+            "download/downloadany/",
+            "DOWNLOAD/DOWNLOADANY",
+            "Download/downloadany/Sub/",
+        )
+        for (path in accepted) {
+            assertTrue(
+                "Expected managed relative path to match: $path",
+                DownloadHistoryStore.matchesManagedRelativePath(path),
+            )
+        }
+
+        val rejected = listOf(
+            "Download/DownloadAnyBackup/",
+            "Download/DownloadAnyBackup",
+            "Download/DownloadAny2/",
+            "Download/DownloadAny2/sub/",
+            "Download/MyDownloadAny/",
+            "Pictures/DownloadAny/",
+            "Download/DownloadAny/../Other/",
+            "",
+            "   ",
+            null,
+        )
+        for (path in rejected) {
+            assertFalse(
+                "Expected foreign or invalid relative path to be rejected: $path",
+                DownloadHistoryStore.matchesManagedRelativePath(path),
+            )
+        }
+
+        // Verify the generated SQLite selectionArgs themselves reject sibling folders.
+        fun matchesSqlSelectionArgs(candidate: String): Boolean {
+            val exactWithSlash = selectionArgs[0]
+            val exactNoSlash = selectionArgs[1]
+            val likePrefix = selectionArgs[2].removeSuffix("%")
+            return candidate == exactWithSlash ||
+                candidate == exactNoSlash ||
+                candidate.startsWith(likePrefix, ignoreCase = true)
+        }
+        assertTrue(matchesSqlSelectionArgs("Download/DownloadAny/"))
+        assertTrue(matchesSqlSelectionArgs("Download/DownloadAny"))
+        assertTrue(matchesSqlSelectionArgs("Download/DownloadAny/sub/"))
+        assertFalse(matchesSqlSelectionArgs("Download/DownloadAnyBackup/"))
+        assertFalse(matchesSqlSelectionArgs("Download/DownloadAny2/"))
+        assertFalse(matchesSqlSelectionArgs("Download/MyDownloadAny/"))
+        assertFalse(matchesSqlSelectionArgs("Pictures/DownloadAny/"))
+    }
+
+    @Test
+    fun shouldUseFileSystemFallbackIsTrueOnlyBelowApi29() {
+        for (sdkInt in 24..28) {
+            assertTrue(
+                "Expected filesystem fallback enabled on API $sdkInt",
+                DownloadHistoryStore.shouldUseFileSystemFallback(sdkInt),
+            )
+        }
+        for (sdkInt in 29..35) {
+            assertFalse(
+                "Expected filesystem fallback disabled on API $sdkInt (Scoped Storage)",
+                DownloadHistoryStore.shouldUseFileSystemFallback(sdkInt),
+            )
+        }
+    }
+
+    @Test
+    fun writeWithPendingRollbackDeletesTargetWhenStreamIsNullOrWriteOrCommitFails() {
+        // 1. Null output stream must delete the pending target and never commit.
+        var rolledBackOnNull: String? = null
+        var committedOnNull = false
+        try {
+            writeWithPendingRollback(
+                createTarget = { "content://media/external/downloads/101" },
+                openOutputStream = { null },
+                writeContent = { fail("writeContent must not run when stream is null") },
+                commit = {
+                    committedOnNull = true
+                    SavedFileRef(it, "video.mp4", "video/mp4")
+                },
+                rollback = { rolledBackOnNull = it },
+                createFailureMessage = "create failed",
+                openStreamFailureMessage = "stream null",
+            )
+            fail("Expected IOException when openOutputStream returns null")
+        } catch (expected: IOException) {
+            assertEquals("stream null", expected.message)
+        }
+        assertEquals("content://media/external/downloads/101", rolledBackOnNull)
+        assertFalse(committedOnNull)
+
+        // 2. Write failure mid-stream must close stream, delete target, and not commit.
+        var streamClosed = false
+        var rolledBackOnWriteError: String? = null
+        var committedOnWriteError = false
+        val failingStream = object : OutputStream() {
+            override fun write(b: Int) {
+                throw IOException("disk full")
+            }
+
+            override fun close() {
+                streamClosed = true
+            }
+        }
+        try {
+            writeWithPendingRollback(
+                createTarget = { "content://com.example.docs/document/zero_byte_doc" },
+                openOutputStream = { failingStream },
+                writeContent = { out -> out.write(byteArrayOf(1, 2, 3)) },
+                commit = {
+                    committedOnWriteError = true
+                    SavedFileRef(it, "clip.mp4", "video/mp4")
+                },
+                rollback = { rolledBackOnWriteError = it },
+                createFailureMessage = "create failed",
+                openStreamFailureMessage = "stream null",
+            )
+            fail("Expected IOException when write fails")
+        } catch (expected: IOException) {
+            assertEquals("disk full", expected.message)
+        }
+        assertTrue(streamClosed)
+        assertEquals("content://com.example.docs/document/zero_byte_doc", rolledBackOnWriteError)
+        assertFalse(committedOnWriteError)
+
+        // 3. Commit failure (e.g. IS_PENDING = 0 update error) must still roll back pending row,
+        //    and rollback exception must not mask the original commit error.
+        var rollbackInvokedOnCommitFail = false
+        try {
+            writeWithPendingRollback<String, SavedFileRef>(
+                createTarget = { "content://media/external/downloads/202" },
+                openOutputStream = { ByteArrayOutputStream() },
+                writeContent = { out -> out.write(byteArrayOf(9, 8, 7)) },
+                commit = { throw IOException("publish failed") },
+                rollback = {
+                    rollbackInvokedOnCommitFail = true
+                    throw RuntimeException("secondary delete failure")
+                },
+                createFailureMessage = "create failed",
+                openStreamFailureMessage = "stream null",
+            )
+            fail("Expected IOException when commit fails")
+        } catch (expected: IOException) {
+            assertEquals("publish failed", expected.message)
+        }
+        assertTrue(rollbackInvokedOnCommitFail)
+
+        // 4. createTarget returning null must fail without attempting rollback.
+        var rollbackInvokedOnCreateNull = false
+        try {
+            writeWithPendingRollback<String, SavedFileRef>(
+                createTarget = { null },
+                openOutputStream = { ByteArrayOutputStream() },
+                writeContent = { },
+                commit = { SavedFileRef(it, "clip.mp4", "video/mp4") },
+                rollback = { rollbackInvokedOnCreateNull = true },
+                createFailureMessage = "insert returned null",
+                openStreamFailureMessage = "stream null",
+            )
+            fail("Expected IOException when createTarget returns null")
+        } catch (expected: IOException) {
+            assertEquals("insert returned null", expected.message)
+        }
+        assertFalse(rollbackInvokedOnCreateNull)
+
+        // 5. Happy path writes payload, returns final auto-renamed display name, and skips rollback.
+        val writtenBuffer = ByteArrayOutputStream()
+        var rollbackInvokedOnSuccess = false
+        val saved = writeWithPendingRollback(
+            createTarget = { "content://media/external/downloads/303" },
+            openOutputStream = { writtenBuffer },
+            writeContent = { out -> out.write(byteArrayOf(42, 43, 44)) },
+            commit = { uri ->
+                SavedFileRef(
+                    uriString = uri,
+                    fileName = "video (1).mp4",
+                    mimeType = "video/mp4",
+                )
+            },
+            rollback = { rollbackInvokedOnSuccess = true },
+            createFailureMessage = "create failed",
+            openStreamFailureMessage = "stream null",
+        )
+        assertArrayEquals(byteArrayOf(42, 43, 44), writtenBuffer.toByteArray())
+        assertEquals("content://media/external/downloads/303", saved.uriString)
+        assertEquals("video (1).mp4", saved.fileName)
+        assertFalse(rollbackInvokedOnSuccess)
+    }
+
+    @Test
+    fun storageMutationSecurityErrorsGiveClearMessagesAndPreserveManifestOnDeleteFailure() {
+        val recoverableDeleteMsg = DownloadHistoryStore.formatStorageMutationError(
+            operation = DownloadHistoryStore.StorageMutationOperation.DELETE,
+            isRecoverableSecurity = true,
+            isSecurityException = true,
+        )
+        val recoverableRenameMsg = DownloadHistoryStore.formatStorageMutationError(
+            operation = DownloadHistoryStore.StorageMutationOperation.RENAME,
+            isRecoverableSecurity = true,
+            isSecurityException = true,
+        )
+        val genericSecurityDeleteMsg = DownloadHistoryStore.formatStorageMutationError(
+            operation = DownloadHistoryStore.StorageMutationOperation.DELETE,
+            isRecoverableSecurity = false,
+            isSecurityException = true,
+        )
+        val genericSecurityRenameMsg = DownloadHistoryStore.formatStorageMutationError(
+            operation = DownloadHistoryStore.StorageMutationOperation.RENAME,
+            isRecoverableSecurity = false,
+            isSecurityException = true,
+        )
+
+        assertTrue(recoverableDeleteMsg.contains("permiso", ignoreCase = true))
+        assertTrue(recoverableRenameMsg.contains("permiso", ignoreCase = true))
+        assertNotEquals(recoverableDeleteMsg, recoverableRenameMsg)
+        assertTrue(genericSecurityDeleteMsg.contains("permiso", ignoreCase = true))
+        assertTrue(genericSecurityRenameMsg.contains("permiso", ignoreCase = true))
+
+        // Failed deletion (e.g. RecoverableSecurityException) must NOT remove the item from manifest.
+        val tempRoot = Files.createTempDirectory("download-any-security-manifest-test").toFile()
+        try {
+            val manifestFile = File(tempRoot, "managed_downloads.json")
+            val now = 20_000_000_000L
+            val maxAge = 86_400_000L
+            val itemUri = "content://media/external/video/media/777"
+            DownloadHistoryStore.registerManagedDownloadInFile(
+                manifestFile = manifestFile,
+                uriString = "content://media/external/downloads/777",
+                nowMillis = now - maxAge * 2,
+            )
+
+            val expiredItem = DownloadHistoryItem(
+                id = itemUri,
+                uriString = itemUri,
+                fileName = "protected.mp4",
+                sizeBytes = 2048L,
+                mimeType = "video/mp4",
+                downloadedAtMillis = now - maxAge * 2,
+            )
+
+            val deletedCount = DownloadHistoryStore.cleanupExpiredWithScanner(
+                manifestFile = manifestFile,
+                maxAgeMillis = maxAge,
+                nowMillis = now,
+                listAllDownloads = { listOf(expiredItem) },
+                deleteItem = {
+                    Result.failure(IllegalStateException(recoverableDeleteMsg, SecurityException("denied")))
+                },
+            )
+            assertEquals(0, deletedCount)
+            assertEquals(
+                setOf("media:777"),
+                DownloadHistoryStore.loadManagedKeysFromFile(manifestFile),
+            )
+        } finally {
+            tempRoot.deleteRecursively()
         }
     }
 }

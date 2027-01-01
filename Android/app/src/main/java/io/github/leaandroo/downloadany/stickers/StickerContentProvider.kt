@@ -66,39 +66,51 @@ class StickerContentProvider : ContentProvider() {
         }
     }
 
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        return openReadOnlyAssetPfd(uri, mode)
+    }
+
     override fun openAssetFile(uri: Uri, mode: String): AssetFileDescriptor {
+        val pfd = openReadOnlyAssetPfd(uri, mode)
+        return AssetFileDescriptor(pfd, 0L, AssetFileDescriptor.UNKNOWN_LENGTH)
+    }
+
+    private fun openReadOnlyAssetPfd(uri: Uri, mode: String): ParcelFileDescriptor {
+        if (!isReadOnlyOpenMode(mode)) {
+            throw SecurityException("Write access is not allowed")
+        }
         val ctx = context ?: throw FileNotFoundException("Context unavailable")
         if (uriMatcher.match(uri) != STICKERS_ASSET_CODE) {
             throw FileNotFoundException("Unsupported asset URI: $uri")
         }
 
         val segments = uri.pathSegments
-        if (segments.size != 3) {
+        if (segments.size != 3 || segments[0] != STICKERS_ASSET) {
             throw FileNotFoundException("Invalid sticker asset path: $uri")
         }
 
         val packId = segments[1]
         val fileName = segments[2]
         val assetFile = StickerPackStore.resolveAssetFile(ctx, packId, fileName)
-            ?: throw FileNotFoundException("Sticker asset not found: $packId/$fileName")
+            ?: throw FileNotFoundException("Sticker asset not found")
 
-        val pfd = ParcelFileDescriptor.open(assetFile, ParcelFileDescriptor.MODE_READ_ONLY)
-        return AssetFileDescriptor(pfd, 0L, AssetFileDescriptor.UNKNOWN_LENGTH)
+        return ParcelFileDescriptor.open(assetFile, ParcelFileDescriptor.MODE_READ_ONLY)
     }
 
-    override fun getType(uri: Uri): String {
+    override fun getType(uri: Uri): String? {
         return when (uriMatcher.match(uri)) {
             METADATA_CODE -> "vnd.android.cursor.dir/vnd.$AUTHORITY.$METADATA"
             METADATA_CODE_FOR_SINGLE_PACK -> "vnd.android.cursor.item/vnd.$AUTHORITY.$METADATA"
             STICKERS_CODE -> "vnd.android.cursor.dir/vnd.$AUTHORITY.$STICKERS"
             STICKERS_ASSET_CODE -> {
-                val lowerName = uri.lastPathSegment?.lowercase(Locale.ROOT).orEmpty()
-                when {
-                    lowerName.endsWith(".png") -> "image/png"
-                    lowerName.endsWith(".opus") -> "audio/ogg"
-                    lowerName.endsWith(".m4a") -> "audio/mp4"
-                    else -> "image/webp"
+                val ctx = context ?: return null
+                val segments = uri.pathSegments
+                if (segments.size != 3 || segments[0] != STICKERS_ASSET) {
+                    return null
                 }
+                val assetFile = StickerPackStore.resolveAssetFile(ctx, segments[1], segments[2])
+                    ?: return null
+                mimeTypeForAssetFileName(assetFile.name)
             }
 
             else -> throw IllegalArgumentException("Unknown URI: $uri")
@@ -201,5 +213,20 @@ class StickerContentProvider : ContentProvider() {
         const val STICKER_FILE_NAME_IN_QUERY = "sticker_file_name"
         const val STICKER_FILE_EMOJI_IN_QUERY = "sticker_emoji"
         const val STICKER_SOUND_FILE_NAME_IN_QUERY = "sticker_sound_file_name"
+    }
+}
+
+internal fun isReadOnlyOpenMode(mode: String?): Boolean {
+    return mode == "r"
+}
+
+internal fun mimeTypeForAssetFileName(fileName: String): String? {
+    if (fileName == StickerPackStore.TRAY_ICON_FILE) return "image/png"
+    if (!StickerPackStore.isAllowedStickerAssetFileName(fileName)) return null
+    val lower = fileName.lowercase(Locale.ROOT)
+    return when {
+        lower.endsWith(".webp") -> "image/webp"
+        lower.endsWith(".opus") -> "audio/ogg"
+        else -> null
     }
 }

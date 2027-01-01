@@ -15,6 +15,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.ceil
+import kotlin.math.floor
 
 data class ConvertedStickerFiles(
     val webpFile: File,
@@ -31,6 +33,17 @@ object StickerConverter {
     const val MAX_AUDIO_BYTES = 950_000L
     const val MAX_DURATION_SECONDS = 10
     const val TRIM_THRESHOLD_MS = 10_500L
+
+    internal const val MAX_EFFECTIVE_DURATION_SECONDS = 9.8f
+    internal const val MIN_EFFECTIVE_DURATION_SECONDS = 0.5f
+    internal const val MIN_ANIMATED_FRAMES = AnimatedWebpValidator.MIN_FRAME_COUNT
+
+    private const val MAX_TRIM_STEM_LENGTH = 120
+    private const val MAX_EXTENSION_LENGTH = 8
+    private const val DEFAULT_TRIM_STEM_FALLBACK = "video"
+    private const val DEFAULT_EXTENSION_FALLBACK = "mp4"
+    private val FORBIDDEN_FILENAME_CHARS = setOf('/', '\\', ':', '*', '?', '"', '<', '>', '|')
+    private val CONSECUTIVE_DOTS_REGEX = Regex("\\.{2,}")
 
     private inline fun probeDurationMsWith(configure: (MediaMetadataRetriever) -> Unit): Long {
         val retriever = MediaMetadataRetriever()
@@ -152,14 +165,14 @@ object StickerConverter {
         }
     }
 
-    private data class WebpPreset(
+    internal data class WebpPreset(
         val fps: Int,
         val internalSize: Int,
         val quality: Int,
         val maxDurationSec: Int,
     )
 
-    private val presets = listOf(
+    internal val presets = listOf(
         WebpPreset(fps = 24, internalSize = 512, quality = 65, maxDurationSec = 10),
         WebpPreset(fps = 24, internalSize = 360, quality = 55, maxDurationSec = 10),
         WebpPreset(fps = 20, internalSize = 300, quality = 45, maxDurationSec = 10),
@@ -168,6 +181,167 @@ object StickerConverter {
         WebpPreset(fps = 12, internalSize = 224, quality = 20, maxDurationSec = 8),
         WebpPreset(fps = 10, internalSize = 192, quality = 15, maxDurationSec = 6),
     )
+
+    private data class AcceptedStickerAttempt(
+        val effectiveDurationSeconds: Float,
+        val preset: WebpPreset,
+        val webpInfo: AnimatedWebpInfo,
+    )
+
+    internal sealed class StickerWebpEvaluation {
+        data class Valid(val info: AnimatedWebpInfo) : StickerWebpEvaluation()
+        data class TooLarge(val sizeBytes: Long) : StickerWebpEvaluation()
+        data class Rejected(
+            val reason: AnimatedWebpRejectionReason,
+            val detail: String,
+        ) : StickerWebpEvaluation()
+    }
+
+    internal fun computeEffectiveDurationSeconds(
+        requestedDurationSeconds: Float,
+        presetMaxDurationSeconds: Int,
+    ): Float {
+        val safeRequested = if (requestedDurationSeconds.isFinite()) {
+            requestedDurationSeconds
+        } else {
+            MAX_EFFECTIVE_DURATION_SECONDS
+        }
+        val presetCap = minOf(
+            presetMaxDurationSeconds.coerceAtLeast(1).toFloat(),
+            MAX_EFFECTIVE_DURATION_SECONDS,
+        )
+        return safeRequested.coerceIn(
+            minOf(MIN_EFFECTIVE_DURATION_SECONDS, presetCap),
+            presetCap,
+        )
+    }
+
+    internal fun maxFrameDurationMsForFps(fps: Int): Long {
+        val safeFps = fps.coerceAtLeast(1).toLong()
+        return (1_000L + safeFps - 1L) / safeFps
+    }
+
+    internal fun computeMaxVideoFrames(
+        effectiveDurationSeconds: Float,
+        fps: Int,
+    ): Int {
+        val safeFps = fps.coerceAtLeast(1)
+        val safeDuration = if (effectiveDurationSeconds.isFinite()) {
+            effectiveDurationSeconds.coerceIn(
+                MIN_EFFECTIVE_DURATION_SECONDS,
+                MAX_EFFECTIVE_DURATION_SECONDS,
+            )
+        } else {
+            MAX_EFFECTIVE_DURATION_SECONDS
+        }
+        val maxFrameMs = maxFrameDurationMsForFps(safeFps)
+        val whatsappHardCapFrames = (AnimatedWebpValidator.MAX_DURATION_MS / maxFrameMs)
+            .toInt()
+            .coerceAtLeast(MIN_ANIMATED_FRAMES)
+        val requestedFrames = floor(safeDuration.toDouble() * safeFps.toDouble()).toInt()
+        return minOf(requestedFrames, whatsappHardCapFrames).coerceAtLeast(MIN_ANIMATED_FRAMES)
+    }
+
+    internal fun validateOrPromoteStickerWebp(
+        webpFile: File,
+        maxBytes: Long = MAX_WEBP_BYTES,
+    ): StickerWebpEvaluation {
+        val effectiveLimit = minOf(maxBytes.coerceAtLeast(1L), AnimatedWebpValidator.WHATSAPP_MAX_FILE_BYTES)
+        if (!webpFile.isFile) {
+            return StickerWebpEvaluation.Rejected(
+                reason = AnimatedWebpRejectionReason.FILE_MISSING_OR_EMPTY,
+                detail = "El archivo del sticker no existe.",
+            )
+        }
+        val initialLength = webpFile.length()
+        if (initialLength <= 0L) {
+            return StickerWebpEvaluation.Rejected(
+                reason = AnimatedWebpRejectionReason.FILE_MISSING_OR_EMPTY,
+                detail = "El archivo del sticker está vacío.",
+            )
+        }
+        if (initialLength > effectiveLimit) {
+            return StickerWebpEvaluation.TooLarge(initialLength)
+        }
+
+        return when (val firstCheck = AnimatedWebpValidator.validate(webpFile, maxFileSizeBytes = effectiveLimit)) {
+            is AnimatedWebpValidationResult.Valid -> {
+                StickerWebpEvaluation.Valid(firstCheck.info)
+            }
+
+            is AnimatedWebpValidationResult.Invalid -> {
+                when (firstCheck.reason) {
+                    AnimatedWebpRejectionReason.FILE_TOO_LARGE -> {
+                        StickerWebpEvaluation.TooLarge(firstCheck.fileSizeBytes)
+                    }
+
+                    AnimatedWebpRejectionReason.NOT_ANIMATED,
+                    AnimatedWebpRejectionReason.MISSING_ANIM_CHUNK,
+                    AnimatedWebpRejectionReason.TOO_FEW_FRAMES -> {
+                        val rawBytes = runCatching { webpFile.readBytes() }.getOrNull()
+                            ?: return StickerWebpEvaluation.Rejected(
+                                reason = firstCheck.reason,
+                                detail = firstCheck.message,
+                            )
+                        when (
+                            val promoted = AnimatedWebpValidator.promoteSingleFrameToAnimatedWebp(
+                                bytes = rawBytes,
+                                maxOutputBytes = effectiveLimit,
+                            )
+                        ) {
+                            is SingleFramePromotionResult.Promoted -> {
+                                val written = runCatching {
+                                    webpFile.writeBytes(promoted.bytes)
+                                    true
+                                }.getOrDefault(false)
+                                if (!written) {
+                                    return StickerWebpEvaluation.Rejected(
+                                        reason = AnimatedWebpRejectionReason.TRUNCATED_OR_CORRUPT,
+                                        detail = "No se pudo guardar el sticker animado convertido.",
+                                    )
+                                }
+                                when (
+                                    val recheck = AnimatedWebpValidator.validate(
+                                        webpFile,
+                                        maxFileSizeBytes = effectiveLimit,
+                                    )
+                                ) {
+                                    is AnimatedWebpValidationResult.Valid -> {
+                                        StickerWebpEvaluation.Valid(recheck.info)
+                                    }
+
+                                    is AnimatedWebpValidationResult.Invalid -> {
+                                        StickerWebpEvaluation.Rejected(
+                                            reason = recheck.reason,
+                                            detail = recheck.message,
+                                        )
+                                    }
+                                }
+                            }
+
+                            is SingleFramePromotionResult.TooLarge -> {
+                                StickerWebpEvaluation.TooLarge(promoted.estimatedSizeBytes)
+                            }
+
+                            is SingleFramePromotionResult.Unsupported -> {
+                                StickerWebpEvaluation.Rejected(
+                                    reason = firstCheck.reason,
+                                    detail = promoted.reason,
+                                )
+                            }
+                        }
+                    }
+
+                    else -> {
+                        StickerWebpEvaluation.Rejected(
+                            reason = firstCheck.reason,
+                            detail = firstCheck.message,
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     suspend fun convertFromUri(
         context: Context,
@@ -237,8 +411,6 @@ object StickerConverter {
         } else {
             null
         }
-        val cappedDuration = requestedDurationSeconds.coerceIn(1f, MAX_DURATION_SECONDS.toFloat())
-
         val outWebp = File(workDir, "sticker_${UUID.randomUUID()}.webp")
         var outOpus: File? = null
 
@@ -248,14 +420,25 @@ object StickerConverter {
                 timeoutMs = CancellableProcessRunner.DEFAULT_TIMEOUT_MS,
                 isCancelled = isCancelled,
                 onBeforeAttempt = { index, preset ->
-                    val effectiveDur = minOf(preset.maxDurationSec.toFloat(), cappedDuration)
+                    runCatching { outWebp.delete() }
+                    val effectiveDur = computeEffectiveDurationSeconds(
+                        requestedDurationSeconds = requestedDurationSeconds,
+                        presetMaxDurationSeconds = preset.maxDurationSec,
+                    )
                     onLog(
                         "Optimizando sticker (${index + 1}/${presets.size} · " +
                             "${preset.fps} fps, ${preset.internalSize}px, ${String.format(Locale.US, "%.1f", effectiveDur)}s)...",
                     )
                 },
                 startProcess = { _, preset ->
-                    val effectiveDur = minOf(preset.maxDurationSec.toFloat(), cappedDuration)
+                    val effectiveDur = computeEffectiveDurationSeconds(
+                        requestedDurationSeconds = requestedDurationSeconds,
+                        presetMaxDurationSeconds = preset.maxDurationSec,
+                    )
+                    val maxFrames = computeMaxVideoFrames(
+                        effectiveDurationSeconds = effectiveDur,
+                        fps = preset.fps,
+                    )
                     val durArg = String.format(Locale.US, "%.2f", effectiveDur)
                     val scaleChain = if (preset.internalSize < 512) {
                         "scale=${preset.internalSize}:${preset.internalSize}:force_original_aspect_ratio=decrease," +
@@ -279,6 +462,8 @@ object StickerConverter {
                         add(inputFile.absolutePath)
                         add("-t")
                         add(durArg)
+                        add("-frames:v")
+                        add(maxFrames.toString())
                         add("-an")
                         add("-vf")
                         add(vf)
@@ -299,21 +484,38 @@ object StickerConverter {
                     startFfmpegProcess(args, extraLibDirs)
                 },
                 evaluate = { _, preset, runResult ->
-                    val effectiveDur = minOf(preset.maxDurationSec.toFloat(), cappedDuration)
-                    when {
-                        runResult.exitCode != 0 || !outWebp.isFile || outWebp.length() == 0L -> {
-                            AttemptOutcome.Retry(errorDetail = runResult.output.takeLast(400))
-                        }
+                    val effectiveDur = computeEffectiveDurationSeconds(
+                        requestedDurationSeconds = requestedDurationSeconds,
+                        presetMaxDurationSeconds = preset.maxDurationSec,
+                    )
+                    if (runResult.exitCode != 0 || !outWebp.isFile || outWebp.length() == 0L) {
+                        runCatching { outWebp.delete() }
+                        AttemptOutcome.Retry(errorDetail = runResult.output.takeLast(400))
+                    } else {
+                        when (val evaluation = validateOrPromoteStickerWebp(outWebp, MAX_WEBP_BYTES)) {
+                            is StickerWebpEvaluation.Valid -> {
+                                AttemptOutcome.Accepted(
+                                    AcceptedStickerAttempt(
+                                        effectiveDurationSeconds = effectiveDur,
+                                        preset = preset,
+                                        webpInfo = evaluation.info,
+                                    ),
+                                )
+                            }
 
-                        outWebp.length() <= MAX_WEBP_BYTES -> {
-                            AttemptOutcome.Accepted(effectiveDur to preset)
-                        }
+                            is StickerWebpEvaluation.TooLarge -> {
+                                runCatching { outWebp.delete() }
+                                onLog(
+                                    "Sticker pesó ${evaluation.sizeBytes / 1024} KB (> ${MAX_WEBP_BYTES / 1024} KB), recomprimiendo para WhatsApp...",
+                                )
+                                AttemptOutcome.Retry()
+                            }
 
-                        else -> {
-                            onLog(
-                                "Sticker pesó ${outWebp.length() / 1024} KB (> 490 KB), recomprimiendo para WhatsApp...",
-                            )
-                            AttemptOutcome.Retry()
+                            is StickerWebpEvaluation.Rejected -> {
+                                runCatching { outWebp.delete() }
+                                onLog("Sticker rechazado en validación (${evaluation.detail}), reintentando...")
+                                AttemptOutcome.Retry(errorDetail = evaluation.detail)
+                            }
                         }
                     }
                 },
@@ -322,7 +524,7 @@ object StickerConverter {
                 },
             )
 
-            val (chosenDuration, chosenPreset) = when (attemptsResult) {
+            val accepted = when (attemptsResult) {
                 is ProcessAttemptsResult.TimedOut -> {
                     runCatching { outWebp.delete() }
                     return Result.failure(IOException(attemptsResult.message))
@@ -330,33 +532,45 @@ object StickerConverter {
 
                 is ProcessAttemptsResult.Exhausted -> {
                     runCatching { outWebp.delete() }
-                    val detail = if (attemptsResult.lastError.isNotBlank()) {
-                        " (${attemptsResult.lastError})"
+                    val message = if (attemptsResult.lastError.isNotBlank()) {
+                        "No se pudo generar un sticker animado válido para WhatsApp (${attemptsResult.lastError})."
                     } else {
-                        ""
+                        "No se pudo comprimir el sticker por debajo de 500 KB para WhatsApp."
                     }
-                    return Result.failure(
-                        IOException("No se pudo comprimir el sticker por debajo de 500 KB para WhatsApp.$detail"),
-                    )
+                    return Result.failure(IOException(message))
                 }
 
                 is ProcessAttemptsResult.Succeeded -> attemptsResult.value
             }
 
-            if (!outWebp.isFile || outWebp.length() > MAX_WEBP_BYTES) {
-                runCatching { outWebp.delete() }
-                return Result.failure(
-                    IOException("No se pudo comprimir el sticker por debajo de 500 KB para WhatsApp."),
+            val validatedInfo = when (
+                val finalValidation = AnimatedWebpValidator.validate(
+                    file = outWebp,
+                    maxFileSizeBytes = MAX_WEBP_BYTES,
                 )
+            ) {
+                is AnimatedWebpValidationResult.Valid -> finalValidation.info
+                is AnimatedWebpValidationResult.Invalid -> {
+                    runCatching { outWebp.delete() }
+                    return Result.failure(
+                        IOException("No se pudo validar el sticker animado para WhatsApp: ${finalValidation.message}"),
+                    )
+                }
             }
+
+            val chosenPreset = accepted.preset
+            val audioDuration = minOf(
+                accepted.effectiveDurationSeconds,
+                (validatedInfo.totalDurationMs / 1000f).coerceAtLeast(MIN_EFFECTIVE_DURATION_SECONDS),
+            )
 
             ensureNotCancelled(isCancelled)
 
             // Extract mono Ogg Opus audio matching the sticker window (optional if video has no sound).
             val opusTarget = File(workDir, "sound_${UUID.randomUUID()}.opus")
             outOpus = opusTarget
-            val chosenDurArg = String.format(Locale.US, "%.2f", chosenDuration)
-            onLog("Extrayendo audio en formato Opus (${String.format(Locale.US, "%.1f", chosenDuration)}s)...")
+            val chosenDurArg = String.format(Locale.US, "%.2f", audioDuration)
+            onLog("Extrayendo audio en formato Opus (${String.format(Locale.US, "%.1f", audioDuration)}s)...")
             val audioArgs = buildList {
                 add(ffmpegBin.absolutePath)
                 add("-y")
@@ -408,7 +622,9 @@ object StickerConverter {
                 ConvertedStickerFiles(
                     webpFile = outWebp,
                     opusFile = validOpus,
-                    durationSeconds = chosenDuration.toInt().coerceAtLeast(1),
+                    durationSeconds = ceil(validatedInfo.totalDurationMs / 1000.0)
+                        .toInt()
+                        .coerceIn(1, MAX_DURATION_SECONDS),
                     fps = chosenPreset.fps,
                     internalSizePx = chosenPreset.internalSize,
                     webpQuality = chosenPreset.quality,
@@ -453,7 +669,11 @@ object StickerConverter {
             return Result.failure(err)
         }
 
-        val tempInput = File(workDir, "trim_src_${UUID.randomUUID()}.media")
+        val tempInput = try {
+            resolveSafeWorkFile(workDir, "trim_src_${UUID.randomUUID()}.media")
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
         var outFile: File? = null
         return try {
             copyUriToTempFile(context, sourceUri, tempInput, isCancelled).getOrElse { err ->
@@ -461,19 +681,22 @@ object StickerConverter {
             }
             ensureNotCancelled(isCancelled)
 
-            val isGif = originalFileName.lowercase(Locale.ROOT).endsWith(".gif")
-            val cleanStem = originalFileName
-                .substringBeforeLast('.', originalFileName)
-                .trim()
-                .ifEmpty { "video" }
-                .take(120)
-            val outExt = if (isGif) "gif" else "mp4"
+            val baseNameForExt = extractBaseName(originalFileName).trim()
+            val extDotIdx = baseNameForExt.lastIndexOf('.')
+            val rawInputExt = if (extDotIdx >= 0 && extDotIdx < baseNameForExt.length - 1) {
+                baseNameForExt.substring(extDotIdx + 1)
+            } else {
+                null
+            }
+            val isGif = sanitizeExtension(rawInputExt, fallback = DEFAULT_EXTENSION_FALLBACK) == "gif"
+            val cleanStem = sanitizeTrimOutputStem(originalFileName)
+            val outExt = sanitizeExtension(if (isGif) "gif" else "mp4")
             val outFileName = resolveTrimmedOutputFileName(
                 customOutputName = customOutputName,
                 defaultStem = cleanStem,
                 outExt = outExt,
             )
-            val targetFile = File(workDir, outFileName)
+            val targetFile = resolveSafeWorkFile(workDir, outFileName)
             outFile = targetFile
 
             val startArg = String.format(Locale.US, "%.2f", startSeconds.coerceAtLeast(0f))
@@ -573,35 +796,177 @@ object StickerConverter {
         }
     }
 
+    private fun extractBaseName(raw: String): String {
+        val lastSep = raw.lastIndexOfAny(charArrayOf('/', '\\'))
+        return if (lastSep >= 0) raw.substring(lastSep + 1) else raw
+    }
+
+    private fun stripControlChars(raw: String): String = buildString(raw.length) {
+        for (ch in raw) {
+            if (ch == '\u0000' || Character.isISOControl(ch)) continue
+            append(ch)
+        }
+    }
+
+    private fun cleanStemOrNull(raw: String): String? {
+        val filtered = buildString(raw.length) {
+            for (ch in raw) {
+                if (ch == '\u0000' || Character.isISOControl(ch) || ch in FORBIDDEN_FILENAME_CHARS) {
+                    continue
+                }
+                append(ch)
+            }
+        }
+        val collapsedDots = CONSECUTIVE_DOTS_REGEX.replace(filtered, ".")
+        val trimmed = collapsedDots.trim { it == '.' || it.isWhitespace() }
+        if (trimmed.isEmpty() || trimmed == "." || trimmed == "..") {
+            return null
+        }
+        var truncated = if (trimmed.length > MAX_TRIM_STEM_LENGTH) {
+            trimmed.substring(0, MAX_TRIM_STEM_LENGTH)
+        } else {
+            trimmed
+        }
+        if (truncated.isNotEmpty() && Character.isHighSurrogate(truncated.last())) {
+            truncated = truncated.dropLast(1)
+        }
+        val finalStem = truncated.trim { it == '.' || it.isWhitespace() }
+        return if (finalStem.isEmpty() || finalStem == "." || finalStem == "..") {
+            null
+        } else {
+            finalStem
+        }
+    }
+
+    internal fun sanitizeTrimOutputStem(
+        originalFileName: String?,
+        fallback: String = DEFAULT_TRIM_STEM_FALLBACK,
+    ): String {
+        val safeFallback = cleanStemOrNull(extractBaseName(fallback)) ?: DEFAULT_TRIM_STEM_FALLBACK
+        if (originalFileName.isNullOrBlank()) {
+            return safeFallback
+        }
+        val baseName = stripControlChars(extractBaseName(originalFileName))
+        if (baseName.isBlank()) {
+            return safeFallback
+        }
+        val dotIdx = baseName.lastIndexOf('.')
+        val stemWithoutExt = if (dotIdx >= 0) baseName.substring(0, dotIdx) else baseName
+        return cleanStemOrNull(stemWithoutExt) ?: safeFallback
+    }
+
+    private fun cleanExtensionOrNull(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val trimmed = raw.trim()
+        val withoutDot = if (trimmed.startsWith('.')) trimmed.substring(1) else trimmed
+        val normalized = withoutDot.lowercase(Locale.ROOT)
+        if (normalized.length !in 1..MAX_EXTENSION_LENGTH) return null
+        if (!normalized.all { it in 'a'..'z' || it in '0'..'9' }) return null
+        return normalized
+    }
+
+    internal fun sanitizeExtension(
+        ext: String?,
+        fallback: String = DEFAULT_EXTENSION_FALLBACK,
+    ): String {
+        val safeFallback = cleanExtensionOrNull(fallback) ?: DEFAULT_EXTENSION_FALLBACK
+        return cleanExtensionOrNull(ext) ?: safeFallback
+    }
+
+    internal fun resolveSafeWorkFile(workDir: File, fileName: String): File {
+        if (fileName.isBlank()) {
+            throw IllegalArgumentException("El nombre de archivo no puede estar vacío.")
+        }
+        if (
+            fileName.contains('/') ||
+            fileName.contains('\\') ||
+            fileName.contains('\u0000') ||
+            fileName.any { Character.isISOControl(it) } ||
+            fileName == "." ||
+            fileName == ".."
+        ) {
+            throw IllegalArgumentException("Nombre de archivo inseguro.")
+        }
+
+        val canonicalWorkDir = try {
+            workDir.canonicalFile
+        } catch (e: IOException) {
+            throw IllegalArgumentException("No se pudo resolver la carpeta de trabajo.", e)
+        }
+        val workDirPath = canonicalWorkDir.path
+        val expectedPrefix = if (workDirPath.endsWith(File.separator)) {
+            workDirPath
+        } else {
+            workDirPath + File.separator
+        }
+
+        val candidate = File(canonicalWorkDir, fileName)
+        val candidateParent = try {
+            candidate.parentFile?.canonicalFile
+        } catch (e: IOException) {
+            throw IllegalArgumentException("No se pudo resolver la ruta padre de salida.", e)
+        }
+        val canonicalCandidate = try {
+            candidate.canonicalFile
+        } catch (e: IOException) {
+            throw IllegalArgumentException("No se pudo resolver la ruta de salida.", e)
+        }
+        val canonicalParent = try {
+            canonicalCandidate.parentFile?.canonicalFile
+        } catch (e: IOException) {
+            throw IllegalArgumentException("No se pudo resolver el directorio padre de salida.", e)
+        }
+
+        if (
+            !canonicalCandidate.path.startsWith(expectedPrefix) ||
+            candidateParent != canonicalWorkDir ||
+            canonicalParent != canonicalWorkDir
+        ) {
+            throw IllegalArgumentException(
+                "La ruta resuelta escapa de la carpeta de trabajo permitida.",
+            )
+        }
+        return canonicalCandidate
+    }
+
     internal fun resolveTrimmedOutputFileName(
         customOutputName: String?,
         defaultStem: String,
         outExt: String,
     ): String {
+        val safeStem = cleanStemOrNull(extractBaseName(defaultStem)) ?: DEFAULT_TRIM_STEM_FALLBACK
+        val safeExt = sanitizeExtension(outExt)
+        val defaultName = "${safeStem}_recorte.$safeExt"
+
         val raw = customOutputName?.trim().orEmpty()
         if (raw.isEmpty()) {
-            return "${defaultStem}_recorte.$outExt"
+            return defaultName
         }
-        val sanitized = DownloadHistoryStore.sanitizeNewFileName(raw, "video.$outExt")
+        val sanitized = DownloadHistoryStore.sanitizeNewFileName(raw, "video.$safeExt")
             .getOrNull()
-            ?: return "${defaultStem}_recorte.$outExt"
+            ?: return defaultName
 
-        val normalizedExt = outExt.lowercase(Locale.ROOT)
         val dotIdx = sanitized.lastIndexOf('.')
         if (dotIdx > 0 && dotIdx < sanitized.length - 1) {
             val ext = sanitized.substring(dotIdx + 1).lowercase(Locale.ROOT)
-            if (ext == normalizedExt) {
-                return sanitized
+            if (ext == safeExt) {
+                val customStem = cleanStemOrNull(sanitized.substring(0, dotIdx))
+                    ?: return defaultName
+                return "$customStem.$safeExt"
             }
             val knownMediaExts = setOf("mp4", "mkv", "webm", "mov", "m4v", "gif", "avi")
             return if (ext in knownMediaExts) {
-                val stem = sanitized.substring(0, dotIdx).trim().ifEmpty { defaultStem }
-                "$stem.$normalizedExt"
+                val customStem = cleanStemOrNull(sanitized.substring(0, dotIdx))
+                    ?: safeStem
+                "$customStem.$safeExt"
             } else {
-                "$sanitized.$normalizedExt"
+                val customStem = cleanStemOrNull(sanitized)
+                    ?: return defaultName
+                "$customStem.$safeExt"
             }
         }
-        return "$sanitized.$normalizedExt"
+        val customStem = cleanStemOrNull(sanitized) ?: return defaultName
+        return "$customStem.$safeExt"
     }
 
     private class AndroidManagedProcess(

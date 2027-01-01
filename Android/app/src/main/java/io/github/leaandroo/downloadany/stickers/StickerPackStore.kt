@@ -8,8 +8,12 @@ import androidx.core.content.ContextCompat
 import io.github.leaandroo.downloadany.R
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
+import java.util.Locale
 import java.util.UUID
 
 data class StickerEntry(
@@ -56,22 +60,31 @@ object StickerPackStore {
     }
 
     fun ensureTrayIcon(context: Context): File {
-        val trayFile = File(packDir(context), TRAY_ICON_FILE)
-        if (trayFile.isFile && trayFile.length() in 100L..50_000L) {
+        synchronized(lock) {
+            val trayFile = File(packDir(context), TRAY_ICON_FILE)
+            if (trayFile.isFile && trayFile.length() in 100L..50_000L) {
+                return trayFile
+            }
+            val drawable = ContextCompat.getDrawable(context, R.mipmap.ic_launcher)
+            val bitmap = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
+            val pngBytes = try {
+                val canvas = Canvas(bitmap)
+                if (drawable != null) {
+                    drawable.setBounds(0, 0, 96, 96)
+                    drawable.draw(canvas)
+                }
+                ByteArrayOutputStream().use { out ->
+                    if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                        throw IOException("Could not encode tray icon PNG")
+                    }
+                    out.toByteArray()
+                }
+            } finally {
+                bitmap.recycle()
+            }
+            writeBytesAtomically(trayFile, pngBytes)
             return trayFile
         }
-        val drawable = ContextCompat.getDrawable(context, R.mipmap.ic_launcher)
-        val bitmap = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        if (drawable != null) {
-            drawable.setBounds(0, 0, 96, 96)
-            drawable.draw(canvas)
-        }
-        trayFile.outputStream().use { out ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-        }
-        bitmap.recycle()
-        return trayFile
     }
 
     fun loadPack(context: Context): StickerPackState {
@@ -84,10 +97,14 @@ object StickerPackStore {
             }
             val parsed = deserializePack(runCatching { metaFile.readText(Charsets.UTF_8) }.getOrDefault(""))
             val alive = parsed.stickers.filter { entry ->
-                File(dir, entry.imageFileName).isFile
+                isAllowedStickerAssetFileName(entry.imageFileName) &&
+                    resolveAllowedAssetFile(dir, setOf(entry.imageFileName), entry.imageFileName) != null
             }.map { entry ->
                 val imgLen = File(dir, entry.imageFileName).length().coerceAtLeast(0L)
-                val validSound = entry.soundFileName?.takeIf { File(dir, it).isFile }
+                val validSound = entry.soundFileName?.takeIf { snd ->
+                    isAllowedStickerAssetFileName(snd) &&
+                        resolveAllowedAssetFile(dir, setOf(snd), snd) != null
+                }
                 val soundLen = validSound?.let { File(dir, it).length().coerceAtLeast(0L) } ?: 0L
                 entry.copy(
                     soundFileName = validSound,
@@ -95,7 +112,10 @@ object StickerPackStore {
                     soundSizeBytes = soundLen,
                 )
             }
-            val state = parsed.copy(stickers = alive)
+            val state = parsed.copy(
+                trayImageFile = TRAY_ICON_FILE,
+                stickers = alive,
+            )
             if (alive.size != parsed.stickers.size) {
                 writePackMeta(dir, state)
             }
@@ -125,6 +145,14 @@ object StickerPackStore {
             }
             if (!webpTempFile.isFile || webpTempFile.length() == 0L) {
                 return Result.failure(IOException("El archivo del sticker no es válido."))
+            }
+            when (val validation = AnimatedWebpValidator.validate(webpTempFile)) {
+                is AnimatedWebpValidationResult.Valid -> Unit
+                is AnimatedWebpValidationResult.Invalid -> {
+                    return Result.failure(
+                        IOException("El sticker no cumple los requisitos de WhatsApp: ${validation.message}"),
+                    )
+                }
             }
 
             val dir = packDir(context)
@@ -203,14 +231,83 @@ object StickerPackStore {
 
     fun resolveAssetFile(context: Context, packId: String, fileName: String): File? {
         if (packId != PACK_ID) return null
-        if (fileName.isBlank() || fileName.contains('/') || fileName.contains('\\') || fileName.contains("..")) {
+        if (!isSafeSingleFileName(fileName)) return null
+        if (fileName != TRAY_ICON_FILE && !isAllowedStickerAssetFileName(fileName)) return null
+        synchronized(lock) {
+            val dir = packDir(context)
+            if (fileName == TRAY_ICON_FILE) {
+                ensureTrayIcon(context)
+                return resolveAllowedAssetFile(
+                    packDir = dir,
+                    allowedStickerFileNames = emptySet(),
+                    requestedFileName = fileName,
+                )
+            }
+            val pack = loadPack(context)
+            return resolveAllowedAssetFile(
+                packDir = dir,
+                allowedStickerFileNames = allowedStickerAssetFileNames(pack),
+                requestedFileName = fileName,
+            )
+        }
+    }
+
+    internal fun isSafeSingleFileName(fileName: String): Boolean {
+        if (fileName.isBlank()) return false
+        if (fileName != fileName.trim()) return false
+        if (fileName == "." || fileName == "..") return false
+        if (fileName.indexOf('\u0000') >= 0) return false
+        if (fileName.contains('/') || fileName.contains('\\') || fileName.contains("..")) {
+            return false
+        }
+        return true
+    }
+
+    internal fun isAllowedStickerAssetFileName(fileName: String): Boolean {
+        if (!isSafeSingleFileName(fileName)) return false
+        val lower = fileName.lowercase(Locale.ROOT)
+        if (lower == META_FILE) return false
+        if (lower.endsWith(".tmp") || lower.endsWith(".bak")) return false
+        return lower.endsWith(".webp") || lower.endsWith(".opus")
+    }
+
+    internal fun allowedStickerAssetFileNames(pack: StickerPackState): Set<String> {
+        return buildSet {
+            for (sticker in pack.stickers) {
+                if (isAllowedStickerAssetFileName(sticker.imageFileName)) {
+                    add(sticker.imageFileName)
+                }
+                sticker.soundFileName
+                    ?.takeIf { isAllowedStickerAssetFileName(it) }
+                    ?.let { add(it) }
+            }
+        }
+    }
+
+    internal fun resolveAllowedAssetFile(
+        packDir: File,
+        allowedStickerFileNames: Set<String>,
+        requestedFileName: String,
+    ): File? {
+        if (!isSafeSingleFileName(requestedFileName)) return null
+        val isAllowed = requestedFileName == TRAY_ICON_FILE ||
+            (requestedFileName in allowedStickerFileNames && isAllowedStickerAssetFileName(requestedFileName))
+        if (!isAllowed) return null
+
+        val canonicalBase = runCatching { packDir.canonicalFile }.getOrNull() ?: return null
+        if (!canonicalBase.isDirectory) return null
+
+        val candidate = File(canonicalBase, requestedFileName)
+        val canonicalCandidate = runCatching { candidate.canonicalFile }.getOrNull() ?: return null
+
+        val basePath = canonicalBase.path
+        val expectedPrefix = if (basePath.endsWith(File.separator)) basePath else basePath + File.separator
+        val canonicalPath = canonicalCandidate.path
+        if (!canonicalPath.startsWith(expectedPrefix) || canonicalPath != expectedPrefix + requestedFileName) {
             return null
         }
-        if (fileName == TRAY_ICON_FILE) {
-            return ensureTrayIcon(context)
-        }
-        val file = File(packDir(context), fileName)
-        return file.takeIf { it.isFile }
+
+        return canonicalCandidate.takeIf { it.isFile }
     }
 
     fun serializePack(pack: StickerPackState): String {
@@ -292,8 +389,71 @@ object StickerPackStore {
         }.getOrElse { StickerPackState() }
     }
 
+    internal fun writeBytesAtomically(target: File, bytes: ByteArray) {
+        writeAtomically(target) { out ->
+            out.write(bytes)
+        }
+    }
+
+    internal fun writeAtomically(target: File, writer: (OutputStream) -> Unit) {
+        val absoluteTarget = target.absoluteFile
+        if (absoluteTarget.isDirectory) {
+            throw IOException("Target path is a directory: ${absoluteTarget.absolutePath}")
+        }
+        val parent = absoluteTarget.parentFile
+            ?: throw IOException("Missing parent directory for ${absoluteTarget.name}")
+        if (!parent.exists() && !parent.mkdirs() && !parent.isDirectory) {
+            throw IOException("Could not create directory ${parent.absolutePath}")
+        }
+
+        val safePrefix = ".${absoluteTarget.name.ifEmpty { "file" }}."
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val tmpFile = File.createTempFile(safePrefix, ".tmp", parent)
+        try {
+            FileOutputStream(tmpFile).use { fos ->
+                writer(fos)
+                fos.flush()
+                fos.fd.sync()
+            }
+            replaceFileAtomically(tmpFile, absoluteTarget, parent)
+        } catch (t: Throwable) {
+            runCatching { tmpFile.delete() }
+            throw t
+        }
+    }
+
+    private fun replaceFileAtomically(tmpFile: File, target: File, parent: File) {
+        if (tmpFile.renameTo(target)) {
+            return
+        }
+        if (target.isDirectory) {
+            throw IOException("Target path is a directory: ${target.absolutePath}")
+        }
+        if (!target.exists()) {
+            throw IOException("Could not move temporary file into ${target.name}")
+        }
+
+        // Fallback for filesystems where `renameTo` refuses to overwrite an existing file (e.g. Windows):
+        // move `target` to a sibling backup, move `tmpFile` into `target`, and roll back if the move fails.
+        val backupFile = File(parent, ".${target.name}.${UUID.randomUUID()}.bak")
+        if (!target.renameTo(backupFile)) {
+            throw IOException("Could not replace ${target.name} atomically")
+        }
+        if (tmpFile.renameTo(target)) {
+            runCatching { backupFile.delete() }
+            return
+        }
+
+        // Rollback so the original destination is never lost.
+        backupFile.renameTo(target)
+        throw IOException("Could not replace ${target.name} atomically")
+    }
+
     private fun writePackMeta(dir: File, state: StickerPackState) {
-        File(dir, META_FILE).writeText(serializePack(state), Charsets.UTF_8)
+        writeBytesAtomically(
+            File(dir, META_FILE),
+            serializePack(state).toByteArray(Charsets.UTF_8),
+        )
     }
 
     private fun notifyProviderChanged(context: Context) {

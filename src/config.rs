@@ -1,6 +1,11 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static CONFIG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DownloadMode {
@@ -319,12 +324,61 @@ impl DownloadConfig {
         let Some(path) = Self::config_file_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+        let _ = self.save_to_path(&path);
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
+        let payload = serde_json::to_vec_pretty(self)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent)?;
+
+        let base_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+
+        let (tmp_path, mut file) = {
+            let mut attempt = 0usize;
+            loop {
+                let seq = CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let candidate = parent.join(format!(".{base_name}.tmp.{pid}.{nanos}.{seq}"));
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(file) => break (candidate, file),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 32 => {
+                        attempt += 1;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+
+        let write_res = (|| -> io::Result<()> {
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
-        }
+
+        crate::bundled::replace_file_atomically(&tmp_path, path)
     }
 }
 
@@ -453,5 +507,117 @@ mod tests {
 
         cfg.output_dir = "  /tmp/my-folder  ".to_string();
         assert_eq!(cfg.effective_output_dir(), PathBuf::from("/tmp/my-folder"));
+    }
+
+    fn make_temp_config_dir(prefix: &str) -> PathBuf {
+        let id = CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "download-any-config-test-{prefix}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn list_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn save_to_path_creates_and_overwrites_atomically_without_residual_temps() {
+        let root = make_temp_config_dir("atomic-save");
+        let nested_dir = root.join("nested").join("download-any");
+        let config_path = nested_dir.join("config.json");
+
+        let first = DownloadConfig {
+            mode: DownloadMode::VideoAndAudio,
+            quality: VideoQuality::P1080,
+            output_dir: "/tmp/first-downloads".to_string(),
+            last_seen_changelog_version: "0.5.2".to_string(),
+            ..Default::default()
+        };
+        first.save_to_path(&config_path).expect("initial atomic save");
+        assert!(config_path.is_file());
+        let parsed_first: DownloadConfig =
+            serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(parsed_first.output_dir, "/tmp/first-downloads");
+        assert_eq!(parsed_first.last_seen_changelog_version, "0.5.2");
+        assert_eq!(list_entries(&nested_dir), vec!["config.json"]);
+
+        let second = DownloadConfig {
+            mode: DownloadMode::AudioOnly,
+            quality: VideoQuality::P2160,
+            audio_format: AudioFormat::Flac,
+            output_dir: "/tmp/second-downloads".to_string(),
+            auto_delete_after: AutoDeleteAfter::OneWeek,
+            last_seen_changelog_version: "0.5.3".to_string(),
+            ..Default::default()
+        };
+        second
+            .save_to_path(&config_path)
+            .expect("overwrite atomic save");
+        let parsed_second: DownloadConfig =
+            serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(parsed_second.mode, DownloadMode::AudioOnly);
+        assert_eq!(parsed_second.quality, VideoQuality::P2160);
+        assert_eq!(parsed_second.audio_format, AudioFormat::Flac);
+        assert_eq!(parsed_second.output_dir, "/tmp/second-downloads");
+        assert_eq!(parsed_second.auto_delete_after, AutoDeleteAfter::OneWeek);
+        assert_eq!(parsed_second.last_seen_changelog_version, "0.5.3");
+        assert_eq!(list_entries(&nested_dir), vec!["config.json"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_to_path_preserves_existing_config_and_cleans_temp_on_failure() {
+        let root = make_temp_config_dir("atomic-fail");
+
+        // Attempting to overwrite a directory must fail cleanly without leaving temp files.
+        let dir_target = root.join("config.json");
+        fs::create_dir_all(&dir_target).unwrap();
+        let cfg = DownloadConfig::default();
+        assert!(cfg.save_to_path(&dir_target).is_err());
+        assert!(dir_target.is_dir());
+        assert_eq!(list_entries(&root), vec!["config.json"]);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let file_dir = root.join("locked-case");
+            let file_target = file_dir.join("config.json");
+            let original = DownloadConfig {
+                output_dir: "/tmp/original-safe".to_string(),
+                ..Default::default()
+            };
+            original.save_to_path(&file_target).unwrap();
+            let original_raw = fs::read_to_string(&file_target).unwrap();
+
+            let lock_handle = OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&file_target)
+                .unwrap();
+
+            let replacement = DownloadConfig {
+                output_dir: "/tmp/should-not-overwrite".to_string(),
+                ..Default::default()
+            };
+            assert!(replacement.save_to_path(&file_target).is_err());
+            drop(lock_handle);
+
+            assert_eq!(fs::read_to_string(&file_target).unwrap(), original_raw);
+            assert_eq!(list_entries(&file_dir), vec!["config.json"]);
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

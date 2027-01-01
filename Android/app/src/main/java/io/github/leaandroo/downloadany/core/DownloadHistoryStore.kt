@@ -1,5 +1,6 @@
 package io.github.leaandroo.downloadany.core
 
+import android.app.RecoverableSecurityException
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
@@ -10,6 +11,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import androidx.annotation.RequiresApi
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import java.io.ByteArrayOutputStream
@@ -43,13 +45,131 @@ sealed class OpenTargetResult<out T> {
  */
 object DownloadHistoryStore {
 
-    private const val MAX_ITEMS = 500
+    internal const val MAX_ITEMS = 500
     internal const val DOWNLOADS_SUBFOLDER = "DownloadAny"
+    internal const val DEFAULT_DOWNLOADS_DIRECTORY = "Download"
+    internal const val MEDIA_STORE_RELATIVE_PATH_COLUMN = "relative_path"
+    internal const val SCOPED_STORAGE_MIN_SDK = 29 // Build.VERSION_CODES.Q
     internal const val FILE_PROVIDER_SUFFIX = ".fileprovider"
     private const val MANAGED_MANIFEST_FILE_NAME = "managed_downloads.json"
     private const val MANIFEST_VERSION = 1
 
     private val lock = Any()
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private object Api29SecurityHelper {
+        fun isRecoverable(err: Throwable): Boolean = err is RecoverableSecurityException
+    }
+
+    internal enum class StorageMutationOperation {
+        DELETE,
+        RENAME,
+    }
+
+    internal fun shouldUseFileSystemFallback(sdkInt: Int): Boolean {
+        return sdkInt < SCOPED_STORAGE_MIN_SDK
+    }
+
+    private fun normalizeManagedRelativeBasePath(
+        folderName: String,
+        downloadsDirectory: String,
+    ): String {
+        val cleanDownloads = downloadsDirectory.trim().replace('\\', '/').trim('/')
+        val cleanFolder = folderName.trim().replace('\\', '/').trim('/')
+        return when {
+            cleanDownloads.isEmpty() -> cleanFolder
+            cleanFolder.isEmpty() -> cleanDownloads
+            else -> "$cleanDownloads/$cleanFolder"
+        }
+    }
+
+    internal fun buildMediaStoreRelativePathSelection(
+        folderName: String = DOWNLOADS_SUBFOLDER,
+        downloadsDirectory: String = DEFAULT_DOWNLOADS_DIRECTORY,
+    ): Pair<String, Array<String>> {
+        val basePath = normalizeManagedRelativeBasePath(folderName, downloadsDirectory)
+        val selection =
+            "($MEDIA_STORE_RELATIVE_PATH_COLUMN = ? OR $MEDIA_STORE_RELATIVE_PATH_COLUMN = ? OR $MEDIA_STORE_RELATIVE_PATH_COLUMN LIKE ?)"
+        val selectionArgs = arrayOf(
+            "$basePath/",
+            basePath,
+            "$basePath/%",
+        )
+        return selection to selectionArgs
+    }
+
+    internal fun matchesManagedRelativePath(
+        relativePath: String?,
+        folderName: String = DOWNLOADS_SUBFOLDER,
+        downloadsDirectory: String = DEFAULT_DOWNLOADS_DIRECTORY,
+    ): Boolean {
+        if (relativePath.isNullOrBlank()) return false
+        val basePath = normalizeManagedRelativeBasePath(folderName, downloadsDirectory)
+        if (basePath.isEmpty()) return false
+
+        val normalized = relativePath
+            .trim()
+            .replace('\\', '/')
+            .trimStart('/')
+        if (normalized.isEmpty()) return false
+
+        val segments = normalized.split('/')
+        if (segments.any { it == ".." }) return false
+
+        val normalizedLower = normalized.lowercase(Locale.ROOT)
+        val baseLower = basePath.lowercase(Locale.ROOT)
+        return normalizedLower == baseLower ||
+            normalizedLower == "$baseLower/" ||
+            normalizedLower.startsWith("$baseLower/")
+    }
+
+    internal fun formatStorageMutationError(
+        operation: StorageMutationOperation,
+        isRecoverableSecurity: Boolean,
+        isSecurityException: Boolean,
+        fallbackDetail: String? = null,
+    ): String {
+        return when {
+            isRecoverableSecurity -> when (operation) {
+                StorageMutationOperation.DELETE ->
+                    "Android requiere permiso adicional para borrar este archivo porque no pertenece a esta instalación de la app. Borralo desde el gestor de archivos."
+                StorageMutationOperation.RENAME ->
+                    "Android requiere permiso adicional para renombrar este archivo porque no pertenece a esta instalación de la app. Renombralo desde el gestor de archivos."
+            }
+
+            isSecurityException -> when (operation) {
+                StorageMutationOperation.DELETE ->
+                    "Sin permiso para borrar este archivo desde la app."
+                StorageMutationOperation.RENAME ->
+                    "Sin permiso para renombrar este archivo desde la app."
+            }
+
+            else -> fallbackDetail?.takeIf { it.isNotBlank() } ?: when (operation) {
+                StorageMutationOperation.DELETE -> "No se pudo borrar el archivo."
+                StorageMutationOperation.RENAME -> "No se pudo renombrar el archivo."
+            }
+        }
+    }
+
+    private fun isRecoverableSecurityError(err: Throwable): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            Api29SecurityHelper.isRecoverable(err)
+    }
+
+    private fun mapStorageMutationException(
+        err: Throwable,
+        operation: StorageMutationOperation,
+    ): IllegalStateException {
+        val isRecoverable = isRecoverableSecurityError(err)
+        val isSecurity = isRecoverable || err is SecurityException
+        val message = formatStorageMutationError(
+            operation = operation,
+            isRecoverableSecurity = isRecoverable,
+            isSecurityException = isSecurity,
+            fallbackDetail = err.localizedMessage,
+        )
+        return IllegalStateException(message, err)
+    }
 
     internal data class ManagedDownloadEntry(
         val key: String,
@@ -753,15 +873,26 @@ object DownloadHistoryStore {
         return Result.success(finalName)
     }
 
+    internal fun orderAndLimitDownloads(
+        items: List<DownloadHistoryItem>,
+        maxItems: Int? = MAX_ITEMS,
+    ): List<DownloadHistoryItem> {
+        val sorted = items.sortedByDescending { it.downloadedAtMillis }
+        return when {
+            maxItems == null -> sorted
+            maxItems <= 0 -> emptyList()
+            else -> sorted.take(maxItems)
+        }
+    }
+
     fun listDownloadsInFolder(
         context: Context,
         outputTreeUri: String,
+        maxItems: Int? = MAX_ITEMS,
     ): List<DownloadHistoryItem> {
         synchronized(lock) {
             val found = scanFolderForMedia(context.applicationContext, outputTreeUri)
-            return found
-                .sortedByDescending { it.downloadedAtMillis }
-                .take(MAX_ITEMS)
+            return orderAndLimitDownloads(found, maxItems)
         }
     }
 
@@ -842,45 +973,37 @@ object DownloadHistoryStore {
         }
     }
 
-    fun countExpiredManaged(
-        context: Context,
-        outputTreeUri: String,
+    internal fun countExpiredManagedWithScanner(
+        manifestFile: File,
         maxAgeMillis: Long,
         nowMillis: Long = System.currentTimeMillis(),
+        listAllDownloads: () -> List<DownloadHistoryItem>,
     ): Int {
         if (maxAgeMillis <= 0L) return 0
-        val appContext = context.applicationContext
-        val managedKeys = loadManagedKeysFromFile(manifestFile(appContext))
+        val managedKeys = loadManagedKeysFromFile(manifestFile)
         if (managedKeys.isEmpty()) return 0
-        val all = synchronized(lock) {
-            scanFolderForMedia(appContext, outputTreeUri)
-        }
+        val all = listAllDownloads()
         return filterExpiredManagedItems(all, managedKeys, maxAgeMillis, nowMillis).size
     }
 
-    fun cleanupExpired(
-        context: Context,
-        outputTreeUri: String,
+    internal fun cleanupExpiredWithScanner(
+        manifestFile: File,
         maxAgeMillis: Long,
         nowMillis: Long = System.currentTimeMillis(),
+        listAllDownloads: () -> List<DownloadHistoryItem>,
+        deleteItem: (DownloadHistoryItem) -> Result<Unit>,
     ): Int {
         if (maxAgeMillis <= 0L) return 0
-        val appContext = context.applicationContext
-        val manifest = manifestFile(appContext)
-        val managedKeys = loadManagedKeysFromFile(manifest)
+        val managedKeys = loadManagedKeysFromFile(manifestFile)
         if (managedKeys.isEmpty()) return 0
 
-        val all = synchronized(lock) {
-            scanFolderForMedia(appContext, outputTreeUri)
-        }
+        val all = listAllDownloads()
         val expired = filterExpiredManagedItems(all, managedKeys, maxAgeMillis, nowMillis)
         var deletedCount = 0
         val deletedKeys = ArrayList<String>()
         for (item in expired) {
             val key = canonicalManagedKey(item.uriString)
-            val deleted = synchronized(lock) {
-                deleteItemWithoutManifestUpdate(appContext, item)
-            }
+            val deleted = deleteItem(item)
             if (deleted.isSuccess) {
                 deletedCount += 1
                 if (key != null) {
@@ -889,9 +1012,110 @@ object DownloadHistoryStore {
             }
         }
         if (deletedKeys.isNotEmpty()) {
-            removeManagedKeysInFile(manifest, deletedKeys)
+            removeManagedKeysInFile(manifestFile, deletedKeys)
         }
         return deletedCount
+    }
+
+    private fun deleteResolvedFileUri(item: DownloadHistoryItem): Result<Unit> {
+        val file = resolveFileFromFileUri(item.uriString)
+            ?: return Result.failure(IllegalStateException("Ruta de archivo inválida."))
+        if (file.exists() && !file.delete()) {
+            return Result.failure(IllegalStateException("No se pudo borrar el archivo."))
+        }
+        return Result.success(Unit)
+    }
+
+    internal fun countExpiredManagedInDirectory(
+        dir: File,
+        manifestFile: File,
+        maxAgeMillis: Long,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Int {
+        return countExpiredManagedWithScanner(
+            manifestFile = manifestFile,
+            maxAgeMillis = maxAgeMillis,
+            nowMillis = nowMillis,
+            listAllDownloads = {
+                listDownloadsInDirectory(
+                    dir = dir,
+                    maxItems = null,
+                    nowMillis = nowMillis,
+                )
+            },
+        )
+    }
+
+    internal fun cleanupExpiredInDirectory(
+        dir: File,
+        manifestFile: File,
+        maxAgeMillis: Long,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Int {
+        return cleanupExpiredWithScanner(
+            manifestFile = manifestFile,
+            maxAgeMillis = maxAgeMillis,
+            nowMillis = nowMillis,
+            listAllDownloads = {
+                listDownloadsInDirectory(
+                    dir = dir,
+                    maxItems = null,
+                    nowMillis = nowMillis,
+                )
+            },
+            deleteItem = { item ->
+                synchronized(lock) {
+                    deleteResolvedFileUri(item)
+                }
+            },
+        )
+    }
+
+    fun countExpiredManaged(
+        context: Context,
+        outputTreeUri: String,
+        maxAgeMillis: Long,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Int {
+        val appContext = context.applicationContext
+        return countExpiredManagedWithScanner(
+            manifestFile = manifestFile(appContext),
+            maxAgeMillis = maxAgeMillis,
+            nowMillis = nowMillis,
+            listAllDownloads = {
+                listDownloadsInFolder(
+                    context = appContext,
+                    outputTreeUri = outputTreeUri,
+                    maxItems = null,
+                )
+            },
+        )
+    }
+
+    fun cleanupExpired(
+        context: Context,
+        outputTreeUri: String,
+        maxAgeMillis: Long,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Int {
+        val appContext = context.applicationContext
+        return cleanupExpiredWithScanner(
+            manifestFile = manifestFile(appContext),
+            maxAgeMillis = maxAgeMillis,
+            nowMillis = nowMillis,
+            listAllDownloads = {
+                listDownloadsInFolder(
+                    context = appContext,
+                    outputTreeUri = outputTreeUri,
+                    maxItems = null,
+                )
+            },
+            deleteItem = { item ->
+                synchronized(lock) {
+                    deleteItemWithoutManifestUpdate(appContext, item)
+                }
+            },
+        )
     }
 
     internal fun isTempDownloadArtifact(name: String): Boolean {
@@ -919,7 +1143,10 @@ object DownloadHistoryStore {
     internal fun guessMimeFromName(name: String): String {
         val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
         if (ext.isEmpty()) return "application/octet-stream"
-        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when (ext) {
+        val systemMime = runCatching {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+        }.getOrNull()
+        return systemMime ?: when (ext) {
             "mp4" -> "video/mp4"
             "mkv" -> "video/x-matroska"
             "webm" -> "video/webm"
@@ -933,6 +1160,51 @@ object DownloadHistoryStore {
             "srt" -> "application/x-subrip"
             else -> "application/octet-stream"
         }
+    }
+
+    internal fun scanDirectoryForMedia(
+        dir: File,
+        seenSignatures: MutableSet<String> = HashSet(),
+        fileUriBuilder: (File) -> String = { it.toURI().toString() },
+        nowMillis: Long = System.currentTimeMillis(),
+    ): List<DownloadHistoryItem> {
+        val files = dir.listFiles() ?: return emptyList()
+        val results = mutableListOf<DownloadHistoryItem>()
+        for (file in files) {
+            if (!file.isFile) continue
+            val mime = guessMimeFromName(file.name)
+            if (!isSupportedMediaFileName(file.name, mime)) continue
+            val size = file.length().coerceAtLeast(0L)
+            val sig = "${file.name.lowercase(Locale.ROOT)}|$size"
+            if (!seenSignatures.add(sig)) continue
+            val uriStr = fileUriBuilder(file)
+            results.add(
+                DownloadHistoryItem(
+                    id = uriStr,
+                    uriString = uriStr,
+                    fileName = file.name,
+                    sizeBytes = size,
+                    mimeType = mime,
+                    downloadedAtMillis = file.lastModified().takeIf { it > 0L }
+                        ?: nowMillis,
+                ),
+            )
+        }
+        return results
+    }
+
+    internal fun listDownloadsInDirectory(
+        dir: File,
+        maxItems: Int? = MAX_ITEMS,
+        fileUriBuilder: (File) -> String = { it.toURI().toString() },
+        nowMillis: Long = System.currentTimeMillis(),
+    ): List<DownloadHistoryItem> {
+        val found = scanDirectoryForMedia(
+            dir = dir,
+            fileUriBuilder = fileUriBuilder,
+            nowMillis = nowMillis,
+        )
+        return orderAndLimitDownloads(found, maxItems)
     }
 
     private fun scanFolderForMedia(
@@ -971,9 +1243,12 @@ object DownloadHistoryStore {
             return results
         }
 
-        // 2. Default `Download/DownloadAny` folder on Android 10+ via MediaStore
+        // 2. Default `Download/DownloadAny` folder on Android 10+ via MediaStore (Scoped Storage is authoritative)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
+            val downloadsDirName = Environment.DIRECTORY_DOWNLOADS
+                ?.takeIf { it.isNotBlank() }
+                ?: DEFAULT_DOWNLOADS_DIRECTORY
             val projection = arrayOf(
                 MediaStore.MediaColumns._ID,
                 MediaStore.MediaColumns.DISPLAY_NAME,
@@ -982,9 +1257,12 @@ object DownloadHistoryStore {
                 MediaStore.MediaColumns.DATE_MODIFIED,
                 MediaStore.MediaColumns.DATE_ADDED,
                 MediaStore.MediaColumns.RELATIVE_PATH,
+                MediaStore.MediaColumns.IS_PENDING,
             )
-            val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
-            val selectionArgs = arrayOf("%${Environment.DIRECTORY_DOWNLOADS}/$DOWNLOADS_SUBFOLDER%")
+            val (selection, selectionArgs) = buildMediaStoreRelativePathSelection(
+                folderName = DOWNLOADS_SUBFOLDER,
+                downloadsDirectory = downloadsDirName,
+            )
             val sortOrder = "${MediaStore.MediaColumns.DATE_ADDED} DESC"
 
             val tables = listOf(
@@ -1009,9 +1287,24 @@ object DownloadHistoryStore {
                         val mimeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
                         val modIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
                         val addIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
+                        val relPathIdx = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                        val pendingIdx = cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
 
                         while (cursor.moveToNext()) {
                             if (idIdx < 0 || nameIdx < 0) continue
+                            if (pendingIdx >= 0 && !cursor.isNull(pendingIdx) && cursor.getInt(pendingIdx) != 0) {
+                                continue
+                            }
+                            if (relPathIdx >= 0) {
+                                val rawRelPath = if (!cursor.isNull(relPathIdx)) {
+                                    cursor.getString(relPathIdx)
+                                } else {
+                                    null
+                                }
+                                if (!matchesManagedRelativePath(rawRelPath, DOWNLOADS_SUBFOLDER, downloadsDirName)) {
+                                    continue
+                                }
+                            }
                             val id = cursor.getLong(idIdx)
                             val name = cursor.getString(nameIdx)?.takeIf { it.isNotBlank() } ?: continue
                             val rawMime = if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) {
@@ -1054,31 +1347,19 @@ object DownloadHistoryStore {
             }
         }
 
-        // 3. Direct filesystem fallback (Android 7-9 or readable public `Download/DownloadAny` folder)
-        runCatching {
-            @Suppress("DEPRECATION")
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                DOWNLOADS_SUBFOLDER,
-            )
-            val files = dir.listFiles() ?: return@runCatching
-            for (file in files) {
-                if (!file.isFile) continue
-                val mime = guessMimeFromName(file.name)
-                if (!isSupportedMediaFileName(file.name, mime)) continue
-                val size = file.length().coerceAtLeast(0L)
-                val sig = "${file.name.lowercase(Locale.ROOT)}|$size"
-                if (!seenSignatures.add(sig)) continue
-                val uriStr = Uri.fromFile(file).toString()
-                results.add(
-                    DownloadHistoryItem(
-                        id = uriStr,
-                        uriString = uriStr,
-                        fileName = file.name,
-                        sizeBytes = size,
-                        mimeType = mime,
-                        downloadedAtMillis = file.lastModified().takeIf { it > 0L }
-                            ?: System.currentTimeMillis(),
+        // 3. Direct filesystem fallback restricted strictly to Android 7-9 (API < 29)
+        if (shouldUseFileSystemFallback(Build.VERSION.SDK_INT)) {
+            runCatching {
+                @Suppress("DEPRECATION")
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    DOWNLOADS_SUBFOLDER,
+                )
+                results.addAll(
+                    scanDirectoryForMedia(
+                        dir = dir,
+                        seenSignatures = seenSignatures,
+                        fileUriBuilder = { Uri.fromFile(it).toString() },
                     ),
                 )
             }
@@ -1134,9 +1415,8 @@ object DownloadHistoryStore {
         item: DownloadHistoryItem,
         finalName: String,
     ): Result<DownloadHistoryItem> {
-        val path = Uri.parse(item.uriString).path
+        val source = resolveFileFromFileUri(item.uriString)
             ?: return Result.failure(IllegalStateException("Ruta de archivo inválida."))
-        val source = File(path)
         if (!source.exists()) {
             return Result.failure(IllegalStateException("El archivo ya no existe."))
         }
@@ -1170,30 +1450,51 @@ object DownloadHistoryStore {
             ?: return Result.failure(IllegalStateException("URI de archivo inválida."))
 
         if (DocumentsContract.isDocumentUri(context, uri)) {
-            val renamedUri = runCatching {
+            var securityFailure: SecurityException? = null
+            val renamedUri = try {
                 DocumentsContract.renameDocument(context.contentResolver, uri, finalName)
-            }.getOrNull()
+            } catch (err: SecurityException) {
+                securityFailure = err
+                null
+            } catch (_: Exception) {
+                null
+            }
 
             if (renamedUri != null) {
                 val nextUri = renamedUri.toString()
-                return Result.success(
-                    item.copy(
-                        id = nextUri,
-                        uriString = nextUri,
-                        fileName = finalName,
-                    ),
+                val renamedItem = item.copy(
+                    id = nextUri,
+                    uriString = nextUri,
+                    fileName = finalName,
                 )
+                return Result.success(resolveLiveItem(context, renamedItem) ?: renamedItem)
             }
 
             val doc = runCatching { DocumentFile.fromSingleUri(context, uri) }.getOrNull()
-            if (doc != null && runCatching { doc.renameTo(finalName) }.getOrDefault(false)) {
-                val nextUri = doc.uri.toString()
-                return Result.success(
-                    item.copy(
-                        id = nextUri,
-                        uriString = nextUri,
-                        fileName = doc.name?.takeIf { it.isNotBlank() } ?: finalName,
-                    ),
+            if (doc != null) {
+                val docRenamed = try {
+                    doc.renameTo(finalName)
+                } catch (err: SecurityException) {
+                    securityFailure = err
+                    false
+                } catch (_: Exception) {
+                    false
+                }
+                if (docRenamed) {
+                    val nextUri = doc.uri.toString()
+                    return Result.success(
+                        item.copy(
+                            id = nextUri,
+                            uriString = nextUri,
+                            fileName = doc.name?.takeIf { it.isNotBlank() } ?: finalName,
+                        ),
+                    )
+                }
+            }
+
+            if (securityFailure != null) {
+                return Result.failure(
+                    mapStorageMutationException(securityFailure, StorageMutationOperation.RENAME),
                 )
             }
 
@@ -1205,14 +1506,11 @@ object DownloadHistoryStore {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, finalName)
         }
-        val updatedRows = runCatching {
+        val updatedRows = try {
             context.contentResolver.update(uri, values, null, null)
-        }.getOrElse { err ->
+        } catch (err: Exception) {
             return Result.failure(
-                IllegalStateException(
-                    err.localizedMessage?.takeIf { it.isNotBlank() }
-                        ?: "No se pudo renombrar el archivo.",
-                ),
+                mapStorageMutationException(err, StorageMutationOperation.RENAME),
             )
         }
 
@@ -1226,10 +1524,12 @@ object DownloadHistoryStore {
     }
 
     private fun deleteFileUri(item: DownloadHistoryItem): Result<Unit> {
-        val path = Uri.parse(item.uriString).path
+        val file = resolveFileFromFileUri(item.uriString)
             ?: return Result.failure(IllegalStateException("Ruta de archivo inválida."))
-        val file = File(path)
-        if (file.exists() && !file.delete()) {
+        if (!file.exists()) {
+            return Result.failure(IllegalStateException("El archivo ya no existe."))
+        }
+        if (!file.delete()) {
             return Result.failure(IllegalStateException("No se pudo borrar el archivo."))
         }
         return Result.success(Unit)
@@ -1243,30 +1543,39 @@ object DownloadHistoryStore {
             ?: return Result.failure(IllegalStateException("URI de archivo inválida."))
 
         if (DocumentsContract.isDocumentUri(context, uri)) {
-            val deleted = runCatching {
+            val deleted = try {
                 DocumentsContract.deleteDocument(context.contentResolver, uri)
-            }.getOrDefault(false) || runCatching {
+            } catch (err: SecurityException) {
+                return Result.failure(
+                    mapStorageMutationException(err, StorageMutationOperation.DELETE),
+                )
+            } catch (_: Exception) {
+                false
+            } || try {
                 DocumentFile.fromSingleUri(context, uri)?.delete() == true
-            }.getOrDefault(false)
+            } catch (err: SecurityException) {
+                return Result.failure(
+                    mapStorageMutationException(err, StorageMutationOperation.DELETE),
+                )
+            } catch (_: Exception) {
+                false
+            }
 
-            if (!deleted && resolveLiveItem(context, item) != null) {
+            if (!deleted) {
                 return Result.failure(IllegalStateException("No se pudo borrar el archivo."))
             }
             return Result.success(Unit)
         }
 
-        val deletedRows = runCatching {
+        val deletedRows = try {
             context.contentResolver.delete(uri, null, null)
-        }.getOrElse { err ->
+        } catch (err: Exception) {
             return Result.failure(
-                IllegalStateException(
-                    err.localizedMessage?.takeIf { it.isNotBlank() }
-                        ?: "No se pudo borrar el archivo.",
-                ),
+                mapStorageMutationException(err, StorageMutationOperation.DELETE),
             )
         }
 
-        if (deletedRows <= 0 && resolveLiveItem(context, item) != null) {
+        if (deletedRows <= 0) {
             return Result.failure(IllegalStateException("No se pudo borrar el archivo."))
         }
         return Result.success(Unit)

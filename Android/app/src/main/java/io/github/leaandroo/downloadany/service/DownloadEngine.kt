@@ -1,7 +1,9 @@
 package io.github.leaandroo.downloadany.service
 
+import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -38,6 +40,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -384,6 +387,34 @@ internal fun formatEta(seconds: Long): String {
         String.format(Locale.US, "%d:%02d", mins, secs)
     } else {
         "${secs}s"
+    }
+}
+
+/**
+ * Pure transactional write helper used for MediaStore (`IS_PENDING = 1`) and SAF (`DocumentFile`)
+ * exports. Guarantees [rollback] runs whenever opening the output stream returns `null`, writing
+ * fails, or [commit] fails, preventing orphaned `IS_PENDING = 1` rows or 0-byte SAF documents.
+ */
+internal fun <T : Any, R> writeWithPendingRollback(
+    createTarget: () -> T?,
+    openOutputStream: (T) -> OutputStream?,
+    writeContent: (OutputStream) -> Unit,
+    commit: (T) -> R,
+    rollback: (T) -> Unit,
+    createFailureMessage: String,
+    openStreamFailureMessage: String,
+): R {
+    val target = createTarget() ?: throw IOException(createFailureMessage)
+    return try {
+        val stream = openOutputStream(target) ?: throw IOException(openStreamFailureMessage)
+        stream.use { out ->
+            writeContent(out)
+            out.flush()
+        }
+        commit(target)
+    } catch (t: Throwable) {
+        runCatching { rollback(target) }
+        throw t
     }
 }
 
@@ -1395,12 +1426,37 @@ object DownloadEngine {
         }.getOrDefault(false)
     }
 
+    private fun queryFinalDisplayName(
+        resolver: ContentResolver,
+        uri: Uri,
+        fallbackName: String,
+    ): String {
+        return runCatching {
+            resolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                    cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+            }
+        }.getOrNull() ?: fallbackName
+    }
+
     private fun writeErrorLogFile(
         context: Context,
         config: DownloadConfig,
         url: String,
         logs: List<String>,
     ): Boolean {
+        val appContext = context.applicationContext ?: context
         val content = buildString {
             appendLine("Download Any - Registro de error")
             appendLine("URL: $url")
@@ -1421,13 +1477,18 @@ object DownloadEngine {
         val treeUriRaw = config.outputTreeUri.trim()
         if (treeUriRaw.isNotEmpty()) {
             val savedSaf = runCatching {
-                val rootDoc = DocumentFile.fromTreeUri(context, Uri.parse(treeUriRaw))
+                val rootDoc = DocumentFile.fromTreeUri(appContext, Uri.parse(treeUriRaw))
                     ?: return@runCatching false
-                rootDoc.findFile(fileName)?.delete()
-                val doc = rootDoc.createFile("text/plain", fileName) ?: return@runCatching false
-                context.contentResolver.openOutputStream(doc.uri)?.use { it.write(bytes) }
-                    ?: return@runCatching false
-                true
+                runCatching { rootDoc.findFile(fileName)?.delete() }
+                writeWithPendingRollback(
+                    createTarget = { rootDoc.createFile("text/plain", fileName) },
+                    openOutputStream = { doc -> appContext.contentResolver.openOutputStream(doc.uri) },
+                    writeContent = { out -> out.write(bytes) },
+                    commit = { true },
+                    rollback = { doc -> doc.delete() },
+                    createFailureMessage = "No se pudo crear $fileName en la carpeta seleccionada.",
+                    openStreamFailureMessage = "No se pudo escribir $fileName en la carpeta seleccionada.",
+                )
             }.getOrDefault(false)
             if (savedSaf) return true
         }
@@ -1435,49 +1496,70 @@ object DownloadEngine {
         // 2. MediaStore Downloads/DownloadAny on Android 10+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val savedMediaStore = runCatching {
-                val resolver = context.contentResolver
-                val relPath = "${Environment.DIRECTORY_DOWNLOADS}/${DownloadHistoryStore.DOWNLOADS_SUBFOLDER}/"
+                val resolver = appContext.contentResolver
+                val baseRelPath = "${Environment.DIRECTORY_DOWNLOADS}/${DownloadHistoryStore.DOWNLOADS_SUBFOLDER}"
+                val relPathWithSlash = "$baseRelPath/"
                 runCatching {
                     resolver.delete(
                         MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                        "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
-                        arrayOf(fileName, relPath),
+                        "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND (${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} = ?)",
+                        arrayOf(fileName, relPathWithSlash, baseRelPath),
                     )
                 }
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
                     put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
-                    put(
-                        MediaStore.MediaColumns.RELATIVE_PATH,
-                        "${Environment.DIRECTORY_DOWNLOADS}/${DownloadHistoryStore.DOWNLOADS_SUBFOLDER}",
-                    )
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, baseRelPath)
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
-                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: return@runCatching false
-                resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return@runCatching false
-                resolver.update(
-                    uri,
-                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
-                    null,
-                    null,
+                writeWithPendingRollback(
+                    createTarget = {
+                        resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    },
+                    openOutputStream = { uri ->
+                        resolver.openOutputStream(uri)
+                    },
+                    writeContent = { out ->
+                        out.write(bytes)
+                    },
+                    commit = { uri ->
+                        val updatedRows = resolver.update(
+                            uri,
+                            ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                            null,
+                            null,
+                        )
+                        if (updatedRows <= 0) {
+                            throw IOException("No se pudo publicar $fileName en MediaStore.")
+                        }
+                        queryFinalDisplayName(resolver, uri, fileName)
+                        true
+                    },
+                    rollback = { uri ->
+                        resolver.delete(uri, null, null)
+                    },
+                    createFailureMessage = "No se pudo crear $fileName en MediaStore.",
+                    openStreamFailureMessage = "No se pudo escribir $fileName en MediaStore.",
                 )
-                true
             }.getOrDefault(false)
             if (savedMediaStore) return true
         }
 
-        // 3. Legacy Downloads or app-private external fallback
+        // 3. Legacy Downloads (API < 29) or app-private external fallback
         return runCatching {
-            @Suppress("DEPRECATION")
-            val downloadsDir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                DownloadHistoryStore.DOWNLOADS_SUBFOLDER,
-            )
-            val targetDir = if (downloadsDir.exists() || downloadsDir.mkdirs()) {
-                downloadsDir
+            val targetDir = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                @Suppress("DEPRECATION")
+                val downloadsDir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    DownloadHistoryStore.DOWNLOADS_SUBFOLDER,
+                )
+                if (downloadsDir.exists() || downloadsDir.mkdirs()) {
+                    downloadsDir
+                } else {
+                    appContext.getExternalFilesDir(null) ?: appContext.filesDir
+                }
             } else {
-                context.getExternalFilesDir(null) ?: context.filesDir
+                appContext.getExternalFilesDir(null) ?: appContext.filesDir
             }
             File(targetDir, fileName).writeBytes(bytes)
             true
@@ -1510,31 +1592,49 @@ object DownloadEngine {
         files: List<File>,
         config: DownloadConfig,
     ): List<SavedFileRef> {
+        val appContext = context.applicationContext ?: context
         val saved = mutableListOf<SavedFileRef>()
         val treeUriRaw = config.outputTreeUri.trim()
 
         try {
             if (treeUriRaw.isNotEmpty()) {
                 val treeUri = Uri.parse(treeUriRaw)
-                val rootDoc = DocumentFile.fromTreeUri(context, treeUri)
+                val rootDoc = DocumentFile.fromTreeUri(appContext, treeUri)
                     ?: throw IOException("No se pudo acceder a la carpeta seleccionada.")
 
                 for (file in files) {
                     val mimeType = DownloadHistoryStore.guessMimeFromName(file.name)
-                    val targetDoc = rootDoc.createFile(mimeType, file.name)
-                        ?: throw IOException("No se pudo crear el archivo ${file.name} en la carpeta elegida.")
-
-                    context.contentResolver.openOutputStream(targetDoc.uri)?.use { out ->
-                        file.inputStream().use { input ->
-                            input.copyTo(out)
-                        }
-                    } ?: throw IOException("No se pudo escribir el archivo ${file.name}.")
-                    val finalName = targetDoc.name?.takeIf { it.isNotBlank() } ?: file.name
-                    val uriStr = targetDoc.uri.toString()
-                    saved.add(SavedFileRef(uriStr, finalName, mimeType))
+                    val savedRef = writeWithPendingRollback(
+                        createTarget = {
+                            rootDoc.createFile(mimeType, file.name)
+                        },
+                        openOutputStream = { targetDoc ->
+                            appContext.contentResolver.openOutputStream(targetDoc.uri)
+                        },
+                        writeContent = { out ->
+                            file.inputStream().use { input ->
+                                input.copyTo(out)
+                            }
+                        },
+                        commit = { targetDoc ->
+                            val fallbackName = targetDoc.name?.takeIf { it.isNotBlank() } ?: file.name
+                            val finalName = queryFinalDisplayName(
+                                appContext.contentResolver,
+                                targetDoc.uri,
+                                fallbackName,
+                            )
+                            SavedFileRef(targetDoc.uri.toString(), finalName, mimeType)
+                        },
+                        rollback = { targetDoc ->
+                            targetDoc.delete()
+                        },
+                        createFailureMessage = "No se pudo crear el archivo ${file.name} en la carpeta elegida.",
+                        openStreamFailureMessage = "No se pudo escribir el archivo ${file.name}.",
+                    )
+                    saved.add(savedRef)
                 }
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val resolver = context.contentResolver
+                val resolver = appContext.contentResolver
                 for (file in files) {
                     val mimeType = DownloadHistoryStore.guessMimeFromName(file.name)
                     val values = ContentValues().apply {
@@ -1547,25 +1647,36 @@ object DownloadEngine {
                         put(MediaStore.MediaColumns.IS_PENDING, 1)
                     }
 
-                    val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                        ?: throw IOException("No se pudo guardar ${file.name} en Descargas.")
-
-                    try {
-                        resolver.openOutputStream(itemUri)?.use { out ->
+                    val savedRef = writeWithPendingRollback(
+                        createTarget = {
+                            resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        },
+                        openOutputStream = { itemUri ->
+                            resolver.openOutputStream(itemUri)
+                        },
+                        writeContent = { out ->
                             file.inputStream().use { input ->
                                 input.copyTo(out)
                             }
-                        } ?: throw IOException("No se pudo escribir ${file.name} en Descargas.")
-
-                        val publishValues = ContentValues().apply {
-                            put(MediaStore.MediaColumns.IS_PENDING, 0)
-                        }
-                        resolver.update(itemUri, publishValues, null, null)
-                        saved.add(SavedFileRef(itemUri.toString(), file.name, mimeType))
-                    } catch (e: Exception) {
-                        runCatching { resolver.delete(itemUri, null, null) }
-                        throw e
-                    }
+                        },
+                        commit = { itemUri ->
+                            val publishValues = ContentValues().apply {
+                                put(MediaStore.MediaColumns.IS_PENDING, 0)
+                            }
+                            val updatedRows = resolver.update(itemUri, publishValues, null, null)
+                            if (updatedRows <= 0) {
+                                throw IOException("No se pudo finalizar el guardado de ${file.name} en Descargas.")
+                            }
+                            val finalName = queryFinalDisplayName(resolver, itemUri, file.name)
+                            SavedFileRef(itemUri.toString(), finalName, mimeType)
+                        },
+                        rollback = { itemUri ->
+                            resolver.delete(itemUri, null, null)
+                        },
+                        createFailureMessage = "No se pudo guardar ${file.name} en Descargas.",
+                        openStreamFailureMessage = "No se pudo escribir ${file.name} en Descargas.",
+                    )
+                    saved.add(savedRef)
                 }
             } else {
                 @Suppress("DEPRECATION")
@@ -1580,17 +1691,31 @@ object DownloadEngine {
                 for (file in files) {
                     val mimeType = DownloadHistoryStore.guessMimeFromName(file.name)
                     val destFile = resolveUniqueFile(targetDir, file.name)
-                    file.inputStream().use { input ->
-                        destFile.outputStream().use { out ->
-                            input.copyTo(out)
+                    try {
+                        file.inputStream().use { input ->
+                            destFile.outputStream().use { out ->
+                                input.copyTo(out)
+                                out.flush()
+                            }
                         }
+                    } catch (t: Throwable) {
+                        runCatching { if (destFile.exists()) destFile.delete() }
+                        throw t
+                    }
+                    runCatching {
+                        MediaScannerConnection.scanFile(
+                            appContext,
+                            arrayOf(destFile.absolutePath),
+                            arrayOf(mimeType),
+                            null,
+                        )
                     }
                     saved.add(SavedFileRef(Uri.fromFile(destFile).toString(), destFile.name, mimeType))
                 }
             }
         } finally {
             if (saved.isNotEmpty()) {
-                DownloadHistoryStore.registerManagedDownloads(context, saved.map { it.uriString })
+                DownloadHistoryStore.registerManagedDownloads(appContext, saved.map { it.uriString })
             }
         }
 
